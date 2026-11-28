@@ -470,6 +470,17 @@ async fn a_shorter_provider_lifetime_satisfies_the_selected_maximum() {
 }
 
 #[tokio::test]
+async fn an_environment_on_boats_default_network_is_admitted() {
+    let server = server().await;
+    server.machines.prepare(&spec()).await.unwrap();
+    let mut env = environment();
+    env["network"] = Value::Null;
+    server.state.lock().unwrap().environment = env;
+    let receipt = server.machines.create(&spec(), KEY).await.unwrap();
+    assert!(receipt.refusal.is_none());
+}
+
+#[tokio::test]
 async fn full_agent_only_posture_rejects_each_extra_credential_and_setup_path_before_create() {
     let server = server().await;
     server.machines.prepare(&spec()).await.unwrap();
@@ -492,6 +503,8 @@ async fn full_agent_only_posture_rejects_each_extra_credential_and_setup_path_be
             json!({"passGithub":true,"passSecrets":false,"passSandboxCredentials":false,"passAgentsCredentials":true}),
         ),
         ("futureCredentialSource", json!(true)),
+        ("network", json!({"egress":"open"})),
+        ("network", json!("restricted")),
         ("latestVersionNumber", json!(3)),
         (
             "latestVersionId",
