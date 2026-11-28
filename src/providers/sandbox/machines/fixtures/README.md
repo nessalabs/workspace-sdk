@@ -20,6 +20,8 @@ follow-up. The raw API envelope has `ok: true`, `type: environments.list` and
 particular, an environment's `access` is a ResourceAccess object, while a VM's
 `access` is an enum string. The provider also reports four computed `effective`
 credential flags; admission verifies agreement with the declared flags.
+Boat later added `network`, `null` for its default network; admission accepts
+only that value.
 No environment contents, secret files, repository data or live identifiers were
 copied into this fixture.
 

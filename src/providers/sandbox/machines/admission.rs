@@ -144,8 +144,12 @@ pub(super) async fn environment(
                     | "effective"
                     | "latestVersionNumber"
                     | "safetyAnsweredAt"
+                    | "network"
             )
         })
+        // Boat's default network is `null`; any network policy is a posture
+        // this admission has not reviewed.
+        || env.extra.get("network").is_some_and(|v| !v.is_null())
         || env.versions.iter().any(|v| !v.extra.is_empty())
     {
         return Err(MachineFailure::EnvironmentUnavailable);
