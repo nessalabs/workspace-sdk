@@ -906,13 +906,14 @@ async fn a_port_is_published_at_boats_public_address_for_a_loopback_service() {
     assert_eq!(address.authority(), "fixture-worker-7420.on.boat.dev");
     // Asked again, Boat answers the same address.
     assert_eq!(server.machines.publish(VM, 7420).await.unwrap(), address);
+    // An answer that names no access (as Boat's own contract shows one)
+    // is taken when its URL is plain.
+    server.state.lock().unwrap().hosted = json!({"ok":true,"type":"port.hosted","port":7420,"url":"https://fixture-worker-7420.on.boat.dev"});
+    assert_eq!(server.machines.publish(VM, 7420).await.unwrap(), address);
     let state = server.state.lock().unwrap();
     assert_eq!(
         state.host_requests,
-        [
-            json!({"port":7420,"public":true,"localhost":true}),
-            json!({"port":7420,"public":true,"localhost":true})
-        ]
+        vec![json!({"port":7420,"public":true,"localhost":true}); 3]
     );
 }
 
@@ -927,6 +928,10 @@ async fn only_a_plain_public_https_address_is_taken() {
         json!({"ok":true,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev/other","isProtected":false,"access":"public"}),
         json!({"ok":true,"port":3000,"url":"https://fixture-worker-3000.on.boat.dev","isProtected":false,"access":"public"}),
         json!({"ok":true,"port":7420,"isProtected":false,"access":"public"}),
+        json!({"ok":true,"port":7420,"url":"https://user:pass@fixture-worker-7420.on.boat.dev","access":"public"}),
+        json!({"ok":true,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev#here","access":"public"}),
+        json!({"ok":true,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev?_token=secret"}),
+        json!({"ok":true,"success":false,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev","access":"public"}),
         json!({"ok":false,"success":false}),
     ] {
         let server = server().await;

@@ -438,11 +438,16 @@ impl BoatMachines {
     /// The answer says only that Boat routes the address. Whether the
     /// service answers through it is the caller's to check.
     ///
+    /// Boat-only: it is left off [`crate::ports::IMachines`] until a second
+    /// cloud can answer it.
+    ///
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm` or port 0, with
     /// nothing asked; [`MachineFailure::Provider`] when Boat refused, did not
     /// answer, or answered anything but a public `https://` address with no
-    /// query, such as a protected one carrying `_token`.
+    /// query, such as a protected one carrying `_token`. Either way the VM
+    /// has no public address from this call, and a caller with another
+    /// route to the service uses that.
     pub async fn publish(&self, vm: &str, port: u16) -> Result<PublicAddress, MachineFailure> {
         if !admission::vm_id(vm) || port == 0 {
             return Err(MachineFailure::InvalidInput);
@@ -464,7 +469,9 @@ impl BoatMachines {
         if !answer.ok
             || answer.success == Some(false)
             || answer.is_protected == Some(true)
-            || answer.access.as_deref() != Some("public")
+            // Boat's own contract shows answers with no `access`; a token
+            // in the URL is refused below either way.
+            || answer.access.as_deref().is_some_and(|access| access != "public")
             || answer.port.is_some_and(|served| served != port)
         {
             return Err(MachineFailure::Provider);
