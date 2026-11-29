@@ -22,7 +22,7 @@ mod environment;
 mod events;
 mod spec;
 
-pub use account::{BoatMachines, Created, Disposition};
+pub use account::{BoatMachines, Created, Disposition, PublicAddress};
 pub use cloud::BoatCloud;
 pub use diagnostics::{Diagnostic, Stage};
 pub use environment::{

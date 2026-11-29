@@ -6,7 +6,7 @@ use super::{
     spec::{Budget, MachineFailure, MachineSpec},
 };
 use sandbox_client::{
-    wait_until_ready_with, Api, CreateSandboxEnvironmentRequest, ResumeRequest,
+    wait_until_ready_with, Api, CreateSandboxEnvironmentRequest, HostPortRequest, ResumeRequest,
     SandboxInfoResponse, SandboxState, UpdateSandboxEnvironmentRequest, WaitOptions,
 };
 use std::{sync::Arc, time::Duration};
@@ -428,6 +428,54 @@ impl BoatMachines {
         stopped
     }
 
+    /// Serve `port` of `vm` at Boat's own public address for it,
+    /// `https://<subdomain>-<port>.on.boat.dev`, which Boat keeps for the
+    /// VM: asked again, it answers the same one. Boat proxies to a service
+    /// bound to the VM's loopback. The address is public, with no Boat
+    /// token in front of it: only a service that authenticates every
+    /// request itself may be served this way.
+    ///
+    /// The answer says only that Boat routes the address. Whether the
+    /// service answers through it is the caller's to check.
+    ///
+    /// # Errors
+    /// [`MachineFailure::InvalidInput`] for a malformed `vm` or port 0, with
+    /// nothing asked; [`MachineFailure::Provider`] when Boat refused, did not
+    /// answer, or answered anything but a public `https://` address with no
+    /// query, such as a protected one carrying `_token`.
+    pub async fn publish(&self, vm: &str, port: u16) -> Result<PublicAddress, MachineFailure> {
+        if !admission::vm_id(vm) || port == 0 {
+            return Err(MachineFailure::InvalidInput);
+        }
+        let answer = self
+            .boat
+            .api
+            .host_port(
+                vm,
+                HostPortRequest {
+                    port,
+                    public: Some(true),
+                    title: None,
+                    localhost: Some(true),
+                },
+            )
+            .await
+            .map_err(|_| MachineFailure::Provider)?;
+        if !answer.ok
+            || answer.success == Some(false)
+            || answer.is_protected == Some(true)
+            || answer.access.as_deref() != Some("public")
+            || answer.port.is_some_and(|served| served != port)
+        {
+            return Err(MachineFailure::Provider);
+        }
+        answer
+            .url
+            .as_deref()
+            .and_then(PublicAddress::parse)
+            .ok_or(MachineFailure::Provider)
+    }
+
     /// Delete a VM this caller's creation made: one it refused, or one whose
     /// record the caller could not save. Boat's acceptance is not confirmed
     /// erasure, so this always ends uncertain; the caller keeps its record
@@ -449,6 +497,33 @@ impl BoatMachines {
         });
         removed.map_err(|_| MachineFailure::Provider)?;
         Err(MachineFailure::CleanupUncertain)
+    }
+}
+
+/// A public `https://` origin Boat serves for one port of a VM: a host and
+/// nothing else, so it can never carry a token or a path of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicAddress(String);
+impl PublicAddress {
+    fn parse(raw: &str) -> Option<Self> {
+        let url = reqwest::Url::parse(raw).ok()?;
+        let plain = url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && matches!(url.path(), "" | "/");
+        let host = url.host_str().filter(|_| plain)?;
+        Some(Self(match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        }))
+    }
+
+    /// The host (and port, when not 443) the address names, such as
+    /// `swift-otter-9021-7420.on.boat.dev`.
+    pub fn authority(&self) -> &str {
+        &self.0
     }
 }
 

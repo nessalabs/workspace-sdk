@@ -268,6 +268,9 @@ pub(in crate::providers::sandbox::machines) struct State {
     owner: Option<Value>,
     /// Whether a stop is answered; refused like any other command if not.
     pub(in crate::providers::sandbox::machines) answers_stop: bool,
+    /// What a request to host a port answers, and the requests seen.
+    hosted: Value,
+    host_requests: Vec<Value>,
 }
 pub(in crate::providers::sandbox::machines) struct Server {
     base: String,
@@ -302,6 +305,8 @@ pub(in crate::providers::sandbox::machines) async fn server() -> Server {
         deleted: 0,
         owner: None,
         answers_stop: false,
+        hosted: json!({"ok":true,"type":"port.hosted","success":true,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev","isProtected":false,"access":"public","localhost":true}),
+        host_requests: Vec::new(),
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
@@ -313,6 +318,7 @@ pub(in crate::providers::sandbox::machines) async fn server() -> Server {
     let delete = state.clone();
     let files = state.clone();
     let stop = state.clone();
+    let host = state.clone();
     let router = Router::new()
         .route("/api/v1/me", get(|| async move { Json(json!({"ok":true,"type":"me","user":{"id":"11111111-1111-4111-8111-111111111111"}})) }))
         .route("/api/v1/environments", get(move || { let env=env.lock().unwrap().environment.clone(); async move { Json(json!({"ok":true,"type":"environments.list","environments":[env]})) } }))
@@ -327,6 +333,7 @@ pub(in crate::providers::sandbox::machines) async fn server() -> Server {
         .route("/api/v1/sandboxes/{id}/resume", post(move |Json(request):Json<Value>| { let mut state=resume.lock().unwrap(); assert_eq!(request["ttlSeconds"],json!(state.expected_ttl)); state.resumed+=1; state.receipt["sandbox"]["wipePendingUntilRestart"]=json!(false); if state.drift_on_resume { state.environment["passSecrets"]=json!(true); } state.receipt["sandbox"]["state"]=json!("ready"); async move { Json(json!({"ok":true,"type":"sandbox.resumed","id":VM,"status":"ready"})) } }))
         .route("/api/v1/sandboxes/{id}/files", get(move || { let state=files.lock().unwrap(); let running=state.receipt["sandbox"]["state"]==json!("ready"); let owner=state.owner.clone().filter(|_| running); async move { match owner { Some(owner) => { use base64::Engine; let content=base64::engine::general_purpose::STANDARD.encode(owner.to_string()); (axum::http::StatusCode::OK, Json(json!({"ok":true,"type":"file","content":content,"encoding":"base64"}))) } None => (axum::http::StatusCode::CONFLICT, Json(json!({"ok":false}))) } } }))
         .route("/api/v1/sandboxes/{id}/stop", post(move || { let mut state=stop.lock().unwrap(); let answered=state.answers_stop; if answered { state.receipt["sandbox"]["state"]=json!("archived"); } else { state.commands+=1; } async move { if answered { (axum::http::StatusCode::OK, Json(json!({"ok":true,"type":"sandbox.stopped","id":VM,"status":"archived"}))) } else { (axum::http::StatusCode::FORBIDDEN, Json(json!({"ok":false}))) } } }))
+        .route("/api/v1/sandboxes/{id}/host", post(move |Json(request):Json<Value>| { let mut state=host.lock().unwrap(); state.host_requests.push(request); let body=state.hosted.clone(); async move { Json(body) } }))
         .fallback(move || { commands.lock().unwrap().commands+=1; async { axum::http::StatusCode::FORBIDDEN } });
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let events = Arc::new(Events::default());
@@ -890,6 +897,60 @@ async fn a_stop_is_recorded_before_it_is_asked_and_once_it_is_answered() {
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn a_port_is_published_at_boats_public_address_for_a_loopback_service() {
+    let server = server().await;
+    let address = server.machines.publish(VM, 7420).await.unwrap();
+    assert_eq!(address.authority(), "fixture-worker-7420.on.boat.dev");
+    // Asked again, Boat answers the same address.
+    assert_eq!(server.machines.publish(VM, 7420).await.unwrap(), address);
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state.host_requests,
+        [
+            json!({"port":7420,"public":true,"localhost":true}),
+            json!({"port":7420,"public":true,"localhost":true})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn only_a_plain_public_https_address_is_taken() {
+    for answered in [
+        // Protected: Boat's token gates it, so no client of ours could open it.
+        json!({"ok":true,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev?_token=secret","isProtected":true,"access":"private"}),
+        json!({"ok":true,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev","isProtected":false,"access":"private"}),
+        json!({"ok":true,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev?_token=secret","isProtected":false,"access":"public"}),
+        json!({"ok":true,"port":7420,"url":"http://fixture-worker-7420.on.boat.dev","isProtected":false,"access":"public"}),
+        json!({"ok":true,"port":7420,"url":"https://fixture-worker-7420.on.boat.dev/other","isProtected":false,"access":"public"}),
+        json!({"ok":true,"port":3000,"url":"https://fixture-worker-3000.on.boat.dev","isProtected":false,"access":"public"}),
+        json!({"ok":true,"port":7420,"isProtected":false,"access":"public"}),
+        json!({"ok":false,"success":false}),
+    ] {
+        let server = server().await;
+        server.state.lock().unwrap().hosted = answered.clone();
+        assert_eq!(
+            server.machines.publish(VM, 7420).await,
+            Err(MachineFailure::Provider),
+            "{answered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_publish_asks_nothing() {
+    let server = server().await;
+    assert_eq!(
+        server.machines.publish("bad/vm", 7420).await,
+        Err(MachineFailure::InvalidInput)
+    );
+    assert_eq!(
+        server.machines.publish(VM, 0).await,
+        Err(MachineFailure::InvalidInput)
+    );
+    assert!(server.state.lock().unwrap().host_requests.is_empty());
 }
 
 #[tokio::test]
