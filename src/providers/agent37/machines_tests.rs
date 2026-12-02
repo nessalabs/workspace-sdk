@@ -353,13 +353,19 @@ async fn rest_reads_running_stopping_resting_and_gone() {
         ("stopping", Rest::Stopping),
         ("stopped", Rest::Resting),
         ("sleeping", Rest::Resting),
+        ("waking", Rest::Running),
+        ("updating", Rest::Running),
+        ("a_status_from_later", Rest::Running),
         ("failed", Rest::Gone),
+        ("deleting", Rest::Gone),
+        ("deleted", Rest::Gone),
     ] {
         server.set(&id, "status", json!(status));
         assert_eq!(server.machines.rest(&id).await.unwrap(), rest, "{status}");
     }
     server.machines.delete(&id).await.unwrap();
     assert_eq!(server.machines.rest(&id).await.unwrap(), Rest::Gone);
+    assert!(server.machines.rest("not an instance").await.is_err());
 }
 
 #[tokio::test]

@@ -22,8 +22,8 @@ use super::{
     identity::Agent37Identity,
     spec::MachineSpec,
 };
-use crate::domain::machines::Rest;
 use crate::{
+    domain::machines::Rest,
     ports::{ICreationSite, Idempotency, Submitted},
     providers::{find_or_create, CreationFailure, CreationOrigin},
 };
@@ -284,8 +284,11 @@ impl Agent37Machines {
         }
     }
 
-    /// Where `instance` stands now. One the API answers 404 for is
-    /// [`Rest::Gone`]. Nothing is changed.
+    /// Where `instance` stands now: [`Rest::Resting`] stopped or asleep,
+    /// [`Rest::Stopping`] while it stops, [`Rest::Gone`] failed, being
+    /// deleted, deleted or answered 404, and [`Rest::Running`] for every
+    /// other status, including one this SDK does not know. Nothing is
+    /// changed.
     ///
     /// # Errors
     /// What reading it failed with, including no answer at all: unlike a
@@ -298,10 +301,16 @@ impl Agent37Machines {
             Err(refusal) => return Err(refusal.into()),
         };
         Ok(match found.status {
-            status if status.gone() => Rest::Gone,
-            status if status.at_rest() => Rest::Resting,
+            Status::Stopped | Status::Sleeping => Rest::Resting,
             Status::Stopping => Rest::Stopping,
-            _ => Rest::Running,
+            Status::Failed | Status::Deleting | Status::Deleted => Rest::Gone,
+            Status::Provisioning
+            | Status::Running
+            | Status::Starting
+            | Status::Restarting
+            | Status::Updating
+            | Status::Waking
+            | Status::Unknown => Rest::Running,
         })
     }
 

@@ -359,17 +359,20 @@ pub enum MachineError {
     Provider,
 }
 
-/// Where a machine stands as its cloud reports it now: what a caller reads
-/// to learn whether a stop it asked for has taken effect.
+/// Where a machine stands as its cloud reports it now, coarsely and the same
+/// for every cloud: what a caller reads to learn whether a stop it asked for
+/// has taken effect. Only [`Rest::Resting`] says a stop took effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rest {
-    /// It runs, or is starting.
+    /// Not at rest: it runs, starts, failed in a way the cloud may still
+    /// recover, or is in a state this SDK does not know.
     Running,
     /// A stop has been taken and is under way.
     Stopping,
-    /// Stopped or asleep: nothing runs and only its disk is billed.
+    /// Stopped or asleep: nothing of the caller's runs on it. An Agent37
+    /// instance asleep wakes on its next request.
     Resting,
-    /// Deleted, failed for good, or unknown to the cloud.
+    /// Deleted, being deleted, or unknown to the cloud.
     Gone,
 }
 

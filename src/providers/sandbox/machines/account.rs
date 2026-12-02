@@ -399,27 +399,36 @@ impl BoatMachines {
     }
 
     /// Where `vm` stands now: [`Rest::Resting`] once Boat has archived it,
-    /// [`Rest::Stopping`] while it archives, and [`Rest::Running`]
-    /// otherwise. Nothing is changed.
+    /// [`Rest::Stopping`] while it archives, [`Rest::Gone`] when Boat
+    /// answers 404 for it, and [`Rest::Running`] for every other state,
+    /// including `error` and `cancelled`, which Boat does not say are
+    /// final. Nothing is changed.
     ///
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm`;
-    /// [`MachineFailure::Provider`] when Boat did not answer.
+    /// [`MachineFailure::Provider`] for any other failed read.
     pub async fn rest(&self, vm: &str) -> Result<Rest, MachineFailure> {
         if !admission::vm_id(vm) {
             return Err(MachineFailure::InvalidInput);
         }
-        let found = self
-            .boat
-            .api
-            .get(vm)
-            .await
-            .map_err(|_| MachineFailure::Provider)?;
+        let found = match self.boat.api.get(vm).await {
+            Ok(found) => found,
+            Err(sandbox_client::Error::Api { status: 404, .. }) => return Ok(Rest::Gone),
+            Err(_) => return Err(MachineFailure::Provider),
+        };
         Ok(match found.sandbox.state {
             SandboxState::Archived => Rest::Resting,
             SandboxState::Archiving => Rest::Stopping,
-            SandboxState::Error | SandboxState::Cancelled => Rest::Gone,
-            _ => Rest::Running,
+            SandboxState::Init
+            | SandboxState::Provisioning
+            | SandboxState::Provisioned
+            | SandboxState::Cloning
+            | SandboxState::Ready
+            | SandboxState::Idle
+            | SandboxState::Running
+            | SandboxState::Error
+            | SandboxState::Cancelled
+            | SandboxState::Unknown => Rest::Running,
         })
     }
 
