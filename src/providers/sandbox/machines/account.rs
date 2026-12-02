@@ -5,6 +5,7 @@ use super::{
     events::{IMachineEvents, MachineEvent, StopCause},
     spec::{Budget, MachineFailure, MachineSpec},
 };
+use crate::domain::machines::Rest;
 use sandbox_client::{
     wait_until_ready_with, Api, CreateSandboxEnvironmentRequest, HostPortRequest, ResumeRequest,
     SandboxInfoResponse, SandboxState, UpdateSandboxEnvironmentRequest, WaitOptions,
@@ -395,6 +396,31 @@ impl BoatMachines {
             return Err(MachineFailure::Provider);
         }
         Ok(found)
+    }
+
+    /// Where `vm` stands now: [`Rest::Resting`] once Boat has archived it,
+    /// [`Rest::Stopping`] while it archives, and [`Rest::Running`]
+    /// otherwise. Nothing is changed.
+    ///
+    /// # Errors
+    /// [`MachineFailure::InvalidInput`] for a malformed `vm`;
+    /// [`MachineFailure::Provider`] when Boat did not answer.
+    pub async fn rest(&self, vm: &str) -> Result<Rest, MachineFailure> {
+        if !admission::vm_id(vm) {
+            return Err(MachineFailure::InvalidInput);
+        }
+        let found = self
+            .boat
+            .api
+            .get(vm)
+            .await
+            .map_err(|_| MachineFailure::Provider)?;
+        Ok(match found.sandbox.state {
+            SandboxState::Archived => Rest::Resting,
+            SandboxState::Archiving => Rest::Stopping,
+            SandboxState::Error | SandboxState::Cancelled => Rest::Gone,
+            _ => Rest::Running,
+        })
     }
 
     /// Stop `vm`, keeping its disk: Boat archives it, nothing runs or is

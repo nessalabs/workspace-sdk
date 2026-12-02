@@ -359,6 +359,20 @@ pub enum MachineError {
     Provider,
 }
 
+/// Where a machine stands as its cloud reports it now: what a caller reads
+/// to learn whether a stop it asked for has taken effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rest {
+    /// It runs, or is starting.
+    Running,
+    /// A stop has been taken and is under way.
+    Stopping,
+    /// Stopped or asleep: nothing runs and only its disk is billed.
+    Resting,
+    /// Deleted, failed for good, or unknown to the cloud.
+    Gone,
+}
+
 #[cfg(test)]
 #[path = "machines_tests.rs"]
 mod tests;

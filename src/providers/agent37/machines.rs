@@ -22,6 +22,7 @@ use super::{
     identity::Agent37Identity,
     spec::MachineSpec,
 };
+use crate::domain::machines::Rest;
 use crate::{
     ports::{ICreationSite, Idempotency, Submitted},
     providers::{find_or_create, CreationFailure, CreationOrigin},
@@ -281,6 +282,27 @@ impl Agent37Machines {
             Err(refusal) if refusal.transient() => Ok(None),
             Err(refusal) => Err(refusal.into()),
         }
+    }
+
+    /// Where `instance` stands now. One the API answers 404 for is
+    /// [`Rest::Gone`]. Nothing is changed.
+    ///
+    /// # Errors
+    /// What reading it failed with, including no answer at all: unlike a
+    /// stop's own polling, a read that learned nothing is not an answer.
+    pub async fn rest(&self, instance: &str) -> Result<Rest, Agent37Failure> {
+        valid_instance(instance)?;
+        let found = match self.api.instance(instance).await {
+            Ok(found) => found,
+            Err(refusal) if refusal.status() == Some(404) => return Ok(Rest::Gone),
+            Err(refusal) => return Err(refusal.into()),
+        };
+        Ok(match found.status {
+            status if status.gone() => Rest::Gone,
+            status if status.at_rest() => Rest::Resting,
+            Status::Stopping => Rest::Stopping,
+            _ => Rest::Running,
+        })
     }
 
     /// Stop `instance`, keeping its disk. One already stopped or asleep is
