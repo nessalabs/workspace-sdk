@@ -5,6 +5,7 @@ use super::{
     events::{IMachineEvents, MachineEvent, StopCause},
     spec::{Budget, MachineFailure, MachineSpec},
 };
+use crate::domain::machines::Rest;
 use sandbox_client::{
     wait_until_ready_with, Api, CreateSandboxEnvironmentRequest, HostPortRequest, ResumeRequest,
     SandboxInfoResponse, SandboxState, UpdateSandboxEnvironmentRequest, WaitOptions,
@@ -395,6 +396,40 @@ impl BoatMachines {
             return Err(MachineFailure::Provider);
         }
         Ok(found)
+    }
+
+    /// Where `vm` stands now: [`Rest::Resting`] once Boat has archived it,
+    /// [`Rest::Stopping`] while it archives, [`Rest::Gone`] when Boat
+    /// answers 404 for it, and [`Rest::Running`] for every other state,
+    /// including `error` and `cancelled`, which Boat does not say are
+    /// final. Nothing is changed.
+    ///
+    /// # Errors
+    /// [`MachineFailure::InvalidInput`] for a malformed `vm`;
+    /// [`MachineFailure::Provider`] for any other failed read.
+    pub async fn rest(&self, vm: &str) -> Result<Rest, MachineFailure> {
+        if !admission::vm_id(vm) {
+            return Err(MachineFailure::InvalidInput);
+        }
+        let found = match self.boat.api.get(vm).await {
+            Ok(found) => found,
+            Err(sandbox_client::Error::Api { status: 404, .. }) => return Ok(Rest::Gone),
+            Err(_) => return Err(MachineFailure::Provider),
+        };
+        Ok(match found.sandbox.state {
+            SandboxState::Archived => Rest::Resting,
+            SandboxState::Archiving => Rest::Stopping,
+            SandboxState::Init
+            | SandboxState::Provisioning
+            | SandboxState::Provisioned
+            | SandboxState::Cloning
+            | SandboxState::Ready
+            | SandboxState::Idle
+            | SandboxState::Running
+            | SandboxState::Error
+            | SandboxState::Cancelled
+            | SandboxState::Unknown => Rest::Running,
+        })
     }
 
     /// Stop `vm`, keeping its disk: Boat archives it, nothing runs or is

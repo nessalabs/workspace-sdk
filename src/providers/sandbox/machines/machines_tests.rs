@@ -704,6 +704,37 @@ async fn resume_rechecks_environment_before_it_is_used() {
     );
 }
 
+/// A read of where a VM stands follows Boat's sandbox state. A failed or
+/// unknown state is not at rest: only an archived VM says a stop took
+/// effect.
+#[tokio::test]
+async fn rest_reads_boats_states_and_never_calls_a_failure_gone() {
+    let server = server().await;
+    server.machines.create(&spec(), KEY).await.unwrap();
+    for (state, rest) in [
+        ("running", Rest::Running),
+        ("archiving", Rest::Stopping),
+        ("archived", Rest::Resting),
+        ("ready", Rest::Running),
+        ("provisioning", Rest::Running),
+        ("error", Rest::Running),
+        ("cancelled", Rest::Running),
+        ("a_state_from_later", Rest::Running),
+    ] {
+        {
+            let mut held = server.state.lock().unwrap();
+            held.receipt["sandbox"]["state"] = json!(state);
+            // The fake archives a VM on its next read unless told to wait.
+            held.archiving_reads = 1;
+        }
+        assert_eq!(server.machines.rest(VM).await.unwrap(), rest, "{state}");
+    }
+    assert!(matches!(
+        server.machines.rest("not a vm").await,
+        Err(MachineFailure::InvalidInput)
+    ));
+}
+
 /// A VM still stopping from its thread's last rest is waited out, then
 /// resumed, and checked again before anything runs in it.
 #[tokio::test]
