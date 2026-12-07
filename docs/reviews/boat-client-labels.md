@@ -2,8 +2,9 @@
 
 ## Scope
 
-`vendor/sandbox-client` re-vendored from nessalabs/boat-client-rs#8 (branch
-`claude/project-thread-q77dej`), byte-identical `src/`:
+`vendor/sandbox-client` re-vendored from nessalabs/boat-client-rs#8 and #9
+(branch `claude/project-thread-q77dej`, commit `db0140b`), byte-identical
+`src/` (provenance: `docs/research/boat-client-rs.md`):
 
 - `CreateSandboxRequest` gains `name`, `labels`, `files` (`SandboxFile`, its
   content redacted in `Debug`) and `network` (`NetworkPolicyRequest`).
@@ -43,5 +44,21 @@ An independent code-quality reviewer (Q) and a separate adversarial reviewer
 | Q5 | P3 | `name_prefix` had no doc | Fixed |
 | Q6 | P3 | `CreateSandboxRequest` Debug leaves out four non-secret fields | Was there before; left |
 
-Re-review after fixes: not repeated; every P2 was a decode or test change
-covered by the new tests.
+## Re-review after the fixes
+
+Two new independent subagents, read only, reviewed the fix commit
+(boat-client-rs 557ff6c..db0140b) against the final scope. The quality
+reviewer ran `cargo test` and `cargo clippy --all-targets -- -D warnings`;
+both pass. Neither found a P1 or P2.
+
+| # | Sev | Finding | Disposition |
+| --- | --- | --- | --- |
+| A1 | P3 | Null labels now read as none; a caller that merged read labels into a replacing update could drop the key label if a server answered null for a labelled sandbox | Caller's rule, as A1 above: the provider finds sandboxes by the `nessa_key` label filter and checks the labels on the client, so a sandbox read without them is never retired from that read |
+| A2 | P3 | One sandbox with a non-string label value fails a whole list | As before this change; owed on the live run |
+| A3 | P3 | `update`'s doc names name, subdomain and lifetime, not labels | Left for the next client change |
+| Q1–Q5 | P3 | Test placement and naming (the null parse sits in a list test, the round trip is two steps, no test that empty labels serialize absent, an async test without await, no line on `deserialize_null_default`) | Left for the next client change; behaviour verified |
+| Q6 | P3 | The `SandboxesQuery` doc says the API takes one label per request | From Boat's documentation (docs.boat.dev, list sandboxes); owed on the live run |
+
+Remaining limitations: the label filter's handling of `=` in a value and a
+list with a non-string label are checked only against the documented API and
+the fake, not a real account.
