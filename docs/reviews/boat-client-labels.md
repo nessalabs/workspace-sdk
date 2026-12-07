@@ -21,10 +21,10 @@ The nessa-agent Boat sandbox provider (team sandboxes on Boat) uses them.
 - `cargo test` and `cargo clippy --all-targets -D warnings` in
   boat-client-rs pass (`api_contracts` 23/23).
 - `scripts/quality-gate.sh` here: everything passes except two suites this
-  change does not reach and that fail the same way in this container on
-  `main`: the openssh tests (no `ssh-keygen` in the container) and
+  change does not touch, which fail in this cloud container: the openssh
+  tests (no `ssh-keygen` installed) and
   `runtime_pty_adversarial::terminal_path_search_skips_a_non_executable_shadow_before_a_valid_program`
-  (runs as root, which may execute a non-executable shadow).
+  (the container runs as root). CI is the judge for both.
 
 ## Reviewers
 
