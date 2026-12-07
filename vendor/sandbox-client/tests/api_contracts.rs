@@ -7,8 +7,8 @@ use std::time::Duration;
 use boat_client::{
     exec_command, read_text, wait_until_ready, wait_until_ready_with, write_text, BoatApi,
     BoatClientConfig, CommandRequest, CreateOptions, CreateSandboxRequest, DesktopQuery, Error,
-    FileWriteRequest, HostPortRequest, ResumeRequest, SandboxesQuery, StopRequest,
-    UpdateSandboxRequest, WaitOptions,
+    FileWriteRequest, HostPortRequest, NetworkPolicyRequest, ResumeRequest, SandboxFile,
+    SandboxesQuery, StopRequest, UpdateSandboxRequest, WaitOptions,
 };
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path, query_param};
@@ -586,6 +586,7 @@ async fn rejects_detached_command() {
                 timeout_seconds: Some(30),
                 detached: Some(true),
                 stream: None,
+                user: None,
             },
         )
         .await
@@ -602,6 +603,93 @@ async fn create_request_ttl_preserves_null_and_omission() {
     assert_eq!(
         serde_json::to_value(CreateSandboxRequest::no_auto_stop()).unwrap(),
         json!({ "ttlSeconds": null })
+    );
+}
+
+#[tokio::test]
+async fn create_carries_name_labels_files_and_network_and_hides_file_content() {
+    let request = CreateSandboxRequest {
+        name: Some("sbx-a".into()),
+        labels: Some([("nessa_key".to_owned(), "sbx-a".to_owned())].into()),
+        files: Some(vec![SandboxFile {
+            path: "/home/user/.boot".into(),
+            content: "export A='secret-value'\n".into(),
+            encoding: None,
+        }]),
+        network: Some(NetworkPolicyRequest {
+            mode: Some("allow".into()),
+            allow: Some(vec!["example.com".into()]),
+            inbound: None,
+        }),
+        ..CreateSandboxRequest::no_auto_stop()
+    };
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        json!({
+            "ttlSeconds": null,
+            "name": "sbx-a",
+            "labels": { "nessa_key": "sbx-a" },
+            "files": [{ "path": "/home/user/.boot", "content": "export A='secret-value'\n" }],
+            "network": { "mode": "allow", "allow": ["example.com"] }
+        })
+    );
+    assert!(!format!("{request:?}").contains("secret-value"));
+}
+
+#[tokio::test]
+async fn list_filters_by_label_and_reads_labels_back() {
+    let server = MockServer::start().await;
+    let mut sandbox = box_json("bx_23456789", "idle");
+    sandbox["labels"] = json!({ "nessa_key": "sbx-a" });
+    Mock::given(method("GET"))
+        .and(path("/sandboxes"))
+        .and(query_param("label", "nessa_key=sbx-a"))
+        .and(query_param("namePrefix", "sbx-"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "type": "box.list",
+            "sandboxes": [sandbox],
+            "pageInfo": { "nextCursor": null, "hasMore": false, "limit": 100 }
+        })))
+        .mount(&server)
+        .await;
+    let query = SandboxesQuery {
+        label: Some("nessa_key=sbx-a".into()),
+        name_prefix: Some("sbx-".into()),
+        ..Default::default()
+    };
+    let list = api(&server).await.sandboxes(Some(&query)).await.unwrap();
+    assert_eq!(
+        list.sandboxes[0]
+            .labels
+            .get("nessa_key")
+            .map(String::as_str),
+        Some("sbx-a")
+    );
+    assert!(box_json("bx_23456789", "idle").get("labels").is_none());
+}
+
+#[tokio::test]
+async fn update_replaces_or_clears_labels_and_commands_name_their_user() {
+    assert_eq!(
+        serde_json::to_value(UpdateSandboxRequest {
+            labels: Some(Some([("nessa_retired".to_owned(), "1".to_owned())].into())),
+            ..Default::default()
+        })
+        .unwrap(),
+        json!({ "labels": { "nessa_retired": "1" } })
+    );
+    assert_eq!(
+        serde_json::to_value(UpdateSandboxRequest {
+            labels: Some(None),
+            ..Default::default()
+        })
+        .unwrap(),
+        json!({ "labels": null })
+    );
+    assert_eq!(
+        serde_json::to_value(CommandRequest::new("id").with_user("root")).unwrap(),
+        json!({ "command": "id", "user": "root" })
     );
 }
 

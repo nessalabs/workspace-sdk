@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,9 @@ impl SandboxState {
 pub struct Sandbox {
     pub id: String,
     pub name: Option<String>,
+    /// The labels set at create, fork or update. Empty when none were set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     pub state: SandboxState,
     #[serde(rename = "type")]
     pub type_: Option<String>,
@@ -269,6 +272,54 @@ pub struct CreateSandboxRequest {
     pub monitoring: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fail_fast: Option<bool>,
+    /// Display name, at most 120 bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// At most 20 labels; keys `[A-Za-z0-9][A-Za-z0-9._/-]{0,62}`, values at most 256 bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<BTreeMap<String, String>>,
+    /// Files written before `setupScript` starts. Often holds secrets — redacted in `Debug`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<SandboxFile>>,
+    /// What the sandbox may connect to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkPolicyRequest>,
+}
+
+/// One file a create writes into the new sandbox.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxFile {
+    pub path: String,
+    pub content: String,
+    /// `utf8` (default) or `base64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+}
+
+impl fmt::Debug for SandboxFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxFile")
+            .field("path", &self.path)
+            .field("content_len", &self.content.len())
+            .field("encoding", &self.encoding)
+            .finish()
+    }
+}
+
+/// A sandbox's network policy: `mode` is `open`, `deny`, `allow` or
+/// `environment`; with `allow`, `allow` lists 1 to 100 domains (TCP 443 by
+/// TLS SNI and TCP 80 by HTTP Host) or IPs/CIDRs (every port).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkPolicyRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+    /// `open` or `boat-only`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbound: Option<String>,
 }
 
 impl fmt::Debug for CreateSandboxRequest {
@@ -285,6 +336,10 @@ impl fmt::Debug for CreateSandboxRequest {
             )
             .field("org", &self.org)
             .field("from", &self.from)
+            .field("name", &self.name)
+            .field("labels", &self.labels)
+            .field("files", &self.files)
+            .field("network", &self.network)
             .finish()
     }
 }
@@ -318,6 +373,13 @@ pub struct UpdateSandboxRequest {
     pub ttl_seconds: Option<Option<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subdomain: Option<String>,
+    /// Replaces every label; `Some(None)` (JSON null) or an empty map removes them.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub labels: Option<Option<BTreeMap<String, String>>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -378,6 +440,14 @@ pub struct SandboxesQuery {
     pub sort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Exact name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_prefix: Option<String>,
+    /// One label filter, `key=value`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -393,6 +463,9 @@ pub struct CommandRequest {
     /// Boat v1 `stream` field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
+    /// The Linux user that runs the command, such as `root`; the sandbox user by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 impl fmt::Debug for CommandRequest {
@@ -402,6 +475,7 @@ impl fmt::Debug for CommandRequest {
             .field("cwd", &self.cwd)
             .field("timeout_seconds", &self.timeout_seconds)
             .field("detached", &self.detached)
+            .field("user", &self.user)
             .finish()
     }
 }
@@ -414,6 +488,7 @@ impl CommandRequest {
             stream: None,
             timeout_seconds: None,
             detached: None,
+            user: None,
         }
     }
 
@@ -424,6 +499,11 @@ impl CommandRequest {
 
     pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
         self.cwd = Some(cwd.into());
+        self
+    }
+
+    pub fn with_user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
         self
     }
 }
