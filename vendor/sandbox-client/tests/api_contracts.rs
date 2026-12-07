@@ -7,10 +7,10 @@ use std::time::Duration;
 use boat_client::{
     exec_command, read_text, wait_until_ready, wait_until_ready_with, write_text, BoatApi,
     BoatClientConfig, CommandRequest, CreateOptions, CreateSandboxRequest, DesktopQuery, Error,
-    FileWriteRequest, HostPortRequest, NetworkPolicyRequest, ResumeRequest, SandboxFile,
+    FileWriteRequest, HostPortRequest, NetworkPolicyRequest, ResumeRequest, Sandbox, SandboxFile,
     SandboxesQuery, StopRequest, UpdateSandboxRequest, WaitOptions,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -666,11 +666,16 @@ async fn list_filters_by_label_and_reads_labels_back() {
             .map(String::as_str),
         Some("sbx-a")
     );
-    assert!(box_json("bx_23456789", "idle").get("labels").is_none());
+    let unlabelled: Sandbox = serde_json::from_value(box_json("bx_23456789", "idle")).unwrap();
+    assert!(unlabelled.labels.is_empty());
+    let mut null_labels = box_json("bx_23456789", "idle");
+    null_labels["labels"] = Value::Null;
+    let null_labels: Sandbox = serde_json::from_value(null_labels).unwrap();
+    assert!(null_labels.labels.is_empty());
 }
 
 #[tokio::test]
-async fn update_replaces_or_clears_labels_and_commands_name_their_user() {
+async fn update_replaces_or_clears_labels() {
     assert_eq!(
         serde_json::to_value(UpdateSandboxRequest {
             labels: Some(Some([("nessa_retired".to_owned(), "1".to_owned())].into())),
@@ -687,6 +692,14 @@ async fn update_replaces_or_clears_labels_and_commands_name_their_user() {
         .unwrap(),
         json!({ "labels": null })
     );
+    let cleared: UpdateSandboxRequest = serde_json::from_value(json!({ "labels": null })).unwrap();
+    assert_eq!(cleared.labels, Some(None));
+    let untouched: UpdateSandboxRequest = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(untouched.labels, None);
+}
+
+#[tokio::test]
+async fn a_command_names_its_user() {
     assert_eq!(
         serde_json::to_value(CommandRequest::new("id").with_user("root")).unwrap(),
         json!({ "command": "id", "user": "root" })

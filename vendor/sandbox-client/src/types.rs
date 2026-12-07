@@ -99,8 +99,13 @@ impl SandboxState {
 pub struct Sandbox {
     pub id: String,
     pub name: Option<String>,
-    /// The labels set at create, fork or update. Empty when none were set.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// The labels set at create, fork or update. Empty when none were set,
+    /// whether the field is absent or null.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub labels: BTreeMap<String, String>,
     pub state: SandboxState,
     #[serde(rename = "type")]
@@ -443,9 +448,10 @@ pub struct SandboxesQuery {
     /// Exact name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Names that start with this text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_prefix: Option<String>,
-    /// One label filter, `key=value`.
+    /// One label filter, `key=value`; the API takes one per request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
@@ -721,6 +727,14 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 // Runtime models are grouped by API domain and re-exported at the crate root.
