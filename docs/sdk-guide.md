@@ -9,7 +9,7 @@ container provider needs `container`.
 | Feature | Default | Adds |
 | --- | --- | --- |
 | `boat` | yes | The Boat provider (`BoatProvider`) and the reexported `boat_client`. |
-| `portability` | no | Workspace portability: checkpoints (`checkpoint` engine), `SyncService` sync and handoff, `RecoveryService`, Git worktree helpers (`git`), `DirectoryObserver` and the `FileBrowsing` (`list_directory`, `read_versioned_file`, `publish_file`) and `TreeTransfers` (`export_tree`, `import_tree`, `remove_transfer`) backend capabilities with their supervisor operations. |
+| `portability` | no | Workspace portability: checkpoints (`checkpoint` engine), `SyncService` sync and handoff, `RecoveryService`, Git worktree helpers (`git`), `DirectoryObserver` and the `FileBrowsing` (`list_directory`, `read_versioned_file`, `publish_file`) and `TreeTransfers` (`export_tree`, `import_tree`, `remove_transfer`) backend capabilities with their supervisor operations; and on Unix `moving`, which takes a project's folder to another machine and back. |
 | `container` | no | The Docker/Podman-compatible `ContainerProvider`. |
 | `space` | no | The SPACE attachment provider (`SpaceProvider`). |
 | `testing` | no | `MemoryStateRepository`, for tests only. |
@@ -454,3 +454,22 @@ above 4096 children are Unsupported. See the [full contract and state map](state
 for metadata-token limitations, reconciliation, uncertain outcomes and remaining
 collaborative editing requirements.
 
+## Move a project to another machine
+
+With `portability`, on Unix. A `Mover` takes a project's folder from one machine to another and back, with its branches, staged changes and unfinished merges. [Move the files of a piece of work](state/folder-move.md) says what travels, what stays, and what a failure leaves.
+
+```rust,ignore
+let mover = Mover::new(Arc::new(FileMoveRecords::new(state.join("moves"))?));
+let here = Folder::open(project)?;
+// `supervisor` is this version's `workspace-supervisor` on the other machine.
+let there = RemoteFolder::connect(connection, supervisor, "/home/user/project").await?;
+
+// Save `moving` and both folders before the first call.
+let carried = mover.carry(&moving, &here, &there).await?;
+for left in carried.left_behind { /* tell the person: .env stayed here */ }
+```
+
+- Start no program in a project without a permit from `Folder::work()`, and keep the permit until that program and all it started have ended. A move waits for it.
+- After any error either call `carry` again with the same key, or `give_up`. Until one of them succeeds both folders can be held.
+- Ask programs to stop before `carry`. It refuses new ones, but it stops none.
+- What a move replaced stays on the disk until `let_go`. Offer that to the person, with `kept`.

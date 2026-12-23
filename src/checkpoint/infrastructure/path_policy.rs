@@ -58,11 +58,6 @@ pub(crate) fn mandatory_exclusion(path: &str) -> bool {
                 | ".codex"
                 | ".claude"
                 | ".opencode"
-                | ".ssh"
-                | ".aws"
-                | ".azure"
-                | ".kube"
-                | ".gnupg"
                 | ".npm"
                 | ".cache"
                 | ".venv"
@@ -76,21 +71,31 @@ pub(crate) fn mandatory_exclusion(path: &str) -> bool {
                 | ".nuxt"
                 | ".turbo"
                 | "coverage"
-                | "auth.json"
-                | "credentials.json"
-                | ".npmrc"
-                | ".pypirc"
-                | "id_rsa"
-                | "id_dsa"
-                | "id_ecdsa"
-                | "id_ed25519"
-        ) || name == ".env"
-            || name.starts_with(".env.")
-            || name.ends_with(".pem")
-            || name.ends_with(".key")
-            || name.ends_with(".p12")
-            || name.ends_with(".pfx")
+        ) || SECRET_DIRECTORIES.contains(&name.as_str())
+            || never_carried_secret(&name)
     })
+}
+
+/// Folders that hold sign-ins and keys, in lowercase.
+pub(crate) const SECRET_DIRECTORIES: [&str; 5] = [".ssh", ".aws", ".azure", ".kube", ".gnupg"];
+
+/// Whether a file called `name`, in lowercase, holds a secret by convention.
+pub(crate) fn never_carried_secret(name: &str) -> bool {
+    matches!(
+        name,
+        "auth.json"
+            | "credentials.json"
+            | ".npmrc"
+            | ".pypirc"
+            | "id_rsa"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "id_ed25519"
+            | ".env"
+    ) || name.starts_with(".env.")
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|ending| name.ends_with(ending))
 }
 
 pub(crate) fn validate_symlink(path: &str, target: &[u8]) -> Result<()> {

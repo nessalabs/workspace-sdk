@@ -1,0 +1,107 @@
+//! How a step of a move fails.
+use super::Decision;
+use serde::{Deserialize, Serialize};
+
+/// Why a folder's files cannot be moved as they are. Nothing was changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// A name that is not UTF-8, or longer than a path may be.
+    #[error("a name that cannot be moved: {0}")]
+    Name(String),
+    /// Two names that the destination's disk cannot tell apart, such as
+    /// `Readme` and `README` on most Macs. This is one of them.
+    #[error("another name differs from this one only in case or accents: {0}")]
+    NamesCollide(String),
+    /// More entries, or a longer list of them, than one move takes.
+    #[error("too many files")]
+    TooMany,
+    /// A repository that fetches missing objects when it needs them. What is
+    /// missing cannot be carried.
+    #[error("a partial clone cannot be moved: {0:?}")]
+    PartialClone(String),
+    /// `.git` is a link or not a repository git can read.
+    #[error("not a readable repository: {0:?}")]
+    Repository(String),
+    /// The same branch, tag or setting changed on both machines.
+    #[error("changed on both machines: {0}")]
+    ChangedOnBoth(String),
+    /// The move changes a branch that another worktree of the destination's
+    /// repository has checked out.
+    #[error("checked out in another worktree: {0}")]
+    CheckedOutElsewhere(String),
+}
+
+/// Why a step of a move did not succeed.
+///
+/// Every step can be asked again after any error.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[non_exhaustive]
+pub enum MoveError {
+    /// The folder is held for a move, or for another move than the one named.
+    #[error("held for a move")]
+    Held,
+    /// The work of this folder has moved away. It stays shut until a move
+    /// brings it back.
+    #[error("the work has moved away from this folder")]
+    Away,
+    /// The move was already ended on this folder.
+    #[error("the move has ended on this folder")]
+    MoveEnded,
+    /// The move was decided the other way.
+    #[error("the move was already decided: {0:?}")]
+    Decided(Decision),
+    /// A program still works in the folder, or git is in the middle of
+    /// something there.
+    #[error("still in use: {0}")]
+    Busy(String),
+    /// The source changed after its checkpoint was taken. Give the move up and
+    /// start another.
+    #[error("changed since the checkpoint: {0}")]
+    Changed(String),
+    /// The destination holds something that did not come from an earlier move.
+    /// It is never replaced.
+    #[error("the destination has work of its own: {0}")]
+    HasWork(String),
+    /// The destination's disk has too little room. Nothing was changed.
+    #[error("not enough room: {needed} bytes are needed, {free} are free")]
+    NoSpace {
+        /// What the move needs, in bytes.
+        needed: u64,
+        /// What is free, in bytes.
+        free: u64,
+    },
+    /// The files cannot be moved as they are.
+    #[error("{0}")]
+    Refused(Refusal),
+    /// Received bytes are not the ones the checkpoint names. They were thrown
+    /// away.
+    #[error("damaged on the way: {0}")]
+    Damaged(String),
+    /// A step was asked out of order, or with something this move does not
+    /// have.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    /// The other machine did not answer. The step may have been done.
+    #[error("the connection was lost")]
+    Lost,
+    /// The disk failed. When it is full, that is said here too.
+    #[error("the disk failed: {0}")]
+    Disk(String),
+    /// git failed or is missing.
+    #[error("git failed: {0}")]
+    Git(String),
+    /// The caller's record of decisions could not be read or written.
+    #[error("the record of decisions failed: {0}")]
+    Records(String),
+}
+impl From<std::io::Error> for MoveError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Disk(error.to_string())
+    }
+}
+impl From<Refusal> for MoveError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}

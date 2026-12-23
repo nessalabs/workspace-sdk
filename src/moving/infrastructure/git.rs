@@ -1,0 +1,904 @@
+//! Repositories as git itself reads and writes them, so that linked
+//! worktrees, submodules and every way of storing refs look the same.
+use super::disk::{open_file, present, read_small, Disk};
+use crate::moving::domain::{
+    sha256, travelling_state, travels, without_credentials, Blob, Change, Head, Index, LeftBehind,
+    MoveError, Refusal, Repository, StateFile, Why, KEPT_REFS,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    thread,
+};
+
+type Result<T> = std::result::Result<T, MoveError>;
+pub(crate) type Settings = BTreeMap<String, Vec<String>>;
+
+#[derive(Clone)]
+pub(crate) struct Git {
+    program: OsString,
+}
+
+/// Where a repository keeps its things. A linked worktree has a folder of its
+/// own beside the one it shares.
+struct Places {
+    own: PathBuf,
+    shared: PathBuf,
+    format: String,
+}
+
+/// What reading a repository answers.
+pub(crate) struct Read {
+    pub repository: Repository,
+    /// The travelling settings as written here, credentials included. They
+    /// never leave this machine.
+    pub raw_settings: Settings,
+    pub left_behind: Vec<LeftBehind>,
+}
+
+/// What changes in one repository that is there already.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RepositoryPlan {
+    pub refs: BTreeMap<String, Change<String>>,
+    pub settings: BTreeMap<String, Change<Vec<String>>>,
+}
+
+fn failed(output: &Output) -> MoveError {
+    let text = String::from_utf8_lossy(&output.stderr);
+    MoveError::Git(text.trim().chars().take(500).collect())
+}
+fn text(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|error| {
+        Refusal::Name(
+            String::from_utf8_lossy(error.as_bytes())
+                .chars()
+                .take(200)
+                .collect(),
+        )
+        .into()
+    })
+}
+fn is_oid(word: &str) -> bool {
+    matches!(word.len(), 40 | 64) && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl Git {
+    pub fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+        }
+    }
+    fn command(&self, at: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        for (key, _) in env::vars_os() {
+            if key.to_str().is_some_and(|key| key.starts_with("GIT_")) {
+                command.env_remove(key);
+            }
+        }
+        command
+            .current_dir(at)
+            // A folder that is no repository is not looked for further up.
+            .env("GIT_CEILING_DIRECTORIES", at.parent().unwrap_or(at))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("LC_ALL", "C")
+            .env("GIT_COMMITTER_NAME", "Workspace SDK")
+            .env("GIT_COMMITTER_EMAIL", "move@workspace.invalid")
+            .stderr(Stdio::piped())
+            .args(["--no-pager", "--literal-pathspecs"]);
+        for setting in [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "core.untrackedCache=false",
+            "gc.auto=0",
+            "maintenance.auto=false",
+        ] {
+            command.args(["-c", setting]);
+        }
+        command
+    }
+    fn finish(command: &mut Command, input: &[u8]) -> Result<Output> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| MoveError::Git(error.to_string()))?;
+        let mut stdin = child.stdin.take();
+        // Written beside the reading: either side may fill its pipe first.
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                if let Some(mut stdin) = stdin.take() {
+                    // One that ends early says why itself.
+                    let _ = stdin.write_all(input);
+                }
+            });
+            child
+                .wait_with_output()
+                .map_err(|error| MoveError::Git(error.to_string()))
+        })
+    }
+    fn ask(&self, at: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
+        Self::finish(self.command(at).args(args), input)
+    }
+    fn run(&self, at: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+        let output = self.ask(at, args, input)?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(failed(&output))
+        }
+    }
+    fn lines(&self, at: &Path, args: &[&str]) -> Result<Vec<String>> {
+        Ok(text(self.run(at, args, b"")?)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+    /// The names a command lists, each ended by a NUL.
+    fn names(&self, at: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>> {
+        Ok(self
+            .run(at, args, b"")?
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    /// Whether `folder` is the top of a repository.
+    pub fn is_repository(folder: &Path) -> Result<bool> {
+        match present(&folder.join(".git"))? {
+            None => Ok(false),
+            Some(found) if found.is_symlink() => {
+                Err(Refusal::Repository(folder.to_string_lossy().into_owned()).into())
+            }
+            Some(_) => Ok(true),
+        }
+    }
+    fn places(&self, at: &Path) -> Result<Places> {
+        let lines = self
+            .lines(
+                at,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-dir",
+                    "--git-common-dir",
+                    "--show-object-format",
+                ],
+            )
+            .map_err(|error| Refusal::Repository(format!("{}: {error}", at.display())))?;
+        let [own, shared, format] = lines.as_slice() else {
+            return Err(Refusal::Repository(at.to_string_lossy().into_owned()).into());
+        };
+        Ok(Places {
+            own: own.into(),
+            shared: shared.into(),
+            format: format.clone(),
+        })
+    }
+
+    /// The paths git ignores in the repository at `at`: a whole folder where
+    /// everything in it is.
+    pub fn ignored(&self, at: &Path) -> Result<BTreeSet<Vec<u8>>> {
+        let names = self.names(
+            at,
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ],
+        )?;
+        Ok(names
+            .into_iter()
+            .map(|mut name| {
+                if name.ends_with(b"/") {
+                    name.pop();
+                }
+                name
+            })
+            .collect())
+    }
+    /// The files that are committed exactly as they are now.
+    pub fn committed_as_is(&self, at: &Path) -> Result<BTreeSet<Vec<u8>>> {
+        if !self
+            .ask(at, &["rev-parse", "-q", "--verify", "HEAD"], b"")?
+            .status
+            .success()
+        {
+            return Ok(BTreeSet::new());
+        }
+        let mut names: BTreeSet<_> = self.names(at, &["ls-files", "-z"])?.into_iter().collect();
+        for name in self.names(at, &["diff", "--no-ext-diff", "--name-only", "-z", "HEAD"])? {
+            names.remove(&name);
+        }
+        Ok(names)
+    }
+
+    /// Read the repository at `at`, which is `path` in the folder. Its own
+    /// files that travel are kept in `keep`, each named by its contents.
+    pub fn read(&self, at: &Path, path: &str, keep: &Path, disk: &Disk) -> Result<Read> {
+        let places = self.places(at)?;
+        for lock in [
+            places.own.join("index.lock"),
+            places.own.join("HEAD.lock"),
+            places.shared.join("packed-refs.lock"),
+            places.shared.join("config.lock"),
+        ] {
+            if present(&lock)?.is_some() {
+                return Err(MoveError::Busy(format!("git holds {}", lock.display())));
+            }
+        }
+        let mut left_behind = Vec::new();
+        let named = |name: &str| {
+            if path.is_empty() {
+                format!(".git/{name}")
+            } else {
+                format!("{path}/.git/{name}")
+            }
+        };
+        let (raw_settings, settings) = self.settings(at, |key| {
+            left_behind.push(LeftBehind {
+                path: named(&format!("config:{key}")),
+                why: Why::Credential,
+            });
+        })?;
+        if has_hooks(&places.shared.join("hooks"))? {
+            left_behind.push(LeftBehind {
+                path: named("hooks"),
+                why: Why::Hook,
+            });
+        }
+        let head = self.head(at)?;
+        let mut state = Vec::new();
+        let mut words = BTreeSet::new();
+        for (name, file) in state_files(&places)? {
+            let bytes = read_small(&file)?.unwrap_or_default();
+            words.extend(
+                String::from_utf8_lossy(&bytes)
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|word| is_oid(word))
+                    .map(str::to_owned),
+            );
+            state.push(StateFile {
+                path: name,
+                blob: keep_bytes(keep, &bytes, disk)?,
+            });
+        }
+        let shallow = read_small(&places.shared.join("shallow"))?
+            .filter(|bytes| !bytes.is_empty())
+            .map(|bytes| keep_bytes(keep, &bytes, disk))
+            .transpose()?;
+        let repository = Repository {
+            path: path.to_owned(),
+            head,
+            refs: self.refs(at)?,
+            stashes: self.stashes(at)?,
+            index: self.index(at, &places, keep, disk)?,
+            state,
+            settings,
+            named_objects: self.existing(at, &words)?.into_iter().collect(),
+            shallow,
+            format: places.format,
+        };
+        Ok(Read {
+            repository,
+            raw_settings,
+            left_behind,
+        })
+    }
+
+    /// Every travelling setting, as written and as it travels.
+    fn settings(
+        &self,
+        at: &Path,
+        mut credential: impl FnMut(&str),
+    ) -> Result<(Settings, Settings)> {
+        let listed = self.run(
+            at,
+            &["config", "--local", "--no-includes", "--null", "--list"],
+            b"",
+        )?;
+        let mut listed = text(listed)?;
+        if listed
+            .split('\0')
+            .any(|item| item == "extensions.worktreeconfig\ntrue")
+        {
+            // Sparse checkouts say so in a file of the worktree's own.
+            listed += &text(self.run(
+                at,
+                &["config", "--worktree", "--no-includes", "--null", "--list"],
+                b"",
+            )?)?;
+        }
+        let (mut raw, mut stripped) = (Settings::new(), Settings::new());
+        for item in listed.split('\0').filter(|item| !item.is_empty()) {
+            let (key, value) = item.split_once('\n').unwrap_or((item, "true"));
+            if key == "extensions.partialclone"
+                || (key.starts_with("remote.") && key.ends_with(".promisor") && value != "false")
+            {
+                return Err(Refusal::PartialClone(at.to_string_lossy().into_owned()).into());
+            }
+            if !travels(key) {
+                continue;
+            }
+            raw.entry(key.to_owned())
+                .or_default()
+                .push(value.to_owned());
+            let travelling = without_credentials(key, value);
+            if travelling.as_deref() != Some(value) {
+                credential(key);
+            }
+            if let Some(value) = travelling {
+                stripped.entry(key.to_owned()).or_default().push(value);
+            }
+        }
+        Ok((raw, stripped))
+    }
+    fn head(&self, at: &Path) -> Result<Head> {
+        let output = self.ask(at, &["symbolic-ref", "-q", "HEAD"], b"")?;
+        if output.status.success() {
+            return Ok(Head::Branch(text(output.stdout)?.trim().to_owned()));
+        }
+        let commit = self.run(at, &["rev-parse", "--verify", "HEAD"], b"")?;
+        Ok(Head::Commit(text(commit)?.trim().to_owned()))
+    }
+    fn refs(&self, at: &Path) -> Result<BTreeMap<String, String>> {
+        let listed = self.lines(
+            at,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(symref)",
+            ],
+        )?;
+        Ok(listed
+            .iter()
+            .filter_map(|line| {
+                let mut words = line.split(' ');
+                let (name, object) = (words.next()?, words.next()?);
+                let follows = words.next().unwrap_or_default();
+                let value = if follows.is_empty() {
+                    object.to_owned()
+                } else {
+                    format!("ref: {follows}")
+                };
+                (name != "refs/stash" && !name.starts_with(KEPT_REFS))
+                    .then(|| (name.to_owned(), value))
+            })
+            .collect())
+    }
+    fn stashes(&self, at: &Path) -> Result<Vec<(String, String)>> {
+        let output = self.ask(at, &["rev-parse", "-q", "--verify", "refs/stash"], b"")?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        let listed = text(self.run(at, &["stash", "list", "--format=%H %gs"], b"")?)?;
+        let stashes: Vec<_> = listed
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(commit, message)| (commit.to_owned(), message.to_owned()))
+            .collect();
+        if stashes.is_empty() {
+            // Kept without a log, so there is only the newest.
+            return Ok(vec![(
+                text(output.stdout)?.trim().to_owned(),
+                "stash".into(),
+            )]);
+        }
+        Ok(stashes)
+    }
+    fn index(&self, at: &Path, places: &Places, keep: &Path, disk: &Disk) -> Result<Option<Index>> {
+        let file = places.own.join("index");
+        if present(&file)?.is_none() {
+            return Ok(None);
+        }
+        // Made whole in a copy: part of it can be in a file beside it.
+        disk.step("index copy")?;
+        let copy = keep.join("index.copy");
+        disk.remove(&copy)?;
+        fs::copy(&file, &copy)?;
+        let with_copy = |args: &[&str]| {
+            let output = Self::finish(
+                self.command(at).env("GIT_INDEX_FILE", &copy).args(args),
+                b"",
+            )?;
+            output
+                .status
+                .success()
+                .then_some(output.stdout.clone())
+                .ok_or_else(|| failed(&output))
+        };
+        with_copy(&[
+            "update-index",
+            "--no-split-index",
+            "--no-untracked-cache",
+            "--no-fsmonitor",
+        ])?;
+        let listing = with_copy(&["ls-files", "--stage", "-v", "-z"])?;
+        let bytes = read_small(&copy)?.unwrap_or_default();
+        disk.remove(&copy)?;
+        Ok(Some(Index {
+            listing: sha256(&listing),
+            file: keep_bytes(keep, &bytes, disk)?,
+        }))
+    }
+    /// Those of `objects` that are here.
+    pub fn existing(&self, at: &Path, objects: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        if objects.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let input = objects.iter().map(|o| format!("{o}\n")).collect::<String>();
+        let format = "--batch-check=%(objectname) %(objecttype)";
+        let found = text(self.run(at, &["cat-file", format], input.as_bytes())?)?;
+        Ok(found
+            .lines()
+            .filter(|line| !line.ends_with(" missing"))
+            .filter_map(|line| line.split(' ').next())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Write a pack of everything `repository` needs beyond `has` to `to`, or
+    /// answer `false` when that is nothing.
+    pub fn pack(
+        &self,
+        at: &Path,
+        repository: &Repository,
+        has: &[String],
+        to: &Path,
+    ) -> Result<bool> {
+        let has = has.iter().filter(|o| is_oid(o)).cloned().collect();
+        let mut input = String::new();
+        for tip in repository.tips() {
+            input.push_str(tip);
+            input.push('\n');
+        }
+        for object in self.existing(at, &has)? {
+            input.push_str(&format!("^{object}\n"));
+        }
+        let mut command = self.command(at);
+        command.args([
+            "pack-objects",
+            "--revs",
+            "--stdout",
+            "--thin",
+            "--delta-base-offset",
+            "-q",
+        ]);
+        if repository.index.is_some() {
+            command.arg("--indexed-objects");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(File::create(to)?)
+            .spawn()
+            .map_err(|error| MoveError::Git(error.to_string()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| MoveError::Git(error.to_string()))?;
+        if !output.status.success() {
+            return Err(failed(&output));
+        }
+        // A pack's header ends with the number of objects.
+        let mut header = [0; 12];
+        std::io::Read::read_exact(&mut open_file(to)?, &mut header)?;
+        Ok(header[8..] != [0; 4])
+    }
+
+    /// Make an empty repository.
+    pub fn create(&self, at: &Path, format: &str, disk: &Disk) -> Result<()> {
+        disk.step("git init")?;
+        let format = format!("--object-format={format}");
+        self.run(at, &["init", "-q", "--template=", &format], b"")
+            .map(drop)
+    }
+    /// Take in the objects of `pack`. They change nothing until a ref names
+    /// them.
+    pub fn unpack(&self, at: &Path, pack: &Path, disk: &Disk) -> Result<()> {
+        disk.step("git unpack")?;
+        let output = self
+            .command(at)
+            .args(["index-pack", "--stdin", "--fix-thin"])
+            .stdin(open_file(pack)?)
+            .stdout(Stdio::piped())
+            .output()
+            .map_err(|error| MoveError::Git(error.to_string()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(failed(&output))
+        }
+    }
+    /// Make sure every object `repository` needs is here.
+    pub fn complete(&self, at: &Path, repository: &Repository, kept: &Path) -> Result<()> {
+        let tips = repository
+            .tips()
+            .iter()
+            .map(|tip| format!("{tip}\n"))
+            .collect::<String>();
+        self.run(
+            at,
+            &[
+                "rev-list",
+                "--objects",
+                "--quiet",
+                "--stdin",
+                "--not",
+                "--all",
+            ],
+            tips.as_bytes(),
+        )?;
+        let Some(index) = &repository.index else {
+            return Ok(());
+        };
+        let file = kept.join(&index.file.sha256);
+        let mut command = self.command(at);
+        command
+            .env("GIT_INDEX_FILE", &file)
+            .args(["ls-files", "--stage", "-z"]);
+        let output = Self::finish(&mut command, b"")?;
+        if !output.status.success() {
+            return Err(failed(&output));
+        }
+        let staged: BTreeSet<String> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|line| std::str::from_utf8(line.split(|b| *b == b'\t').next()?).ok())
+            .filter(|line| !line.starts_with("160000 "))
+            .filter_map(|line| line.split(' ').nth(1))
+            .map(str::to_owned)
+            .collect();
+        if self.existing(at, &staged)? != staged {
+            return Err(MoveError::Damaged("staged files are missing".into()));
+        }
+        Ok(())
+    }
+
+    /// Bring refs from what they are to what `changes` says, or back.
+    pub fn change_refs(
+        &self,
+        at: &Path,
+        changes: &BTreeMap<String, Change<String>>,
+        back: bool,
+        disk: &Disk,
+    ) -> Result<()> {
+        let now = self.refs(at)?;
+        let (mut gone, mut set, mut follow) = (String::new(), String::new(), Vec::new());
+        for (name, change) in changes {
+            let (from, to) = if back {
+                (&change.to, &change.from)
+            } else {
+                (&change.from, &change.to)
+            };
+            let is = now.get(name);
+            if is == to.as_ref() {
+                continue;
+            }
+            if is != from.as_ref() {
+                if back {
+                    // Someone else's change since then stays.
+                    continue;
+                }
+                return Err(Refusal::ChangedOnBoth(name.clone()).into());
+            }
+            match (is, to) {
+                (Some(old), _) if old.starts_with("ref: ") => {
+                    disk.step("git ref")?;
+                    self.run(at, &["symbolic-ref", "-d", name], b"")?;
+                    match to {
+                        Some(to) if to.starts_with("ref: ") => follow.push((name, to)),
+                        Some(to) => set.push_str(&format!("create {name}\0{to}\0")),
+                        None => {}
+                    }
+                }
+                (Some(old), None) => gone.push_str(&format!("delete {name}\0{old}\0")),
+                (Some(old), Some(to)) if to.starts_with("ref: ") => {
+                    gone.push_str(&format!("delete {name}\0{old}\0"));
+                    follow.push((name, to));
+                }
+                (Some(old), Some(to)) => set.push_str(&format!("update {name}\0{to}\0{old}\0")),
+                (None, Some(to)) if to.starts_with("ref: ") => follow.push((name, to)),
+                (None, Some(to)) => set.push_str(&format!("create {name}\0{to}\0")),
+                (None, None) => {}
+            }
+        }
+        // First what goes: `a` has to be gone before `a/b` can be made.
+        for batch in [gone, set] {
+            if !batch.is_empty() {
+                disk.step("git refs")?;
+                self.run(
+                    at,
+                    &["update-ref", "--stdin", "-z", "-m", "moved"],
+                    batch.as_bytes(),
+                )?;
+            }
+        }
+        for (name, to) in follow {
+            disk.step("git ref")?;
+            let target = to.strip_prefix("ref: ").unwrap_or(to);
+            self.run(at, &["symbolic-ref", name, target], b"")?;
+        }
+        Ok(())
+    }
+    /// Bring settings to what `changes` says. Going back, `raw` has them with
+    /// their credentials.
+    pub fn change_settings(
+        &self,
+        at: &Path,
+        changes: &BTreeMap<String, Change<Vec<String>>>,
+        back: Option<&Settings>,
+        disk: &Disk,
+    ) -> Result<()> {
+        let (_, now) = self.settings(at, |_| {})?;
+        let file = self.places(at)?.shared.join("config");
+        let name = file
+            .to_str()
+            .ok_or_else(|| Refusal::Name(file.to_string_lossy().into()))?;
+        let mut added = String::new();
+        for (key, change) in changes {
+            let is = now.get(key);
+            let to = if back.is_some() {
+                &change.from
+            } else {
+                &change.to
+            };
+            if is == to.as_ref() {
+                continue;
+            }
+            if back.is_some() && is.is_some() && is != change.to.as_ref() {
+                continue;
+            }
+            if is.is_some() {
+                disk.step("git config")?;
+                let output = self.ask(at, &["config", "--file", name, "--unset-all", key], b"")?;
+                // 5: it is not in this file.
+                if !output.status.success() && output.status.code() != Some(5) {
+                    return Err(failed(&output));
+                }
+            }
+            let values = match back {
+                Some(raw) => raw.get(key),
+                None => to.as_ref(),
+            };
+            for value in values.into_iter().flatten() {
+                added.push_str(&written(key, value));
+            }
+        }
+        if !added.is_empty() {
+            disk.step("git config")?;
+            let mut bytes = read_small(&file)?.unwrap_or_default();
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                bytes.push(b'\n');
+            }
+            bytes.extend_from_slice(added.as_bytes());
+            let mode = fs::metadata(&file)?.permissions();
+            disk.save(&file, &bytes)?;
+            fs::set_permissions(&file, mode)?;
+        }
+        Ok(())
+    }
+    /// Bring stashes, unfinished work, the index and what is checked out to
+    /// what `wanted` says. The bytes are in `kept`.
+    pub fn check_out(
+        &self,
+        at: &Path,
+        wanted: &Repository,
+        kept: &Path,
+        disk: &Disk,
+    ) -> Result<()> {
+        let places = self.places(at)?;
+        if self.stashes(at)? != wanted.stashes {
+            disk.step("git stash")?;
+            let there = self.ask(at, &["rev-parse", "-q", "--verify", "refs/stash"], b"")?;
+            if there.status.success() {
+                self.run(at, &["update-ref", "-d", "refs/stash"], b"")?;
+            }
+            for (commit, message) in wanted.stashes.iter().rev() {
+                disk.step("git stash")?;
+                self.run(at, &["stash", "store", "-q", "-m", message, commit], b"")?;
+            }
+        }
+        let keep: BTreeSet<&str> = wanted.state.iter().map(|file| file.path.as_str()).collect();
+        for (name, file) in state_files(&places)? {
+            if !keep.contains(name.as_str()) {
+                disk.remove(&file)?;
+            }
+        }
+        for folder in ["rebase-merge", "rebase-apply", "sequencer"] {
+            if !keep
+                .iter()
+                .any(|name| name.starts_with(&format!("{folder}/")))
+            {
+                disk.remove(&places.own.join(folder))?;
+            }
+        }
+        for file in &wanted.state {
+            let to = places.of_state(&file.path);
+            let bytes = kept_bytes(kept, &file.blob)?;
+            if read_small(&to)?.as_ref() != Some(&bytes) {
+                if let Some(folder) = to.parent() {
+                    fs::create_dir_all(folder)?;
+                }
+                disk.save(&to, &bytes)?;
+            }
+        }
+        let index = places.own.join("index");
+        match &wanted.index {
+            Some(wanted) => disk.save(&index, &kept_bytes(kept, &wanted.file)?)?,
+            None => disk.remove(&index)?,
+        }
+        disk.step("git head")?;
+        match &wanted.head {
+            Head::Branch(branch) => self.run(at, &["symbolic-ref", "HEAD", branch], b"")?,
+            Head::Commit(commit) => self.run(
+                at,
+                &["update-ref", "--no-deref", "-m", "moved", "HEAD", commit],
+                b"",
+            )?,
+        };
+        Ok(())
+    }
+    /// Cut the history of a new repository where the source's is cut.
+    pub fn cut_short(&self, at: &Path, shallow: &[u8], disk: &Disk) -> Result<()> {
+        disk.save(&self.places(at)?.shared.join("shallow"), shallow)
+    }
+
+    /// The branches that other worktrees of the same repository have checked
+    /// out.
+    pub fn checked_out_elsewhere(&self, at: &Path) -> Result<BTreeSet<String>> {
+        let own = fs::canonicalize(at)?;
+        let mut elsewhere = BTreeSet::new();
+        let mut here = false;
+        for line in self.lines(at, &["worktree", "list", "--porcelain"])? {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                here = fs::canonicalize(path).is_ok_and(|path| path == own);
+            } else if let Some(branch) = line.strip_prefix("branch ").filter(|_| !here) {
+                elsewhere.insert(branch.to_owned());
+            }
+        }
+        Ok(elsewhere)
+    }
+    /// Keep `objects` from being cleaned up, under `name`.
+    pub fn protect(
+        &self,
+        at: &Path,
+        name: &str,
+        objects: &BTreeSet<&str>,
+        disk: &Disk,
+    ) -> Result<()> {
+        let batch = objects
+            .iter()
+            .enumerate()
+            .map(|(n, object)| format!("update {KEPT_REFS}{name}/{n}\0{object}\0\0"))
+            .collect::<String>();
+        disk.step("git protect")?;
+        self.run(at, &["update-ref", "--stdin", "-z"], batch.as_bytes())
+            .map(drop)
+    }
+    pub fn unprotect(&self, at: &Path, name: &str, disk: &Disk) -> Result<()> {
+        let refs = self.lines(
+            at,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("{KEPT_REFS}{name}/"),
+            ],
+        )?;
+        let batch = refs
+            .iter()
+            .map(|name| format!("delete {name}\0\0"))
+            .collect::<String>();
+        disk.step("git unprotect")?;
+        self.run(at, &["update-ref", "--stdin", "-z"], batch.as_bytes())
+            .map(drop)
+    }
+}
+
+impl Places {
+    /// Where a travelling file of git's own is.
+    fn of_state(&self, name: &str) -> PathBuf {
+        if name == "info/exclude" {
+            self.shared.join(name)
+        } else {
+            self.own.join(name)
+        }
+    }
+}
+
+/// A setting as git writes it.
+fn written(key: &str, value: &str) -> String {
+    let quoted = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
+    let value = quoted(value).replace('\n', "\\n").replace('\t', "\\t");
+    match rest.rsplit_once('.') {
+        Some((name, last)) => format!("[{section} \"{}\"]\n\t{last} = \"{value}\"\n", quoted(name)),
+        None => format!("[{section}]\n\t{rest} = \"{value}\"\n"),
+    }
+}
+
+/// The files of git's own that travel and are there, by name.
+fn state_files(places: &Places) -> Result<BTreeMap<String, PathBuf>> {
+    let mut found = BTreeMap::new();
+    for child in fs::read_dir(&places.own)? {
+        if let Some(name) = child?
+            .file_name()
+            .to_str()
+            .filter(|name| travelling_state(name))
+        {
+            found.insert(name.to_owned(), places.own.join(name));
+        }
+    }
+    for name in ["info/exclude", "info/sparse-checkout"] {
+        let file = places.of_state(name);
+        if present(&file)?.is_some() {
+            found.insert(name.to_owned(), file);
+        }
+    }
+    let mut folders: Vec<String> = ["rebase-merge", "rebase-apply", "sequencer"]
+        .map(str::to_owned)
+        .into();
+    while let Some(folder) = folders.pop() {
+        let path = places.own.join(&folder);
+        if present(&path)?.is_none_or(|found| !found.is_dir()) {
+            continue;
+        }
+        for child in fs::read_dir(&path)? {
+            let child = child?;
+            let name = child
+                .file_name()
+                .into_string()
+                .map_err(|name| Refusal::Name(name.to_string_lossy().into_owned()))?;
+            let name = format!("{folder}/{name}");
+            if child.file_type()?.is_dir() {
+                folders.push(name);
+            } else {
+                found.insert(name, child.path());
+            }
+        }
+    }
+    found.retain(|_, file| fs::symlink_metadata(file).is_ok_and(|found| found.is_file()));
+    Ok(found)
+}
+fn has_hooks(folder: &Path) -> Result<bool> {
+    if present(folder)?.is_none_or(|found| !found.is_dir()) {
+        return Ok(false);
+    }
+    for child in fs::read_dir(folder)? {
+        if Path::new(&child?.file_name()).extension() != Some(OsStr::new("sample")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// Keep `bytes` in the folder `keep` under their name.
+fn keep_bytes(keep: &Path, bytes: &[u8], disk: &Disk) -> Result<Blob> {
+    let blob = Blob {
+        sha256: sha256(bytes),
+        size: bytes.len() as u64,
+    };
+    let to = keep.join(&blob.sha256);
+    if present(&to)?.is_none() {
+        disk.save(&to, bytes)?;
+    }
+    Ok(blob)
+}
+/// The bytes kept under `blob`'s name.
+pub(crate) fn kept_bytes(kept: &Path, blob: &Blob) -> Result<Vec<u8>> {
+    let bytes = read_small(&kept.join(&blob.sha256))?
+        .ok_or_else(|| MoveError::InvalidInput("not everything was received".into()))?;
+    if sha256(&bytes) != blob.sha256 {
+        return Err(MoveError::Damaged(blob.sha256.clone()));
+    }
+    Ok(bytes)
+}

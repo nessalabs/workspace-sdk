@@ -6,6 +6,8 @@ mod error;
 #[cfg(feature = "portability")]
 pub mod git;
 pub mod infrastructure;
+#[cfg(all(feature = "portability", unix))]
+pub mod moving;
 pub mod ports;
 pub mod providers;
 pub mod runtime;

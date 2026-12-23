@@ -11,7 +11,7 @@ preparation and `Machines`. Optional features add the rest:
 | Feature | Default | Adds |
 | --- | --- | --- |
 | `boat` | yes | The Boat provider (`BoatProvider`) and the reexported `boat_client`. |
-| `portability` | no | Workspace portability: checkpoints (`checkpoint` engine), `SyncService` sync and handoff, `RecoveryService`, Git worktree helpers (`git`), `DirectoryObserver` and the `FileBrowsing` (`list_directory`, `read_versioned_file`, `publish_file`) and `TreeTransfers` (`export_tree`, `import_tree`, `remove_transfer`) backend capabilities with their supervisor operations. |
+| `portability` | no | Workspace portability: checkpoints (`checkpoint` engine), `SyncService` sync and handoff, `RecoveryService`, Git worktree helpers (`git`), `DirectoryObserver` and the `FileBrowsing` (`list_directory`, `read_versioned_file`, `publish_file`) and `TreeTransfers` (`export_tree`, `import_tree`, `remove_transfer`) backend capabilities with their supervisor operations; and on Unix `moving`, which takes a project's folder to another machine and back. |
 | `container` | no | The Docker/Podman-compatible `ContainerProvider`. |
 | `space` | no | The SPACE attachment provider (`SpaceProvider`). |
 | `agent37` | no | Agent37 Cloud (`Agent37Machines`, `Agent37Cloud`, `Agent37Provider`). |

@@ -71,7 +71,7 @@ impl ScanBudget {
     }
 }
 
-fn load_ignore(directory: &Path, name: &str) -> Result<Option<Gitignore>> {
+pub(crate) fn load_ignore(directory: &Path, name: &str) -> Result<Option<Gitignore>> {
     let path = directory.join(name);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -101,7 +101,7 @@ fn load_ignore(directory: &Path, name: &str) -> Result<Option<Gitignore>> {
     })?))
 }
 
-fn ignored(rules: &[Gitignore], path: &Path, is_directory: bool) -> bool {
+pub(crate) fn ignored(rules: &[Gitignore], path: &Path, is_directory: bool) -> bool {
     let mut excluded = false;
     for rule in rules {
         let matched = rule.matched_path_or_any_parents(path, is_directory);

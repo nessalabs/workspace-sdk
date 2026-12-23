@@ -26,6 +26,10 @@ pub unsafe fn run_cli() -> i32 {
         println!("workspace-supervisor 1 {} {}", OS, ARCH);
         return 0;
     }
+    #[cfg(all(feature = "portability", unix))]
+    if args.len() == 2 && args[0] == crate::moving::SERVE_ARGUMENT {
+        return serve_folder(&args[1]);
+    }
     let input: Result<(Box<dyn Read>, Option<SupervisorContext>)> = if args.is_empty() {
         Ok((Box::new(io::stdin()), None))
     } else if args.len() == 2 && args[0] == "--request-file" {
@@ -35,7 +39,7 @@ pub unsafe fn run_cli() -> i32 {
         })()
     } else {
         Err(Error::InvalidInput(
-            "expected stdin request, --request-file PATH, or --version".into(),
+            "expected stdin request, --request-file PATH, --serve-folder PATH, or --version".into(),
         ))
     };
     let result = input.and_then(|(input, context)| {
@@ -60,5 +64,30 @@ pub unsafe fn run_cli() -> i32 {
             0
         }
         Err(_) => 1,
+    }
+}
+
+/// Serve one folder for a move until standard input ends. Nothing is forked on
+/// this path, so it may start threads.
+#[cfg(all(feature = "portability", unix))]
+fn serve_folder(root: &str) -> i32 {
+    use crate::moving::{serve, Folder};
+    use tokio::io::{stdin, stdout, BufReader};
+    let served = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())
+        .and_then(|runtime| {
+            let folder = Folder::open(root).map_err(|error| error.to_string())?;
+            runtime
+                .block_on(serve(&folder, BufReader::new(stdin()), stdout()))
+                .map_err(|error| error.to_string())
+        });
+    match served {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("workspace-supervisor: {error}");
+            1
+        }
     }
 }

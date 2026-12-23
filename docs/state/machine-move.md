@@ -54,7 +54,7 @@ stateDiagram-v2
 | MOVE-004 | A machine is removed only after the move was decided for the other one, and the source only when the destination also has the checkpoint. | `SomewhereToGo` (controls `remove-an-unsettled-source`, `remove-an-unsettled-destination`) |
 | MOVE-005 | A release ends the move on its machine for good, held or not. A `leave` or `arrive` that lands afterwards answers `MoveEnded` and changes nothing, so new work is never replaced and a machine is never held by a move that is over. | `NewWorkIsKept`, `NeverStuck`; `a_late_step_never_undoes_a_move` |
 
-MOVE-003 and MOVE-004 are the application's to keep: the SDK sees one machine at a time and cannot tell that both sides were released. The piece that builds moving files decides whether the SDK records the decision too.
+MOVE-003 and MOVE-004 are the application's to keep: `IMachines` sees one machine at a time and cannot tell that both sides were released. [Moving the files of a piece of work](folder-move.md) does see both ends, so there the SDK saves the decision itself. It holds a project's folder instead of a machine, which works today on every cloud.
 
 MOVE-001 and MOVE-005 are the cloud adapter's to keep. A check in one request and the act in another would leave a gap for a late request, so the hold and the ended moves have to be read by the request that acts. An adapter that cannot do that must not offer moves. The ended moves are kept with the machine: one key for each move it took part in.
 
