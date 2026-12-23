@@ -4,14 +4,14 @@ use super::{
     control::{Control, CONTROL},
     disk::{digest_file, open_file, present},
     git::{kept_bytes, Git, OwnWork, RepositoryPlan, Stashes, Way},
-    layout::{all_come_back, holds_repository, own_git_stays, stamp, Copied},
+    layout::{all_come_back, can_stay, holds_repository, own_git_stays, stamp, Copied},
     walk::{difference, has_strays, joined, Compare},
 };
 use crate::{
     domain::machines::MoveKey,
     moving::{
         domain::{check_path, git_name, plan, Change, Phase, Stage},
-        Blob, Checkpoint, Entry, MoveError, Packed, Refusal, Repository, Why,
+        Blob, Checkpoint, Entry, Head, MoveError, Packed, Refusal, Repository, Why,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,9 @@ impl Plan {
     ) -> Result<Self> {
         let there = before.repository_paths();
         all_come_back(root, git_stays, &there, &incoming.repository_paths())?;
+        if let Some(arriving) = incoming.repository("").filter(|_| git_stays) {
+            can_stay(&arriving.refs)?;
+        }
         let mut repositories = BTreeMap::new();
         for wanted in &incoming.repositories {
             let Some(there) = before.repository(&wanted.path) else {
@@ -114,10 +117,13 @@ fn not_elsewhere(
     changes: &RepositoryPlan,
 ) -> Result<()> {
     let elsewhere = git.checked_out_elsewhere(at)?;
-    let changed = changes.refs.keys().map(String::as_str);
-    let mut changed = changed.chain(wanted.branch());
+    let head = match &wanted.head {
+        Head::Branch(name) => Some(name),
+        Head::Commit(_) => None,
+    };
+    let mut changed = changes.refs.keys().chain(head);
     match changed.find(|name| elsewhere.contains(*name)) {
-        Some(branch) => Err(Refusal::CheckedOutElsewhere(branch.to_owned()).into()),
+        Some(branch) => Err(Refusal::CheckedOutElsewhere(branch.clone()).into()),
         None => Ok(()),
     }
 }

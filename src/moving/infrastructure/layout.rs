@@ -44,6 +44,7 @@ pub(crate) fn own_git_stays(
     for path in repositories {
         if path.is_empty() && stays_in_place(git, root)? {
             stays = true;
+            can_stay(&git.refs(root)?)?;
         }
         let at = root.join(path);
         let own = at.join(".git");
@@ -77,6 +78,26 @@ pub(crate) fn own_git_stays(
 pub(crate) fn stays_in_place(git: &Git, root: &Path) -> Result<bool> {
     let is_folder = present(&root.join(".git"))?.is_some_and(|found| found.is_dir());
     Ok(!is_folder || git.is_shared(root)?)
+}
+
+/// Make sure that a repository with `refs` can be changed where it is. While a
+/// branch only stands for another one, git says of `HEAD` and of each worktree
+/// where that ends. A move can change that, and then nobody can tell what
+/// someone had checked out.
+pub(crate) fn can_stay(refs: &BTreeMap<String, String>) -> Result<()> {
+    let stands_for = |(name, value): &(&String, &String)| {
+        name.starts_with("refs/heads/") && value.starts_with("ref: ")
+    };
+    match refs.iter().find(stands_for) {
+        Some((name, _)) => {
+            let why = "other worktrees share it, or it is kept elsewhere";
+            Err(refused(
+                "",
+                &format!("{name} only stands for another branch, and {why}"),
+            ))
+        }
+        None => Ok(()),
+    }
 }
 
 /// Make sure that every repository which others need here arrives. `there` are

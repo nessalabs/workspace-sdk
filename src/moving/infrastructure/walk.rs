@@ -8,7 +8,7 @@ use crate::{
     checkpoint::{ignored, load_ignore},
     moving::{
         domain::{control_name, git_name, rebuilt_name, secret_path, MAX_PATH},
-        Checkpoint, Entry, LeftBehind, MoveError, Refusal, Repository, Why, MAX_ENTRIES,
+        Checkpoint, Entry, Head, LeftBehind, MoveError, Refusal, Repository, Why, MAX_ENTRIES,
     },
 };
 use ::ignore::gitignore::Gitignore;
@@ -352,7 +352,10 @@ fn differing_repository(
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect::<BTreeMap<_, _>>()
     };
-    let branch = |repository: &Repository| repository.refs.get(repository.branch()?).cloned();
+    let branch = |repository: &Repository| match &repository.head {
+        Head::Branch(name) => repository.refs.get(name).cloned(),
+        Head::Commit(_) => None,
+    };
     let staged = |repository: &Repository| repository.index.as_ref().map(|i| i.listing.clone());
     if now.format != expected.format {
         Some("object format")

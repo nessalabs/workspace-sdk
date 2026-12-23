@@ -380,23 +380,16 @@ impl Git {
         }
         Ok(settings)
     }
-    /// What `HEAD` itself says. git answers with where it ends, which changes
-    /// when a branch starts to stand for another one.
     fn head(&self, at: &Path) -> Result<Head> {
         let output = self.ask(at, &["symbolic-ref", "-q", "HEAD"], b"")?;
         if output.status.success() {
-            let file = read_small(&self.places(at)?.own.join("HEAD"))?.unwrap_or_default();
-            let said = text(file)?;
-            // The file is only a stand-in where refs are kept in a table.
-            let named = said.trim().strip_prefix("ref: ");
-            let named = named.filter(|name| *name != "refs/heads/.invalid");
-            let ends = text(output.stdout)?;
-            return Ok(Head::Branch(named.unwrap_or(ends.trim()).to_owned()));
+            return Ok(Head::Branch(text(output.stdout)?.trim().to_owned()));
         }
         let commit = self.run(at, &["rev-parse", "--verify", "HEAD"], b"")?;
         Ok(Head::Commit(text(commit)?.trim().to_owned()))
     }
-    fn refs(&self, at: &Path) -> Result<BTreeMap<String, String>> {
+    /// The value of each ref, or `ref: ` and the one it stands for.
+    pub fn refs(&self, at: &Path) -> Result<BTreeMap<String, String>> {
         let listed = self.lines(
             at,
             &[
@@ -636,12 +629,10 @@ impl Git {
             needed = self.checked_out_elsewhere(at)?;
             // It may have been on a branch that had no commit yet.
             let own = self.head(at)?;
-            if let Head::Branch(name) = own.clone() {
-                let new = changes.get(&name).is_some_and(|c| c.from.is_none());
-                if new && before != Some(&own) {
-                    let follows = now.get(&name).and_then(|v| v.strip_prefix("ref: "));
-                    needed.extend(follows.map(str::to_owned));
-                    needed.insert(name);
+            if before != Some(&own) {
+                if let Head::Branch(own) = own {
+                    let new = changes.get(&own).is_some_and(|c| c.from.is_none());
+                    needed.extend(new.then_some(own));
                 }
             }
         }

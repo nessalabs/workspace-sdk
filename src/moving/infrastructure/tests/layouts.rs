@@ -53,7 +53,15 @@ fn during(name: &'static str, n: u64, act: impl Fn() + Send + Sync + 'static) ->
 #[tokio::test]
 async fn what_could_not_come_back_does_not_leave() {
     type Make = fn(&Lab);
-    let layouts: [(&str, Make); 10] = [
+    let layouts: [(&str, Make); 11] = [
+        (
+            ".: refs/heads/old only stands for another branch, and other worktrees share it, or it is kept elsewhere",
+            |lab| {
+                first(&lab.a);
+                worktree(lab, &lab.a);
+                git(&lab.a, &["symbolic-ref", "refs/heads/old", "refs/heads/main"]);
+            },
+        ),
         ("sub: it borrows objects by a relative path", |lab| {
             submodule(lab, &lab.a, "sub");
             let relative = "../../../../../library/.git/objects\n";
@@ -422,18 +430,44 @@ async fn giving_up_leaves_the_branch_this_folder_was_switched_to() {
     assert_eq!(open(&lab.a).kept().await.unwrap(), [key("two")]);
 }
 
-/// Fails once, at the given save.
-fn crash_once(step: u64) -> Fault {
-    let flushes = AtomicU64::new(0);
-    Arc::new(move |name| {
-        if name == "flush" && flushes.fetch_add(1, Ordering::SeqCst) == step {
-            return Err(io::Error::other("a crash"));
+#[tokio::test]
+async fn a_branch_without_commits_is_one_again_when_a_move_is_undone() {
+    // Fails once at each step of the way back, then is given up or goes on.
+    for (step, given_up) in (1..6).flat_map(|step| [(step, true), (step, false)]) {
+        let lab = Lab::new();
+        first(&lab.a);
+        worktree(&lab, &lab.a);
+        git(&lab.a, &["checkout", "-q", "--orphan", "fresh"]);
+        let refs = git(&lab.a, &["for-each-ref"]);
+        let status = git(&lab.a, &["status", "--short"]);
+        lab.carry("one", &lab.a, &lab.b).await.unwrap();
+        commit(&lab.b, "from the box");
+        let flushes = AtomicU64::new(0);
+        let crash: Fault = Arc::new(move |name| {
+            if name == "flush" && flushes.fetch_add(1, Ordering::SeqCst) == step {
+                return Err(io::Error::other("a crash"));
+            }
+            Ok(())
+        });
+        let to = open_with(&lab.a, Some(crash));
+        let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
+        assert!(matches!(answer, Err(MoveError::Disk(_))), "{answer:?}");
+        let mut next = "two";
+        if given_up {
+            lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+            assert_eq!(git(&lab.a, &["for-each-ref"]), refs);
+            assert_eq!(git(&lab.a, &["status", "--short"]), status);
+            assert_eq!(open(&lab.a).kept().await.unwrap(), []);
+            next = "three";
         }
-        Ok(())
-    })
+        lab.carry(next, &lab.b, &lab.a).await.unwrap();
+        let on = git(&lab.a, &["log", "-1", "--format=%s"]);
+        assert_eq!(on.trim(), "from the box");
+    }
 }
 
-/// `main`, or the branch that is checked out, becomes a name for `trunk`.
+/// The branch that is checked out gets another name, and its old name stands
+/// for the new one.
 fn rename_and_keep_the_name(at: &Path) {
     let on = git(at, &["symbolic-ref", "HEAD"]);
     git(at, &["branch", "-m", "trunk"]);
@@ -441,98 +475,79 @@ fn rename_and_keep_the_name(at: &Path) {
 }
 
 #[tokio::test]
-async fn what_was_checked_out_is_so_again_when_a_move_is_undone() {
-    type Prepare = fn(&Path);
-    let nothing: Prepare = |_| {};
-    let unborn: Prepare = |at| drop(git(at, &["checkout", "-q", "--orphan", "fresh"]));
-    let alias: Prepare = |at| {
-        git(at, &["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
-        git(at, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
-    };
-    let cases = [
-        (unborn, nothing),
-        (unborn, rename_and_keep_the_name as Prepare),
-        (nothing, rename_and_keep_the_name),
-        (alias, nothing),
-    ];
-    // Fails once at each step of the way back, then is given up or goes on.
-    let steps = (1..6).flat_map(|step| [(step, true), (step, false)]);
-    for ((before, there), (step, given_up)) in steps.flat_map(|step| cases.map(|case| (case, step)))
-    {
+async fn a_second_name_for_a_branch_does_not_arrive_where_worktrees_share_branches() {
+    let lab = Lab::new();
+    first(&lab.a);
+    worktree(&lab, &lab.a);
+    let refs = git(&lab.a, &["for-each-ref"]);
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    commit(&lab.b, "from the box");
+    rename_and_keep_the_name(&lab.b);
+    let why = refusal(lab.carry("two", &lab.b, &lab.a).await);
+    assert!(why.contains("refs/heads/main"), "{why}");
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    assert_eq!(git(&lab.a, &["for-each-ref"]), refs);
+    git(&lab.b, &["symbolic-ref", "-d", "refs/heads/main"]);
+    lab.carry("three", &lab.b, &lab.a).await.unwrap();
+    let on = git(&lab.a, &["log", "-1", "--format=%s %D"]);
+    assert_eq!(on.trim(), "from the box HEAD -> trunk");
+}
+
+#[tokio::test]
+async fn a_second_name_for_a_branch_goes_there_and_comes_back_without_worktrees() {
+    for step in 1..6 {
         let lab = Lab::new();
         first(&lab.a);
-        worktree(&lab, &lab.a);
-        before(&lab.a);
-        let head = read(&lab.a, ".git/HEAD");
         let refs = git(&lab.a, &["for-each-ref"]);
-        let status = git(&lab.a, &["status", "--short"]);
         lab.carry("one", &lab.a, &lab.b).await.unwrap();
         commit(&lab.b, "from the box");
-        there(&lab.b);
-        let to = open_with(&lab.a, Some(crash_once(step)));
+        rename_and_keep_the_name(&lab.b);
+        let flushes = AtomicU64::new(0);
+        let crash: Fault = Arc::new(move |name| {
+            if name == "flush" && flushes.fetch_add(1, Ordering::SeqCst) == step {
+                return Err(io::Error::other("a crash"));
+            }
+            Ok(())
+        });
+        let to = open_with(&lab.a, Some(crash));
         let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
         assert!(matches!(answer, Err(MoveError::Disk(_))), "{answer:?}");
-        let mut next = "two";
-        if given_up {
-            lab.give_up("two", &lab.b, &lab.a).await.unwrap();
-            assert_eq!(read(&lab.a, ".git/HEAD"), head);
-            assert_eq!(git(&lab.a, &["for-each-ref"]), refs);
-            assert_eq!(git(&lab.a, &["status", "--short"]), status);
-            assert_eq!(open(&lab.a).kept().await.unwrap(), []);
-            commit(&lab.b, "more from the box");
-            next = "three";
-        }
-        lab.carry(next, &lab.b, &lab.a).await.unwrap();
-        for ask in [&["rev-parse", "HEAD"][..], &["for-each-ref", "refs/heads"]] {
-            let (here, there) = (git(&lab.a, ask), git(&lab.b, ask));
-            assert!(
-                there.lines().all(|line| here.contains(line)),
-                "{here}{there}"
-            );
-        }
-        assert_eq!(read(&lab.a, ".git/HEAD"), read(&lab.b, ".git/HEAD"));
+        lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+        assert_eq!(git(&lab.a, &["for-each-ref"]), refs);
+        lab.carry("three", &lab.b, &lab.a).await.unwrap();
+        let now = |at: &Path| git(at, &["for-each-ref", "refs/heads"]);
+        assert_eq!(now(&lab.a), now(&lab.b));
         assert_eq!(git(&lab.a, &["status", "--short"]), "");
     }
 }
 
 #[tokio::test]
-async fn giving_up_leaves_a_new_name_for_a_branch_this_folder_was_switched_to() {
+async fn giving_up_leaves_the_branch_a_new_name_leads_to() {
     let lab = Lab::new();
     first(&lab.a);
     worktree(&lab, &lab.a);
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
-    git(&lab.b, &["branch", "trunk"]);
-    git(
-        &lab.b,
-        &["symbolic-ref", "refs/heads/alias", "refs/heads/trunk"],
-    );
-    let to = open_with(&lab.a, Some(crash_once(3)));
-    let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
-    answer.unwrap_err();
-    git(&lab.a, &["checkout", "-q", "-f", "alias"]);
-    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
-    git(&lab.a, &["rev-parse", "--verify", "HEAD"]);
-    git(&lab.a, &["rev-parse", "--verify", "alias"]);
-    assert_eq!(open(&lab.a).kept().await.unwrap(), [key("two")]);
-}
-
-#[tokio::test]
-async fn a_commit_under_another_name_for_a_branch_is_seen() {
-    let lab = Lab::new();
-    first(&lab.a);
-    worktree(&lab, &lab.a);
-    git(
-        &lab.a,
-        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
-    );
-    git(&lab.a, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
-    let there = lab.a.clone();
-    let from = Hooked::new(&lab.a).before("unchanged", move || {
-        commit(&there, "late");
+    git(&lab.b, &["checkout", "-q", "-b", "trunk"]);
+    commit(&lab.b, "from the box");
+    let flushes = AtomicU64::new(0);
+    let crash: Fault = Arc::new(move |step| {
+        if step == "flush" && flushes.fetch_add(1, Ordering::SeqCst) >= 3 {
+            return Err(io::Error::other("a crash"));
+        }
         Ok(())
     });
-    let answer = lab.mover.carry(&key("one"), &from, &open(&lab.b)).await;
-    assert!(matches!(answer, Err(MoveError::Changed(_))), "{answer:?}");
+    let to = open_with(&lab.a, Some(crash));
+    let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
+    answer.unwrap_err();
+    git(
+        &lab.a,
+        &["symbolic-ref", "refs/heads/mine", "refs/heads/trunk"],
+    );
+    git(&lab.a, &["checkout", "-q", "-f", "mine"]);
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    let on = git(&lab.a, &["log", "-1", "--format=%s"]);
+    assert_eq!(on.trim(), "from the box");
+    assert_eq!(open(&lab.a).kept().await.unwrap(), [key("two")]);
 }
 
 #[tokio::test]
