@@ -11,7 +11,7 @@ use crate::{
     domain::machines::MoveKey,
     moving::{
         domain::{check_path, git_name, plan, Change, Phase, Stage},
-        Blob, Checkpoint, Entry, Head, MoveError, Packed, Refusal, Repository, Why,
+        Blob, Checkpoint, Entry, MoveError, Packed, Refusal, Repository, Why,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -114,13 +114,10 @@ fn not_elsewhere(
     changes: &RepositoryPlan,
 ) -> Result<()> {
     let elsewhere = git.checked_out_elsewhere(at)?;
-    let head = match &wanted.head {
-        Head::Branch(name) => Some(name),
-        Head::Commit(_) => None,
-    };
-    let mut changed = changes.refs.keys().chain(head);
+    let changed = changes.refs.keys().map(String::as_str);
+    let mut changed = changed.chain(wanted.branch());
     match changed.find(|name| elsewhere.contains(*name)) {
-        Some(branch) => Err(Refusal::CheckedOutElsewhere(branch.clone()).into()),
+        Some(branch) => Err(Refusal::CheckedOutElsewhere(branch.to_owned()).into()),
         None => Ok(()),
     }
 }

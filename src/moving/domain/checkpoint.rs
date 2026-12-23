@@ -74,7 +74,8 @@ pub struct Blob {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Head {
-    /// A branch, by its full name. It may have no commit yet.
+    /// The branch that `HEAD` itself names, by its full name. It may have no
+    /// commit yet, or only stand for another branch.
     Branch(String),
     /// A commit, on no branch.
     Commit(String),
@@ -365,6 +366,15 @@ impl Repository {
         index
             .chain(self.state.iter().map(|file| &file.blob))
             .chain(&self.shallow)
+    }
+    /// The branch that is checked out in the end, when `HEAD` names one that
+    /// only stands for another.
+    pub(crate) fn branch(&self) -> Option<&str> {
+        let Head::Branch(name) = &self.head else {
+            return None;
+        };
+        let follows = self.refs.get(name).and_then(|v| v.strip_prefix("ref: "));
+        Some(follows.unwrap_or(name))
     }
     /// Every object that has to exist for it, with all they refer to.
     pub(crate) fn tips(&self) -> BTreeSet<&str> {
