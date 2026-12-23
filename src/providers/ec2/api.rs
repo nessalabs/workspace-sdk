@@ -53,6 +53,28 @@ pub(super) struct NewInstance<'a> {
     pub tags: BTreeMap<&'a str, &'a str>,
 }
 
+/// What EC2 answers when it does not take the credentials, or not for this.
+const UNAUTHORIZED: [&str; 9] = [
+    "AuthFailure",
+    "Blocked",
+    "ExpiredToken",
+    "InvalidClientTokenId",
+    "MissingAuthenticationToken",
+    "OptInRequired",
+    "RequestExpired",
+    "SignatureDoesNotMatch",
+    "UnauthorizedOperation",
+];
+/// What EC2 answers when the account's limits do not allow an instance to be made or
+/// started.
+pub(super) const FUNDS: [&str; 5] = [
+    "InstanceLimitExceeded",
+    "MaxIOPSLimitExceeded",
+    "MaxSpotInstanceCountExceeded",
+    "VcpuLimitExceeded",
+    "VolumeLimitExceeded",
+];
+
 /// Why an action has no answer to use.
 #[derive(Debug)]
 pub(super) enum Refusal {
@@ -65,20 +87,16 @@ pub(super) enum Refusal {
     Unknown,
 }
 impl Refusal {
-    /// Whether it is about the caller's credentials or what they may do.
-    pub fn is_unauthorized(&self) -> bool {
-        const CODES: [&str; 9] = [
-            "AuthFailure",
-            "Blocked",
-            "ExpiredToken",
-            "InvalidClientTokenId",
-            "MissingAuthenticationToken",
-            "OptInRequired",
-            "RequestExpired",
-            "SignatureDoesNotMatch",
-            "UnauthorizedOperation",
-        ];
-        matches!(self, Self::Status(_, code) if CODES.contains(&code.as_str()))
+    /// What it says against the account: its credentials and what they may
+    /// do, or its limits.
+    pub fn account(&self) -> Option<MachineError> {
+        match self {
+            Self::Status(_, code) if UNAUTHORIZED.contains(&code.as_str()) => {
+                Some(MachineError::Unauthorized)
+            }
+            Self::Status(_, code) if FUNDS.contains(&code.as_str()) => Some(MachineError::Funds),
+            _ => None,
+        }
     }
 }
 impl From<Refusal> for MachineError {
@@ -86,8 +104,7 @@ impl From<Refusal> for MachineError {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::NotSent(error) => error,
-            refusal if refusal.is_unauthorized() => Self::Unauthorized,
-            _ => Self::Provider,
+            refusal => refusal.account().unwrap_or(Self::Provider),
         }
     }
 }

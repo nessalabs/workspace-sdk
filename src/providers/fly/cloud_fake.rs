@@ -160,6 +160,11 @@ async fn delete(
 }
 async fn change(State(app): State<Shared>, Path((id, action)): Path<(String, String)>) -> Response {
     let mut app = app.lock().unwrap();
+    if action == "start" {
+        if let Some(status) = app.refuse_next.take() {
+            return refused(status);
+        }
+    }
     let Some(machine) = app.machine(&id) else {
         return refused(404);
     };
@@ -242,7 +247,7 @@ impl FakeFly {
     pub(super) fn take_only(&self, token: &str) {
         self.app.lock().unwrap().token = token.into();
     }
-    /// Refuse the next creation.
+    /// Refuse the next creation or start.
     pub(super) fn refuse_next(&self, status: u16) {
         self.app.lock().unwrap().refuse_next = Some(status);
     }

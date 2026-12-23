@@ -415,6 +415,28 @@ async fn a_refused_creation_says_why_and_an_unsure_one_does_not() {
     }
 }
 
+/// A plan that does not allow a wake says nothing against the credential.
+#[tokio::test]
+async fn a_refused_wake_says_why() {
+    let boat = start().await;
+    let machines = application(&boat);
+    let made = machines.create(&boat.request(), &key()).await.unwrap();
+    for (status, code, expected) in [
+        (403, "plan_required", MachineError::Funds),
+        (402, "billing_required", MachineError::Funds),
+        (403, "forbidden", MachineError::Unauthorized),
+        (400, "invalid_request", MachineError::Provider),
+        (503, "out_of_capacity", MachineError::Provider),
+    ] {
+        let stopped = machines.stop(made.machine(), StopReason::Idle).await;
+        assert_eq!(stopped, Ok(()));
+        boat.refuse_next(status, code);
+        let request = boat.request();
+        let ready = machines.ready(&request, made.machine(), made.proven());
+        assert_eq!(ready.await, Err(expected), "{status} {code}");
+    }
+}
+
 #[test]
 fn a_team_is_refused_what_boat_could_not_take() {
     let team = || BoatTeam::new(token(TOKEN), Arc::new(Events::default()));

@@ -424,6 +424,26 @@ async fn a_refused_creation_says_why_and_an_unsure_one_does_not() {
     assert!(machines.create(&ec2.request(), &key()).await.is_ok());
 }
 
+/// The account's limits hold for a wake too.
+#[tokio::test]
+async fn a_refused_wake_says_why() {
+    let ec2 = FakeEc2::start().await;
+    let machines = application(ec2.cloud());
+    let made = machines.create(&ec2.request(), &key()).await.unwrap();
+    let request = ec2.request();
+    for (status, code, expected) in [
+        (400, "VcpuLimitExceeded", MachineError::Funds),
+        (403, "UnauthorizedOperation", MachineError::Unauthorized),
+        (500, "InsufficientInstanceCapacity", MachineError::Provider),
+    ] {
+        let stopped = machines.stop(made.machine(), StopReason::Idle).await;
+        assert_eq!(stopped, Ok(()));
+        ec2.refuse_next(status, code);
+        let ready = machines.ready(&request, made.machine(), made.proven());
+        assert_eq!(ready.await, Err(expected), "{code}");
+    }
+}
+
 #[test]
 fn only_an_ec2_proof_names_an_image() {
     assert_eq!(image(&proven(IMAGE).unwrap()), Ok(IMAGE));

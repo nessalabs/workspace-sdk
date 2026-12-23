@@ -276,6 +276,25 @@ async fn a_refused_creation_says_why_and_an_unsure_one_does_not() {
 }
 
 #[tokio::test]
+async fn a_refused_wake_says_why() {
+    let fly = FakeFly::start().await;
+    let machines = application(fly.cloud());
+    let made = machines.create(&fly.request(), &key()).await.unwrap();
+    let request = fly.request();
+    for (status, expected) in [
+        (402, MachineError::Funds),
+        (403, MachineError::Unauthorized),
+        (422, MachineError::Provider),
+    ] {
+        let stopped = machines.stop(made.machine(), StopReason::Idle).await;
+        assert_eq!(stopped, Ok(()));
+        fly.refuse_next(status);
+        let ready = machines.ready(&request, made.machine(), made.proven());
+        assert_eq!(ready.await, Err(expected), "{status}");
+    }
+}
+
+#[tokio::test]
 async fn an_app_that_is_not_there_is_told_before_a_machine_is_asked_for() {
     let fly = FakeFly::start().await;
     let machines = application(FlyCloud::new(fly.config("another-app")).unwrap());

@@ -55,7 +55,7 @@ struct Account {
     org: Option<String>,
     /// How far the organization's snapshot is.
     snapshot: String,
-    /// What the next creation is refused with.
+    /// What the next creation, or the next wake, is refused with.
     refuse_next: Option<(u16, &'static str)>,
     /// The limit each VM was last woken with.
     woken_for: Vec<Value>,
@@ -241,6 +241,9 @@ async fn change(
         return missing();
     };
     if action == "resume" {
+        if let Some((status, code)) = account.refuse_next.take() {
+            return problem(status, code);
+        }
         let body: Value = serde_json::from_slice(&body).unwrap_or_default();
         let limit = body["ttlSeconds"].clone();
         if account.team {
@@ -369,7 +372,7 @@ impl FakeBoat {
     pub(super) fn state(&self, id: &str) -> Value {
         self.account.lock().unwrap().vm(id).unwrap()["state"].clone()
     }
-    /// Refuse the next creation.
+    /// Refuse the next creation, or the next wake.
     pub(super) fn refuse_next(&self, status: u16, code: &'static str) {
         self.account.lock().unwrap().refuse_next = Some((status, code));
     }

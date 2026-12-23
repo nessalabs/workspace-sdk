@@ -8,6 +8,31 @@ fn variables(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 }
 
 #[test]
+fn what_boat_says_against_the_account_is_told_apart() {
+    use sandbox_client::Error;
+    for (status, code, expected) in [
+        (401, "unauthorized", "unauthorized"),
+        (403, "forbidden", "unauthorized"),
+        (403, "plan_required", "funds"),
+        (402, "billing_required", "funds"),
+        (429, "limit_reached", "funds"),
+        (429, "rate_limited", "provider"),
+        (408, "", "provider"),
+        (500, "internal", "provider"),
+    ] {
+        let refused = Error::Api {
+            status,
+            code: code.into(),
+            message: String::new(),
+            request_id: String::new(),
+            retry_after: None,
+            details: None,
+        };
+        assert_eq!(MachineFailure::of(&refused).kind(), expected, "{code}");
+    }
+}
+
+#[test]
 fn a_spec_boat_would_refuse_after_making_a_vm_is_refused_first() {
     let long = "x".repeat(129);
     let many: BTreeMap<String, String> = (0..=MAX_VARIABLES)

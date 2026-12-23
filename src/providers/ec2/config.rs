@@ -90,7 +90,8 @@ impl Ec2Config {
     ///
     /// # Errors
     /// [`MachineError::InvalidInput`] unless it is an `https` URL, or an
-    /// `http` one on this machine's loopback, without a path.
+    /// `http` one on this machine's loopback, with no user, path, query or
+    /// fragment.
     pub fn with_endpoint(mut self, endpoint: &str) -> Result<Self, MachineError> {
         let whole = Url::parse(endpoint).is_ok_and(|url| url.path() == "/");
         if !whole || !private(endpoint, "https://", "http://") {

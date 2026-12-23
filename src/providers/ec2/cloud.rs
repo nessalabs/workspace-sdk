@@ -28,7 +28,7 @@
 //! attributes can read them, and so can any program in it, if the launch
 //! template lets it reach the metadata service.
 use super::{
-    api::{Api, Image, Instance, NewInstance, Refusal},
+    api::{Api, Image, Instance, NewInstance, Refusal, FUNDS},
     config::Ec2Config,
     sign::hex,
 };
@@ -57,15 +57,7 @@ const MAX_USER_DATA: usize = 16 * 1024;
 const NAME_TAG: &str = "Name";
 /// How many times EC2 has to say that it does not know an instance.
 const LOOKS: usize = 3;
-/// What EC2 answers when the account's limits do not allow an instance.
-const FUNDS: [&str; 5] = [
-    "InstanceLimitExceeded",
-    "MaxIOPSLimitExceeded",
-    "MaxSpotInstanceCountExceeded",
-    "VcpuLimitExceeded",
-    "VolumeLimitExceeded",
-];
-/// What it answers when it made nothing and may do so shortly.
+/// What EC2 answers when it made nothing and may do so shortly.
 const NOT_NOW: [&str; 7] = [
     "InsufficientAddressCapacity",
     "InsufficientCapacity",
@@ -324,8 +316,8 @@ fn state(state: &str) -> Option<MachineState> {
 
 /// The refusal of a creation, or `None` when an instance may have been made.
 fn ruled_out(refusal: Refusal) -> Option<MachineError> {
-    if refusal.is_unauthorized() {
-        return Some(MachineError::Unauthorized);
+    if let Some(account) = refusal.account() {
+        return Some(account);
     }
     let (status, code) = match refusal {
         Refusal::NotSent(error) => return Some(error),
@@ -334,7 +326,6 @@ fn ruled_out(refusal: Refusal) -> Option<MachineError> {
     };
     match code.as_str() {
         code if TOKEN_KNOWN.contains(&code) => None,
-        code if FUNDS.contains(&code) => Some(MachineError::Funds),
         code if NOT_NOW.contains(&code) => Some(MachineError::Provider),
         _ if status >= 500 || status == 408 => None,
         code if code.starts_with("InvalidAMIID") => Some(MachineError::Missing),

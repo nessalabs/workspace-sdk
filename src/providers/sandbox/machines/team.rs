@@ -50,18 +50,7 @@ const MAX_ENV: usize = 64 * 1024;
 /// The most the files it is given may hold, in bytes.
 const MAX_FILES: usize = 256 * 1024;
 
-/// What Boat answers when the organization's plan, balance or limits do not
-/// allow a VM.
-const FUNDS: [&str; 7] = [
-    "limit_reached",
-    "member_limit_reached",
-    "team_member_cap_reached",
-    "trial_compute_limit_reached",
-    "trial_machine_class_not_allowed",
-    "machine_class_plan_required",
-    "plan_required",
-];
-/// What it answers when it made nothing and may do so shortly.
+/// What Boat answers when it made nothing and may do so shortly.
 const NOT_NOW: [&str; 4] = [
     "rate_limited",
     "IP_RATE_LIMIT_EXCEEDED",
@@ -359,13 +348,12 @@ fn refusal(failure: &sandbox_client::Error) -> Option<MachineError> {
     match (status, code) {
         (_, code) if KEY_KNOWN.contains(&code) => None,
         (_, "snapshot_not_found") => Some(MachineError::Missing),
-        (_, code) if FUNDS.contains(&code) => Some(MachineError::Funds),
         (_, code) if NOT_NOW.contains(&code) => Some(MachineError::Provider),
-        (500.., _) | (408, _) => None,
-        (400, _) => Some(MachineError::InvalidInput),
-        (401 | 403, _) => Some(MachineError::Unauthorized),
-        (402, _) => Some(MachineError::Funds),
-        _ => Some(MachineError::Provider),
+        _ => match error(MachineFailure::of(failure)) {
+            MachineError::Provider if status >= 500 || status == 408 => None,
+            MachineError::Provider if status == 400 => Some(MachineError::InvalidInput),
+            refused => Some(refused),
+        },
     }
 }
 

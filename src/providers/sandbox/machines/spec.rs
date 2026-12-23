@@ -159,6 +159,18 @@ impl Default for Budget {
     }
 }
 
+/// What Boat answers when the account's plan, balance or limits do not allow
+/// what was asked.
+const FUNDS: [&str; 7] = [
+    "limit_reached",
+    "member_limit_reached",
+    "team_member_cap_reached",
+    "trial_compute_limit_reached",
+    "trial_machine_class_not_allowed",
+    "machine_class_plan_required",
+    "plan_required",
+];
+
 /// Why a VM fails to be made or used, in the cases a caller can tell apart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MachineFailure {
@@ -170,6 +182,8 @@ pub enum MachineFailure {
     Provider,
     /// Boat refused the account's credential, or what it may do.
     Unauthorized,
+    /// The account's plan, limits or balance do not allow it.
+    Funds,
     /// Boat does not know the VM or the named snapshot.
     Missing,
     /// The account's environment is absent, ambiguous, or not in the one
@@ -186,13 +200,16 @@ impl MachineFailure {
     /// Why a call that names nothing Boat may not know failed.
     pub(super) fn of(error: &sandbox_client::Error) -> Self {
         use sandbox_client::Error;
-        match error {
-            Error::Api {
-                status: 401 | 403, ..
-            }
-            | Error::HttpStatus {
-                status: 401 | 403, ..
-            } => Self::Unauthorized,
+        let (status, code) = match error {
+            Error::Api { status, code, .. } => (*status, code.as_str()),
+            Error::HttpStatus { status, .. } => (*status, ""),
+            _ => return Self::Provider,
+        };
+        // Boat answers some of these codes with 403 too.
+        match status {
+            402 => Self::Funds,
+            _ if FUNDS.contains(&code) => Self::Funds,
+            401 | 403 => Self::Unauthorized,
             _ => Self::Provider,
         }
     }
@@ -202,6 +219,7 @@ impl MachineFailure {
             Self::InvalidInput => "invalid_input",
             Self::Provider => "provider",
             Self::Unauthorized => "unauthorized",
+            Self::Funds => "funds",
             Self::Missing => "missing",
             Self::EnvironmentUnavailable => "environment_unavailable",
             Self::AdmissionRejected(_) => "admission_rejected",

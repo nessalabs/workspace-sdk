@@ -229,12 +229,9 @@ fn state(state: &str) -> Option<MachineState> {
 /// name that is taken is the key's own machine.
 fn ruled_out(refusal: Refusal) -> Option<MachineError> {
     match refusal {
-        Refusal::NotSent(error) => Some(error),
         Refusal::Unknown | Refusal::Status(408 | 409 | 422 | 500..) => None,
         Refusal::Status(400) => Some(MachineError::InvalidInput),
-        Refusal::Status(401 | 403) => Some(MachineError::Unauthorized),
-        Refusal::Status(402) => Some(MachineError::Funds),
-        Refusal::Status(_) => Some(MachineError::Provider),
+        refusal => Some(refusal.into()),
     }
 }
 

@@ -114,6 +114,7 @@ impl From<Refusal> for MachineError {
         match refusal {
             Refusal::NotSent(error) => error,
             Refusal::Status(401 | 403) => Self::Unauthorized,
+            Refusal::Status(402) => Self::Funds,
             Refusal::Status(_) | Refusal::Unknown => Self::Provider,
         }
     }

@@ -238,6 +238,7 @@ pub(super) fn error(failure: MachineFailure) -> MachineError {
         // Only a roll back ends uncertain, and this adapter asks for none.
         MachineFailure::Provider | MachineFailure::CleanupUncertain => MachineError::Provider,
         MachineFailure::Unauthorized => MachineError::Unauthorized,
+        MachineFailure::Funds => MachineError::Funds,
         MachineFailure::Missing => MachineError::Missing,
         MachineFailure::EnvironmentUnavailable => MachineError::EnvironmentUnavailable,
         MachineFailure::AdmissionRejected(rejection) => {
