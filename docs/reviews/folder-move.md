@@ -71,6 +71,28 @@ After the fixes of rounds 6 to 9, on the version that the state page names now: 
 
 ## Limits
 
-- It never ran on a real cloud: that costs money and waits for the owner. Nor on macOS, on a disk without hard links, or through a real power cut. Crashes are simulated at every step, and by killing the processes at both ends.
+- On a real cloud it ran only on one Boat box, with one small project, as [below](#a-real-cloud-box). It never ran on Agent37, on a disk without hard links, or through a real power cut. Crashes are simulated at every step, and by killing the processes at both ends.
 - What a program does in the folder in the moment between the last look and the swap is not seen by the move. It is in what is kept until `let_go`.
 - The limits of the design itself are on the [state page](../state/folder-move.md#limits-an-application-has-to-know).
+
+## A real Cloud Box
+
+On 2026-12-23 `tests/move_folder_live.rs` ran three times between a Mac (git 2.54.0) and one small Boat box (Ubuntu 24.04, git 2.43.0), each time into a new empty folder, at commit 44606e6. The project had 400 small files, one of 12 MB, a merge under way, staged and unstaged changes, a stash and a tag.
+
+| Step | Time |
+| --- | --- |
+| Connect | 2 to 3 s |
+| There, the first time | 7 to 14 s |
+| Back, with a few files changed | 5 to 6 s |
+| There, with the line cut 5 or 6 times | 22 to 25 s |
+| Cut once, then given up | about 5 s |
+
+Both sides were compared after every step and were what they should be. In one run the box was stopped for more than ten minutes and came back on another host; the project was still complete there. In another run it came back on the same live machine, which proves nothing about a restart. One more run was ended by the script that restarts the box, because it saw the same machine again; the move was not at fault.
+
+The box ran for about 9 minutes and was deleted afterwards. The connection was the `boat ssh` command, not this SDK's own SSH adapter. No agent was working in the folder.
+
+What to know before repeating it:
+
+- Boat usually resumes the same live machine within ten minutes of a stop. Wait longer, and compare `/proc/sys/kernel/random/boot_id`.
+- When the command in the box fails, `boat ssh` writes a line of JSON to standard output and always exits with 1.
+- What a move replaced stays in `.workspace-sdk/move` until `let_go`, so a box can hold the project twice.
