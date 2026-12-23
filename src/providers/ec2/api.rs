@@ -15,8 +15,11 @@ use std::{collections::BTreeMap, time::Duration};
 
 const VERSION: &str = "2016-11-15";
 const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
-/// The most pages of one list, of up to 1000 each.
-const MAX_PAGES: usize = 50;
+/// The most instances on one page of a list: few enough that a page is well
+/// below what is read of one answer.
+const PER_PAGE: usize = 100;
+/// The most pages of one list.
+const MAX_PAGES: usize = 500;
 /// What EC2 calls an instance it does not know.
 const NO_INSTANCE: &str = "InvalidInstanceID.NotFound";
 
@@ -34,6 +37,8 @@ pub(super) struct Image {
     pub id: String,
     pub root_device: String,
     pub root_gib: u32,
+    /// Its other volumes, by their device names.
+    pub data_devices: Vec<String>,
 }
 /// What an instance is made of.
 pub(super) struct NewInstance<'a> {
@@ -107,8 +112,8 @@ impl Api {
             Some(port) => format!("{host}:{port}"),
             None => host.to_owned(),
         };
-        let http =
-            bounded_http::client(Duration::from_secs(60)).map_err(|_| MachineError::Provider)?;
+        let http = bounded_http::client(&config.endpoint, Duration::from_secs(60))
+            .map_err(|_| MachineError::Provider)?;
         Ok(Self {
             http,
             config,
@@ -131,7 +136,7 @@ impl Api {
             ("host", &self.host),
             ("x-amz-date", &date),
         ];
-        let session = credentials.session.as_ref();
+        let session = credentials.session();
         headers.extend(session.map(|token| ("x-amz-security-token", token.expose())));
         let scope = Scope {
             region: &self.config.region,
@@ -152,7 +157,7 @@ impl Api {
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        let answer = bounded_http::answer(request.body(body)).await;
+        let answer = bounded_http::answer(request.body(body), bounded_http::MAX_ANSWER).await;
         let (status, body) = answer.ok_or(Refusal::Unknown)?;
         let body = String::from_utf8(body).map_err(|_| Refusal::Unknown)?;
         match status.is_success() {
@@ -167,7 +172,7 @@ impl Api {
         let mut found = Vec::new();
         let mut next: Option<String> = None;
         for _ in 0..MAX_PAGES {
-            let mut pairs = vec![pair("MaxResults", "1000")];
+            let mut pairs = vec![pair("MaxResults", PER_PAGE.to_string())];
             if let Some(key) = key {
                 pairs.push(pair("Filter.1.Name", format!("tag:{KEY_LABEL}")));
                 pairs.push(pair("Filter.1.Value.1", key));
@@ -182,16 +187,17 @@ impl Api {
         }
         Err(Refusal::Unknown)
     }
-    /// One instance, or `None` when EC2 does not know it.
+    /// One instance, or `None` when EC2 does not know it. For a while it may
+    /// not know one it just made.
     pub async fn read(&self, id: &str) -> Result<Option<Instance>, Refusal> {
         let pairs = vec![pair("InstanceId.1", id)];
-        match known(self.call("DescribeInstances", pairs).await)? {
-            Some(answer) => match described(&answer)?.0.pop() {
-                Some(instance) if instance.id == id => Ok(Some(instance)),
-                Some(_) => Err(Refusal::Unknown),
-                None => Ok(None),
-            },
-            None => Ok(None),
+        let answer = match self.call("DescribeInstances", pairs).await {
+            Err(Refusal::Status(_, code)) if code == NO_INSTANCE => return Ok(None),
+            answer => answer?,
+        };
+        match described(&answer)?.0.pop() {
+            Some(instance) if instance.id != id => Err(Refusal::Unknown),
+            found => Ok(found),
         }
     }
     /// The newest of the account's own images that is called `name`.
@@ -235,16 +241,21 @@ impl Api {
             pair("InstanceType", new.instance_type),
             // Shutting down from inside keeps the disk too.
             pair("InstanceInitiatedShutdownBehavior", "stop"),
-            pair("BlockDeviceMapping.1.DeviceName", new.image.root_device),
             pair(
                 "BlockDeviceMapping.1.Ebs.VolumeSize",
                 new.disk_gib.to_string(),
             ),
             pair("BlockDeviceMapping.1.Ebs.VolumeType", "gp3"),
-            pair("BlockDeviceMapping.1.Ebs.Encrypted", "true"),
-            pair("BlockDeviceMapping.1.Ebs.DeleteOnTermination", "true"),
             pair("UserData", STANDARD.encode(new.user_data)),
         ];
+        // Every volume goes with the instance, whatever the image says.
+        let devices = [new.image.root_device].into_iter();
+        for (index, device) in devices.chain(new.image.data_devices).enumerate() {
+            let mapping = format!("BlockDeviceMapping.{}", index + 1);
+            pairs.push(pair(format!("{mapping}.DeviceName"), device));
+            pairs.push(pair(format!("{mapping}.Ebs.Encrypted"), "true"));
+            pairs.push(pair(format!("{mapping}.Ebs.DeleteOnTermination"), "true"));
+        }
         pairs.extend(new.subnet.map(|subnet| pair("SubnetId", subnet)));
         for (at, kind) in [(1, "instance"), (2, "volume")] {
             let specification = format!("TagSpecification.{at}");
@@ -268,21 +279,16 @@ impl Api {
         let pairs = vec![pair("InstanceId.1", id)];
         self.call("StopInstances", pairs).await.map(drop)
     }
-    /// Delete an instance and its root volume. One EC2 does not know is
-    /// accepted.
+    /// Delete an instance and its volumes. One already deleted is accepted for
+    /// as long as EC2 describes it. One EC2 says it does not know is not: it
+    /// may still run.
+    /// <https://docs.aws.amazon.com/ec2/latest/devguide/eventual-consistency.html>
     pub async fn delete(&self, id: &str) -> Result<(), Refusal> {
         let pairs = vec![pair("InstanceId.1", id)];
-        known(self.call("TerminateInstances", pairs).await).map(drop)
+        self.call("TerminateInstances", pairs).await.map(drop)
     }
 }
 
-/// `None` for an instance EC2 does not know.
-fn known(answer: Result<String, Refusal>) -> Result<Option<String>, Refusal> {
-    match answer {
-        Err(Refusal::Status(_, code)) if code == NO_INSTANCE => Ok(None),
-        answer => answer.map(Some),
-    }
-}
 /// What `shape` makes of `answer`, or [`Refusal::Unknown`] when it is no XML
 /// or `shape` finds something missing.
 fn read<T>(answer: &str, shape: impl FnOnce(Node<'_, '_>) -> Option<T>) -> Result<T, Refusal> {
@@ -326,12 +332,23 @@ fn instance(node: Node<'_, '_>) -> Option<Instance> {
 }
 fn image(node: Node<'_, '_>) -> Option<Image> {
     let root_device = text(node, "rootDeviceName")?;
-    let root = items(node, "blockDeviceMapping")
-        .find(|device| text(*device, "deviceName").as_ref() == Some(&root_device))?;
+    let mut root_gib = None;
+    let mut data_devices = Vec::new();
+    for device in items(node, "blockDeviceMapping") {
+        // Without this it is a disk of the host, which goes with the instance.
+        let Some(volume) = child(device, "ebs") else {
+            continue;
+        };
+        match text(device, "deviceName")? {
+            name if name == root_device => root_gib = text(volume, "volumeSize")?.parse().ok(),
+            name => data_devices.push(name),
+        }
+    }
     Some(Image {
         id: text(node, "imageId")?,
-        root_gib: text(child(root, "ebs")?, "volumeSize")?.parse().ok()?,
+        root_gib: root_gib?,
         root_device,
+        data_devices,
     })
 }
 /// The instances on one page, and the token of the next.

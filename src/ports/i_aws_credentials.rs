@@ -6,12 +6,46 @@ use async_trait::async_trait;
 /// What signs a request to AWS. Its secrets are never printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AwsCredentials {
-    /// The access key's id, which is no secret.
-    pub id: String,
+    id: String,
+    secret: AccessKey,
+    session: Option<AccessKey>,
+}
+impl AwsCredentials {
+    /// The access key with this id, which is no secret, and the session token
+    /// that belongs to a temporary one.
+    ///
+    /// # Errors
+    /// [`MachineError::InvalidInput`] for an id that is not 1 to 128 letters,
+    /// digits and `_`.
+    pub fn new(
+        id: impl Into<String>,
+        secret: AccessKey,
+        session: Option<AccessKey>,
+    ) -> Result<Self, MachineError> {
+        let id = id.into();
+        let plain = (1..=128).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let credentials = Self {
+            id,
+            secret,
+            session,
+        };
+        plain
+            .then_some(credentials)
+            .ok_or(MachineError::InvalidInput)
+    }
+    /// The access key's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     /// The secret access key.
-    pub secret: AccessKey,
+    pub fn secret(&self) -> &AccessKey {
+        &self.secret
+    }
     /// The session token of temporary credentials.
-    pub session: Option<AccessKey>,
+    pub fn session(&self) -> Option<&AccessKey> {
+        self.session.as_ref()
+    }
 }
 
 /// Where an adapter reads its AWS credentials: an instance role, a file, or

@@ -11,7 +11,7 @@ use crate::testing::{
 use crate::{
     domain::machines::{MachineSize, TEMPLATE_LABEL},
     ports::IAccessKey,
-    providers::exports::read_by_a_shell,
+    providers::{exports::read_by_a_shell, waking::Patience},
 };
 use axum::{
     body::Bytes,
@@ -49,8 +49,10 @@ struct Account {
     environment: Value,
     /// An organization's account, with no environments and no person.
     team: bool,
-    /// The credential it takes.
-    token: String,
+    /// The credentials it takes.
+    tokens: Vec<String>,
+    /// The organization every request has to name, if any.
+    org: Option<String>,
     /// What the next creation is refused with.
     refuse_next: Option<(u16, &'static str)>,
     /// The limit each VM was last woken with.
@@ -108,17 +110,21 @@ fn unsound(request: &Value) -> Option<Response> {
         && request.get("environment").is_none();
     (!sound).then(|| problem(400, "invalid_request"))
 }
-/// Every request carries the credential, and names no person's scope in an
-/// organization's account.
+/// Every request carries a credential, and in an organization's account names
+/// exactly the organization it should.
 async fn admit(State(account): State<Shared>, request: Request, next: Next) -> Response {
     let admitted = {
         let account = account.lock().unwrap();
-        let header = |name: &str, value: &str| {
-            let sent = request.headers().get(name);
-            sent.is_some_and(|sent| sent == value)
+        let header = |name: &str| {
+            request
+                .headers()
+                .get(name)
+                .map(|sent| sent.to_str().unwrap())
         };
-        let person = header("x-boat-org", "personal");
-        !(person && account.team) && header("authorization", &format!("Bearer {}", account.token))
+        let token = header("authorization").and_then(|sent| sent.strip_prefix("Bearer "));
+        let mut tokens = account.tokens.iter();
+        (!account.team || header("x-boat-org") == account.org.as_deref())
+            && tokens.any(|known| Some(known.as_str()) == token)
     };
     if !admitted {
         return problem(401, "unauthorized");
@@ -283,11 +289,22 @@ impl FakeBoat {
     }
     /// An organization's account, opened with `key`.
     pub(super) async fn start_team(key: impl IAccessKey + 'static) -> Self {
+        Self::start_team_as(key, |team| team).await
+    }
+    /// The same, with `change` made to how it is opened.
+    pub(super) async fn start_team_as(
+        key: impl IAccessKey + 'static,
+        change: impl FnOnce(BoatTeam) -> BoatTeam,
+    ) -> Self {
         Self::serve(true, |base| {
-            let team = BoatTeam::new(key, Arc::new(Events::default()))
+            let mut team = BoatTeam::new(key, Arc::new(Events::default()))
                 .with_base_path(base)
                 .with_secret_file(SECRET_FILE);
-            BoatCloud::for_team(team).unwrap()
+            team.patience = Patience {
+                limit: Duration::from_secs(5),
+                pause: Duration::from_millis(10),
+            };
+            BoatCloud::for_team(change(team)).unwrap()
         })
         .await
     }
@@ -297,7 +314,7 @@ impl FakeBoat {
         {
             let mut account = account.lock().unwrap();
             account.environment = environment();
-            account.token = TOKEN.into();
+            account.tokens = vec![TOKEN.into()];
             account.team = team;
         }
         let router = Router::new()
@@ -332,9 +349,18 @@ impl FakeBoat {
     pub(super) fn change_environment(&self, field: &str, value: Value) {
         self.account.lock().unwrap().environment[field] = value;
     }
-    /// Take only `token` from now on.
-    pub(super) fn rotate(&self, token: &str) {
-        self.account.lock().unwrap().token = token.into();
+    /// Take only `tokens` from now on.
+    pub(super) fn take_only(&self, tokens: &[&str]) {
+        let tokens = tokens.iter().map(|&token| token.into()).collect();
+        self.account.lock().unwrap().tokens = tokens;
+    }
+    /// Take only requests that name the organization `org`.
+    pub(super) fn be(&self, org: &str) {
+        self.account.lock().unwrap().org = Some(org.into());
+    }
+    /// Where the VM `id` stands.
+    pub(super) fn state(&self, id: &str) -> Value {
+        self.account.lock().unwrap().vm(id).unwrap()["state"].clone()
     }
     /// Refuse the next creation.
     pub(super) fn refuse_next(&self, status: u16, code: &'static str) {

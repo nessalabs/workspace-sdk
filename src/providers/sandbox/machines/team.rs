@@ -35,21 +35,31 @@ use sandbox_client::{
     SandboxFile,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 const PROVEN_PREFIX: &str = "boat-team:";
 /// The longest display name Boat takes.
 const MAX_NAME: usize = 120;
+/// The longest a VM may run, in seconds.
+const MAX_SECONDS: u32 = 30 * 24 * 60 * 60;
+/// The most its variables may hold, names and values, in bytes.
+const MAX_ENV: usize = 64 * 1024;
+/// The most the files it is given may hold, in bytes.
+const MAX_FILES: usize = 256 * 1024;
 
 /// What Boat answers when the organization's plan, balance or limits do not
 /// allow a VM.
-const FUNDS: [&str; 6] = [
+const FUNDS: [&str; 7] = [
     "limit_reached",
     "member_limit_reached",
     "team_member_cap_reached",
     "trial_compute_limit_reached",
     "trial_machine_class_not_allowed",
     "machine_class_plan_required",
+    "plan_required",
 ];
 /// What it answers when it made nothing and may do so shortly.
 const NOT_NOW: [&str; 4] = [
@@ -142,7 +152,8 @@ impl BoatTeam {
     /// program that reads the file at its start, protects it, and sets them.
     /// Boat does not show the file with the VM. Whoever may run commands or
     /// read files in the VM can read it for as long as that program leaves it
-    /// there. Without this a secret variable is refused.
+    /// there. Without this a secret variable is refused. Boat writes files
+    /// only below `/home/user` and `/tmp`.
     pub fn with_secret_file(mut self, path: impl Into<String>) -> Self {
         self.secret_file = Some(path.into());
         self
@@ -151,8 +162,15 @@ impl BoatTeam {
     /// Whether all of it can be used.
     pub(super) fn check(&self) -> Result<(), MachineError> {
         self.config.clone()?;
-        let absolute = |path: &String| path.starts_with('/') && !path.contains('\0');
-        let sound = !self.machine_type.is_empty() && self.secret_file.iter().all(absolute);
+        let writable = |path: &String| {
+            let below = ["/home/user/", "/tmp/"].iter();
+            let mut below = below.filter_map(|root| path.strip_prefix(root));
+            below.any(|rest| {
+                let mut parts = rest.split('/');
+                parts.all(|part| !matches!(part, "" | "." | "..")) && !rest.contains('\0')
+            })
+        };
+        let sound = !self.machine_type.is_empty() && self.secret_file.iter().all(writable);
         sound.then_some(()).ok_or(MachineError::InvalidInput)
     }
     pub(super) fn sizes(&self) -> &[NamedSize] {
@@ -217,6 +235,18 @@ impl BoatTeam {
             _ if request.secrets().is_empty() => None,
             _ => return Err(MachineError::InvalidInput),
         };
+        let env: HashMap<_, _> = variables()
+            .filter(|(name, _)| !secret(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let ttl_seconds = seconds(request.lifetime())?;
+        let written = files.iter().flatten().map(|file| file.content.len());
+        if ttl_seconds.is_some_and(|ttl| ttl > MAX_SECONDS)
+            || env.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>() > MAX_ENV
+            || written.sum::<usize>() > MAX_FILES
+        {
+            return Err(MachineError::InvalidInput);
+        }
         let labels = request
             .labels()
             .iter()
@@ -224,13 +254,8 @@ impl BoatTeam {
             .chain(key.map(|key| (KEY_LABEL, key.as_str())));
         Ok(CreateSandboxRequest {
             type_: Some(machine_type.to_owned()),
-            ttl_seconds: Some(seconds(request.lifetime())?),
-            env: Some(
-                variables()
-                    .filter(|(name, _)| !secret(name))
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect(),
-            ),
+            ttl_seconds: Some(ttl_seconds),
+            env: Some(env),
             no_env: Some(true),
             from: Some(request.template().to_owned()),
             snapshots: Some(true),
@@ -275,10 +300,8 @@ impl BoatTeam {
         key: &MachineKey,
         id: &str,
     ) -> Result<Made, MachineError> {
-        let machines = self.machines().await?;
-        let (_, refusal) = Vm::new(&machines, request, request.template(), id)?
-            .judged()
-            .await?;
+        let vm = Vm::new(self, request, request.template(), id)?;
+        let (_, refusal) = vm.judged().await?;
         // What was asked for, unless its label says something else.
         let proven = proven(request.template())?;
         Ok(Made::new(key.clone(), id, proven, refusal))
@@ -295,8 +318,7 @@ impl BoatTeam {
             .strip_prefix(PROVEN_PREFIX)
             .filter(|_| proven.digest().is_none())
             .ok_or(MachineError::InvalidInput)?;
-        let machines = self.machines().await?;
-        waking::ready(&Vm::new(&machines, request, template, id)?, self.patience).await
+        waking::ready(&Vm::new(self, request, template, id)?, self.patience).await
     }
 }
 
@@ -340,14 +362,16 @@ fn refusal(failure: &sandbox_client::Error) -> Option<MachineError> {
 
 /// One VM, the snapshot it has to be made from and the time it may run.
 struct Vm<'a> {
-    machines: &'a BoatMachines,
+    /// Asked for its machines each time, so that a key replaced during a long
+    /// wait is used at once.
+    team: &'a BoatTeam,
     template: &'a str,
     id: &'a str,
     seconds: Option<u32>,
 }
 impl<'a> Vm<'a> {
     fn new(
-        machines: &'a BoatMachines,
+        team: &'a BoatTeam,
         request: &MachineRequest,
         template: &'a str,
         id: &'a str,
@@ -356,7 +380,7 @@ impl<'a> Vm<'a> {
             return Err(MachineError::InvalidInput);
         }
         Ok(Self {
-            machines,
+            team,
             template,
             id,
             seconds: seconds(request.lifetime())?,
@@ -369,7 +393,8 @@ impl<'a> Vm<'a> {
     /// [`MachineError::Missing`] when it is gone; [`MachineError::Provider`]
     /// for a receipt that makes no sense, which is never a refusal.
     async fn judged(&self) -> Result<(MachineState, Option<Refused>), MachineError> {
-        let receipt = admission::info(self.machines.boat(), self.id)
+        let machines = self.team.machines().await?;
+        let receipt = admission::info(machines.boat(), self.id)
             .await
             .map_err(|failure| match failure {
                 MachineFailure::Missing => MachineError::Missing,
@@ -390,6 +415,9 @@ impl<'a> Vm<'a> {
             Some((RefusalCause::WrongImage, "wrong_snapshot"))
         } else if state == MachineState::Failed {
             Some((RefusalCause::Failed, "failed"))
+        } else if vm.get("setupStatus").and_then(Value::as_str) == Some("failed") {
+            // Its files, the secrets among them, are only written once.
+            Some((RefusalCause::Failed, "setup_failed"))
         } else if running && wiping {
             Some((RefusalCause::Pending, "wipe_pending"))
         } else if running && !self.held_to_its_time(vm) {
@@ -414,6 +442,13 @@ impl IWakes for Vm<'_> {
     async fn standing(&self) -> Result<MachineState, MachineError> {
         match self.judged().await? {
             (state, None) => Ok(state),
+            (_, Some(refused)) if refused.cause == RefusalCause::WrongImage => {
+                // It carried the proven snapshot's name when it was admitted.
+                Err(MachineError::AdmissionRejected(Refused {
+                    cause: RefusalCause::Changed,
+                    detail: "snapshot_changed",
+                }))
+            }
             (_, Some(refused)) => Err(MachineError::AdmissionRejected(refused)),
         }
     }
@@ -422,13 +457,16 @@ impl IWakes for Vm<'_> {
             ttl_seconds: Some(self.seconds),
             ..ResumeRequest::default()
         };
-        match self.machines.api().resume(self.id, Some(resume)).await {
+        let machines = self.team.machines().await?;
+        match machines.api().resume(self.id, Some(resume)).await {
             Ok(_) => Ok(()),
             Err(_) => Err(MachineError::Provider),
         }
     }
     async fn put_back(&self) {
         // Recorded by the stop itself; the failure told is the one before it.
-        let _ = self.machines.stop(self.id, StopCause::NotReady).await;
+        if let Ok(machines) = self.team.machines().await {
+            let _ = machines.stop(self.id, StopCause::NotReady).await;
+        }
     }
 }

@@ -32,8 +32,9 @@ fn sizes() -> Vec<NamedSize> {
 /// a request does not: the security groups, the instance role, how the
 /// metadata service answers.
 ///
-/// Every instance of the region is listed and may be found by its key, so
-/// give the credentials to nobody else's instances.
+/// Every instance of the region is listed. The volumes of the image are
+/// encrypted and deleted with an instance; the launch template must add none,
+/// or they stay and cost money after it.
 #[derive(Clone)]
 pub struct Ec2Config {
     pub(super) credentials: Arc<dyn IAwsCredentials>,
@@ -117,7 +118,9 @@ impl Ec2Config {
         Ok(self)
     }
     /// Spread the instances over `subnets` instead of using the launch
-    /// template's. A key always gets the same one.
+    /// template's. A key always gets the same one of the same subnets. A
+    /// request repeated in another availability zone makes a second instance,
+    /// so take a subnet away only when no creation is waiting to be repeated.
     ///
     /// # Errors
     /// [`MachineError::InvalidInput`] for an id AWS could not have named.

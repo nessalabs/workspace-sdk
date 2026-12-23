@@ -2,12 +2,11 @@ use super::*;
 use crate::{
     domain::machines::{MachineRef, MachineSize, Removal},
     ports::{AccessKey, IMachines},
-    providers::{waking::Patience, CloudMachines},
-    testing::{IContractCloud, MemoryRetiredKeys, Step, Trouble},
+    providers::CloudMachines,
+    testing::{http_trouble::saying, IContractCloud, MemoryRetiredKeys, Step, Trouble},
 };
 use cloud_fake::{image as made_from, FakeFly, DIGEST};
 use serde_json::json;
-use std::time::Duration;
 
 #[path = "cloud_fake.rs"]
 mod cloud_fake;
@@ -26,8 +25,7 @@ fn key() -> MachineKey {
 #[tokio::test]
 async fn a_machine_is_made_from_the_exact_image_with_its_key_as_its_name() {
     let fly = FakeFly::start().await;
-    let config = fly.config("team-machines").with_region("ams").unwrap();
-    let machines = application(FlyCloud::new(config).unwrap());
+    let machines = application(fly.cloud());
     let made = machines.create(&fly.request(), &key()).await.unwrap();
     let image = made_from("sandbox");
     assert_eq!(made.proven().identity(), format!("fly:{image}"));
@@ -36,6 +34,63 @@ async fn a_machine_is_made_from_the_exact_image_with_its_key_as_its_name() {
     assert_eq!(machine["name"], name(&key()));
     let expected = json!({"cpu_kind": "shared", "cpus": 1, "memory_mb": 1024});
     assert_eq!(machine["config"]["guest"], expected);
+}
+
+#[tokio::test]
+async fn a_machine_is_made_as_its_config_says() {
+    let fly = FakeFly::start().await;
+    let config = fly.config("team-machines").with_region("ams").unwrap();
+    let size = MachineSize {
+        milli_cpus: 2_000,
+        memory_mib: 4_096,
+        disk_gib: 12,
+    };
+    let cloud = FlyCloud::new(config.with_size(size).unwrap()).unwrap();
+    let made = application(cloud).create(&fly.request(), &key()).await;
+    let machine = fly.machine(made.unwrap().machine().id().unwrap());
+    assert_eq!(machine["region"], "ams");
+    let expected = json!({"cpu_kind": "shared", "cpus": 2, "memory_mb": 4096});
+    assert_eq!(machine["config"]["guest"], expected);
+    assert_eq!(machine["config"]["rootfs"]["size_gb"], 12);
+}
+
+#[tokio::test]
+async fn an_answer_that_makes_no_sense_is_no_answer() {
+    let fly = FakeFly::start().await;
+    let id = fly.plant(Some(&key()));
+    let other = fly.machine(&fly.plant(None)).to_string();
+    for answer in [other, "[]".into(), "{}".into()] {
+        let config = fly.config("team-machines");
+        let config = config.with_api_base(&saying(answer.clone()).await).unwrap();
+        let read = FlyCloud::new(config).unwrap().read(&id).await;
+        assert_eq!(read, Err(MachineError::Provider), "{answer}");
+    }
+    let (cloud, asked) = (fly.cloud(), fly.asked());
+    for bad in ["", "..", "a/b", "UPPER"] {
+        let invalid = MachineError::InvalidInput;
+        assert_eq!(cloud.read(bad).await, Err(invalid.clone()), "{bad}");
+        assert_eq!(cloud.delete(bad).await, Err(invalid), "{bad}");
+    }
+    assert_eq!(fly.asked(), asked, "Fly was asked about no machine");
+}
+
+/// One being deleted is not there to be used, and one that is gone needs no
+/// second deletion.
+#[tokio::test]
+async fn a_machine_being_deleted_is_missing_to_who_wants_to_use_it() {
+    let fly = FakeFly::start().await;
+    let (cloud, request) = (fly.cloud(), fly.request());
+    let id = fly.plant(Some(&key()));
+    let proof = proven(request.template()).unwrap();
+    for state in ["destroying", "destroyed"] {
+        fly.set(&id, "/state", json!(state));
+        let adopted = cloud.adopt(&request, &key(), &id).await;
+        assert_eq!(adopted, Err(MachineError::Missing), "{state}");
+        let ready = cloud.ready(&request, &id, &proof).await;
+        assert_eq!(ready, Err(MachineError::Missing), "{state}");
+    }
+    assert_eq!(cloud.delete(&id).await, Ok(()));
+    assert_eq!(cloud.delete(&id).await, Ok(()));
 }
 
 /// The name alone keeps two attempts from making two, however late the
@@ -98,36 +153,29 @@ async fn a_machine_is_judged_by_what_it_runs_and_never_by_a_missing_answer() {
     let ready = machines.ready(&request, made.machine(), made.proven());
     assert_eq!(ready.await, Err(MachineError::Provider));
 
-    for (path, value, expected) in [
-        (
-            "/config/image",
-            made_from("other"),
-            RefusalCause::WrongImage,
-        ),
-        ("/state", "failed".into(), RefusalCause::Failed),
+    let (wrong, changed) = (RefusalCause::WrongImage, RefusalCause::Changed);
+    let failed = RefusalCause::Failed;
+    for (path, value, found, then) in [
+        ("/config/image", made_from("other"), wrong, changed),
+        ("/state", "failed".into(), failed, failed),
     ] {
         fly.set(id, "/config/image", json!(made_from("sandbox")));
         fly.set(id, path, json!(value));
         let judged = machines.create(&request, &key()).await.unwrap();
-        assert_eq!(judged.refusal().unwrap().cause, expected);
+        assert_eq!(judged.refusal().unwrap().cause, found);
         let ready = machines.ready(&request, made.machine(), made.proven());
         let Err(MachineError::AdmissionRejected(refused)) = ready.await else {
             panic!("it was made ready");
         };
-        assert_eq!(refused.cause, expected);
+        assert_eq!(refused.cause, then);
     }
 }
 
 /// WAKE-002 through the whole adapter.
 #[tokio::test]
-async fn a_machine_that_was_woken_and_changed_is_stopped_again() {
+async fn a_machine_that_was_woken_and_is_not_ready_is_stopped_again() {
     let fly = FakeFly::start().await;
-    let mut config = fly.config("team-machines");
-    config.patience = Patience {
-        limit: Duration::from_millis(500),
-        pause: Duration::from_millis(10),
-    };
-    let machines = application(FlyCloud::new(config).unwrap());
+    let machines = application(fly.cloud());
     let made = machines.create(&fly.request(), &key()).await.unwrap();
     let id = made.machine().id().unwrap();
     let reason = StopReason::Idle;

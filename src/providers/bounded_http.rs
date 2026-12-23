@@ -1,30 +1,37 @@
-//! What every HTTP API this SDK calls directly has in common: an address a
+//! What the HTTP APIs of Agent37, Fly and EC2 are called with: an address a
 //! credential may be sent to, a client that follows no redirect, and answers
 //! read only up to a limit.
 use reqwest::StatusCode;
 use std::time::Duration;
 
-/// The most of one answer that is read.
-const MAX_ANSWER: usize = 4 * 1024 * 1024;
+/// The most that is read of an answer about one thing, or one page.
+pub(super) const MAX_ANSWER: usize = 4 * 1024 * 1024;
 
-/// A client whose requests take at most `limit`.
-pub(super) fn client(limit: Duration) -> reqwest::Result<reqwest::Client> {
+/// A client for the API at `base`, whose requests take at most `limit`. One
+/// on this machine is spoken to in clear text, so no proxy is given it.
+pub(super) fn client(base: &str, limit: Duration) -> reqwest::Result<reqwest::Client> {
     // Nothing else installs one for a library caller.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(limit)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .redirect(reqwest::redirect::Policy::none());
+    match base.starts_with("https://") {
+        true => client.build(),
+        false => client.no_proxy().build(),
+    }
 }
 
-/// The whole answer to `request`, or `None` when there was none, or one too
-/// long to read: the request may have taken effect.
-pub(super) async fn answer(request: reqwest::RequestBuilder) -> Option<(StatusCode, Vec<u8>)> {
+/// The whole answer to `request`, or `None` when there was none, or one of
+/// more than `most` bytes: the request may have taken effect.
+pub(super) async fn answer(
+    request: reqwest::RequestBuilder,
+    most: usize,
+) -> Option<(StatusCode, Vec<u8>)> {
     let mut response = request.send().await.ok()?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len() + chunk.len() > MAX_ANSWER {
+        if body.len() + chunk.len() > most {
             return None;
         }
         body.extend_from_slice(&chunk);

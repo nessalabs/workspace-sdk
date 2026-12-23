@@ -47,12 +47,14 @@ impl FlyCloud {
     pub fn new(config: FlyConfig) -> Result<Self, MachineError> {
         Api::new(config).map(Self)
     }
-    async fn stop_unless_stopped(&self, id: &str) -> Result<(), MachineError> {
-        let at_rest = |state| matches!(state, MachineState::Stopping | MachineState::Stopped);
-        match self.read(id).await? {
-            Some(seen) if at_rest(seen.state) => Ok(()),
-            _ => Ok(self.0.stop(id).await?),
-        }
+    /// Machine `id`, unless it is deleted or being deleted.
+    async fn kept(&self, id: &str) -> Result<Machine, MachineError> {
+        let gone = [None, Some(MachineState::Removing)];
+        self.0
+            .read(id)
+            .await?
+            .filter(|machine| !gone.contains(&state(&machine.state)))
+            .ok_or(MachineError::Missing)
     }
 }
 
@@ -77,9 +79,6 @@ impl IMachineCloud for FlyCloud {
         Ok(found.into_iter().filter_map(seen).collect())
     }
     async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
-        if !plain(id) {
-            return Err(MachineError::InvalidInput);
-        }
         Ok(self.0.read(id).await?.and_then(seen))
     }
     async fn list(&self) -> Result<Vec<Seen>, MachineError> {
@@ -119,7 +118,7 @@ impl IMachineCloud for FlyCloud {
         key: &MachineKey,
         id: &str,
     ) -> Result<Made, MachineError> {
-        let machine = self.0.read(id).await?.ok_or(MachineError::Missing)?;
+        let machine = self.kept(id).await?;
         let refused = judged(&machine, request.template())?;
         let proven = proven(request.template())?;
         Ok(Made::new(key.clone(), id, proven, refused))
@@ -138,7 +137,10 @@ impl IMachineCloud for FlyCloud {
         waking::ready(&machine, self.0.config().patience).await
     }
     async fn stop(&self, id: &str, _reason: StopReason) -> Result<(), MachineError> {
-        self.stop_unless_stopped(id).await
+        match self.read(id).await? {
+            Some(seen) if seen.rests() => Ok(()),
+            _ => Ok(self.0.stop(id).await?),
+        }
     }
     async fn delete(&self, id: &str) -> Result<(), MachineError> {
         Ok(self.0.delete(id).await?)
@@ -154,14 +156,17 @@ struct Proved<'a> {
 #[async_trait]
 impl IWakes for Proved<'_> {
     async fn standing(&self) -> Result<MachineState, MachineError> {
-        let machine = self.cloud.0.read(self.id).await?;
-        let machine = machine.ok_or(MachineError::Missing)?;
-        if let Some(refused) = judged(&machine, self.image)? {
-            return Err(MachineError::AdmissionRejected(refused));
-        }
-        match state(&machine.state) {
-            Some(MachineState::Removing) | None => Err(MachineError::Missing),
-            Some(state) => Ok(state),
+        let machine = self.cloud.kept(self.id).await?;
+        match judged(&machine, self.image)? {
+            Some(refused) if refused.cause == RefusalCause::WrongImage => {
+                // It ran the proven image when it was admitted.
+                Err(MachineError::AdmissionRejected(Refused {
+                    cause: RefusalCause::Changed,
+                    detail: "image_changed",
+                }))
+            }
+            Some(refused) => Err(MachineError::AdmissionRejected(refused)),
+            None => state(&machine.state).ok_or(MachineError::Missing),
         }
     }
     async fn wake(&self) -> Result<(), MachineError> {

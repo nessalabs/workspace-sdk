@@ -10,7 +10,8 @@ use crate::{
     domain::machines::{
         Applied, Idempotency, Inventory, Labels, Lifetime, MachineCheckpoint, MachineError,
         MachineKey, MachineRef, MachineRequest, MachineSize, MachineState, MachineView, Made,
-        MoveKey, Need, Network, NetworkControl, Proven, Removal, Snapshot, SnapshotKey, StopReason,
+        MoveKey, Need, Network, NetworkControl, Proven, RefusalCause, Removal, Snapshot,
+        SnapshotKey, StopReason,
     },
     ports::{IMachineCloud, IMachines, IRetiredKeys},
     providers::CloudMachines,
@@ -820,10 +821,10 @@ pub async fn a_machine_is_held_to_its_proof(subject: &impl IContractCloud) {
         .machines
         .ready(&request, &machine, &subject.other_proof())
         .await;
-    assert!(
-        matches!(other, Err(MachineError::AdmissionRejected(_))),
-        "{other:?}"
-    );
+    let Err(MachineError::AdmissionRejected(refused)) = other else {
+        panic!("it was held to nothing: {other:?}");
+    };
+    assert_eq!(refused.cause, RefusalCause::Changed);
 }
 
 /// MACHINE-009: stopping and waking can be asked again after anything, and

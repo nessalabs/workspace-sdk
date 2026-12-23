@@ -61,7 +61,7 @@ impl BoatCloud {
     ///
     /// # Errors
     /// [`MachineError::InvalidInput`] for an address Boat's API cannot have, an
-    /// empty machine type, or a secret file that is no absolute path.
+    /// empty machine type, or a secret file Boat would not write.
     pub fn for_team(team: BoatTeam) -> Result<Self, MachineError> {
         team.check()?;
         Ok(Self(Owner::Team(Box::new(team))))
@@ -138,10 +138,8 @@ impl IMachineCloud for BoatCloud {
     }
     async fn stop(&self, id: &str, reason: StopReason) -> Result<(), MachineError> {
         // Boat does not say how it answers a second stop.
-        if let Some(seen) = self.read(id).await? {
-            if matches!(seen.state, MachineState::Stopping | MachineState::Stopped) {
-                return Ok(());
-            }
+        if self.read(id).await?.is_some_and(|seen| seen.rests()) {
+            return Ok(());
         }
         let cause = match reason {
             StopReason::Idle => StopCause::Idle,

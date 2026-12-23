@@ -12,7 +12,7 @@ use super::super::{
 use crate::{
     domain::machines::Lifetime,
     ports::{AccessKey, AwsCredentials},
-    providers::exports::read_by_a_shell,
+    providers::{exports::read_by_a_shell, waking::Patience},
     testing::{
         http_trouble::{layer, HttpTrouble, Wire},
         Given, IContractCloud, Step, Trouble,
@@ -40,6 +40,12 @@ pub(super) const OTHER_IMAGE: &str = "ami-00000000000000bad";
 const LAUNCH_TEMPLATE: &str = "lt-0123456789abcdef0";
 /// Few enough that the contract reads more than one page.
 const PER_PAGE: usize = 3;
+
+/// How long a test waits for this account.
+const SOON: Patience = Patience {
+    limit: Duration::from_secs(5),
+    pause: Duration::from_millis(10),
+};
 
 type Form = BTreeMap<String, String>;
 fn read_form(body: &[u8]) -> Form {
@@ -108,16 +114,21 @@ pub(super) struct Image {
     pub(super) name: &'static str,
     pub(super) created: &'static str,
     pub(super) root_gib: u32,
+    /// Its other volume.
+    pub(super) data: Option<&'static str>,
 }
 #[derive(Default)]
 struct Account {
     instances: Vec<Made>,
     images: Vec<Image>,
-    tokens: HashMap<String, (Form, String)>,
+    /// By zone too, which a subnet has one of: EC2 knows a token only there.
+    tokens: HashMap<(Option<String>, String), (Form, String)>,
     next: usize,
     refuse_next: Option<(u16, &'static str)>,
     /// Reads that do not show the newest instance yet.
     hidden_for: usize,
+    /// The filter images were last looked for with.
+    images_by: String,
     credentials: Option<AwsCredentials>,
 }
 impl Account {
@@ -145,7 +156,7 @@ impl Account {
             ("host", header("host")),
             ("x-amz-date", header("x-amz-date")),
         ];
-        if let Some(session) = &held.session {
+        if let Some(session) = held.session() {
             signed.push(("x-amz-security-token", session.expose()));
             if header("x-amz-security-token") != session.expose() {
                 return false;
@@ -172,7 +183,7 @@ impl Account {
         if let Some((status, code)) = self.refuse_next.take() {
             return refused(status, code);
         }
-        let token = form["ClientToken"].clone();
+        let token = (form.get("SubnetId").cloned(), form["ClientToken"].clone());
         if let Some((before, id)) = self.tokens.get(&token).cloned() {
             let made = self.one(&id).unwrap();
             return match made.state.as_str() {
@@ -203,6 +214,14 @@ impl Account {
         if get("BlockDeviceMapping.1.DeviceName") != "/dev/xvda" || disk < image.root_gib {
             return Err("InvalidBlockDeviceMapping");
         }
+        // Without these a volume is not encrypted, or bills after the
+        // instance is gone.
+        for (at, device) in ["/dev/xvda"].into_iter().chain(image.data).enumerate() {
+            let volume_is = |name: &str| get(&format!("BlockDeviceMapping.{}.{name}", at + 1));
+            assert_eq!(volume_is("DeviceName"), device);
+            assert_eq!(volume_is("Ebs.Encrypted"), "true");
+            assert_eq!(volume_is("Ebs.DeleteOnTermination"), "true");
+        }
         let user_data = STANDARD.decode(get("UserData")).unwrap();
         let (instance, volume) = (tags_of(form, 1), tags_of(form, 2));
         let tagged = instance.len() <= 50
@@ -216,11 +235,7 @@ impl Account {
         if !sound {
             return Err("InvalidParameterValue");
         }
-        // Without these the disk is not encrypted, is lost when the instance
-        // shuts itself down, or bills after the instance is gone.
-        let volume_is = |name: &str| get(&format!("BlockDeviceMapping.1.Ebs.{name}"));
-        assert_eq!(volume_is("Encrypted"), "true");
-        assert_eq!(volume_is("DeleteOnTermination"), "true");
+        // Without this the disk is lost when the instance shuts itself down.
         assert_eq!(get("InstanceInitiatedShutdownBehavior"), "stop");
         assert_eq!(get("TagSpecification.1.ResourceType"), "instance");
         assert_eq!(get("TagSpecification.2.ResourceType"), "volume");
@@ -243,6 +258,9 @@ impl Account {
             .iter()
             .filter(|made| filtered(form, &made.tags))
             .collect();
+        // More could be longer than what the adapter reads of one answer.
+        let asked: usize = form["MaxResults"].parse().unwrap();
+        assert!((5..=100).contains(&asked), "{asked} on a page");
         let from = form.get("NextToken").map_or(0, |t| t.parse().unwrap());
         let page = wanted.iter().skip(from).take(PER_PAGE);
         let mut content = reservations(page.copied());
@@ -252,9 +270,10 @@ impl Account {
         }
         answered("DescribeInstances", &content)
     }
-    fn images(&self, form: &Form) -> Response {
+    fn images(&mut self, form: &Form) -> Response {
         assert_eq!(form["Owner.1"], "self");
         assert_eq!(form["Filter.2.Value.1"], "available");
+        self.images_by = form["Filter.1.Name"].clone();
         let tag = form["Filter.1.Name"].strip_prefix("tag:").unwrap();
         let images = self.images.iter().map(|image| {
             let (tag, name) = (tag.to_owned(), image.name.to_owned());
@@ -262,12 +281,15 @@ impl Account {
         });
         let shown = images.filter(|(_, tags)| filtered(form, tags));
         let items = shown.map(|(image, _)| {
+            let data = image.data.map_or(String::new(), |device| {
+                format!("<item><deviceName>{device}</deviceName><ebs><volumeSize>1</volumeSize></ebs></item>")
+            });
             format!(
                 "<item><imageId>{}</imageId><creationDate>{}</creationDate>\
                  <rootDeviceName>/dev/xvda</rootDeviceName><blockDeviceMapping>\
                  <item><deviceName>/dev/sdb</deviceName><virtualName>ephemeral0</virtualName></item>\
                  <item><deviceName>/dev/xvda</deviceName><ebs><volumeSize>{}</volumeSize></ebs></item>\
-                 </blockDeviceMapping><tagSet><item><key>{tag}</key><value>{}</value></item></tagSet>\
+                 {data}</blockDeviceMapping><tagSet><item><key>{tag}</key><value>{}</value></item></tagSet>\
                  </item>",
                 image.id, image.created, image.root_gib, image.name
             )
@@ -276,6 +298,9 @@ impl Account {
         answered("DescribeImages", &format!("<imagesSet>{items}</imagesSet>"))
     }
     fn change(&mut self, action: &str, form: &Form) -> Response {
+        if let Some((status, code)) = self.refuse_next.take() {
+            return refused(status, code);
+        }
         let Some(made) = self.one(&form["InstanceId.1"]) else {
             return refused(400, "InvalidInstanceID.NotFound");
         };
@@ -353,11 +378,9 @@ impl Drop for FakeEc2 {
     }
 }
 pub(super) fn credentials() -> AwsCredentials {
-    AwsCredentials {
-        id: "AKIAFIXTURE".into(),
-        secret: AccessKey::new("fixture/secret+key").unwrap(),
-        session: Some(AccessKey::new("fixture//session==").unwrap()),
-    }
+    let secret = AccessKey::new("fixture/secret+key").unwrap();
+    let session = AccessKey::new("fixture//session==").unwrap();
+    AwsCredentials::new("AKIAFIXTURE", secret, Some(session)).unwrap()
 }
 impl FakeEc2 {
     pub(super) async fn start() -> Self {
@@ -370,6 +393,7 @@ impl FakeEc2 {
                 name: TEMPLATE,
                 created: "2026-12-01T00:00:00.000Z",
                 root_gib: 8,
+                data: None,
             });
         }
         let trouble = Arc::new(HttpTrouble::on(Wire {
@@ -393,7 +417,10 @@ impl FakeEc2 {
     }
     pub(super) fn config(&self) -> Ec2Config {
         let config = Ec2Config::new(REGION, LAUNCH_TEMPLATE, credentials()).unwrap();
-        config.with_endpoint(&self.base).unwrap()
+        let mut config = config.with_endpoint(&self.base).unwrap();
+        config.patience = SOON;
+        config.appears = SOON;
+        config
     }
     pub(super) fn add_image(&self, image: Image) {
         self.account.lock().unwrap().images.push(image);
@@ -404,9 +431,13 @@ impl FakeEc2 {
     pub(super) fn made(&self, id: &str) -> Made {
         self.account.lock().unwrap().one(id).unwrap().clone()
     }
-    /// Refuse the next creation.
+    /// Refuse the next creation, start, stop or deletion.
     pub(super) fn refuse_next(&self, status: u16, code: &'static str) {
         self.account.lock().unwrap().refuse_next = Some((status, code));
+    }
+    /// The filter images were last looked for with.
+    pub(super) fn asked_images_by(&self) -> String {
+        self.account.lock().unwrap().images_by.clone()
     }
     /// Do not show the newest instance in this many reads.
     pub(super) fn hide_for(&self, reads: usize) {
@@ -515,7 +546,7 @@ fn the_stand_in_refuses_a_changed_request() {
     let body = form(&[("Action".into(), "DescribeInstances".into())]);
     let date = now();
     let held = credentials();
-    let session = held.session.as_ref().unwrap().expose().to_owned();
+    let session = held.session().unwrap().expose().to_owned();
     let signed = [
         ("content-type", "text/plain"),
         ("host", "ec2.test"),

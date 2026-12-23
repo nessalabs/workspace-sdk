@@ -177,8 +177,8 @@ impl std::fmt::Debug for Api {
 }
 impl Api {
     pub fn new(config: Agent37Config) -> Result<Self, Agent37Failure> {
-        let http =
-            bounded_http::client(Duration::from_secs(60)).map_err(|_| Agent37Failure::Provider)?;
+        let http = bounded_http::client(&config.api, Duration::from_secs(60))
+            .map_err(|_| Agent37Failure::Provider)?;
         Ok(Self { http, config })
     }
     pub fn config(&self) -> &Agent37Config {
@@ -195,7 +195,7 @@ impl Api {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, Refusal> {
-        let (status, body) = bounded_http::answer(request)
+        let (status, body) = bounded_http::answer(request, bounded_http::MAX_ANSWER)
             .await
             .ok_or(Refusal::Unknown)?;
         if status.is_success() {

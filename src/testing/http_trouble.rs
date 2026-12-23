@@ -96,6 +96,17 @@ fn step(method: &Method, uri: &Uri, _: &[u8]) -> Option<Step> {
     }
 }
 
+/// The address of a service that says `body` to everything. It serves for as
+/// long as the test's runtime runs.
+#[cfg(any(feature = "boat", feature = "fly", feature = "ec2"))]
+pub(crate) async fn saying(body: String) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move || async move { body });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    base
+}
+
 /// The layer: a gateway that loses, delays, refuses or garbles.
 pub(crate) async fn layer(
     State(trouble): State<Arc<HttpTrouble>>,

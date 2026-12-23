@@ -1,6 +1,6 @@
 //! Where an Agent37 workspace is reached, and the key that reaches it.
 use super::failure::Agent37Failure;
-use crate::{ports::AccessKey, providers::bounded_http::private};
+use crate::providers::bounded_http::private;
 
 /// The Sandbox API every workspace is served from.
 pub const DEFAULT_API: &str = "https://api.agent37.com/v1";
@@ -11,17 +11,20 @@ pub const DEFAULT_TUNNEL: &str = "wss://{id}-22022.agent37.app/";
 /// A workspace API key (`sk_live_…`). It is never printed: `Debug` shows
 /// only that one is held.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ApiKey(AccessKey);
+pub struct ApiKey(zeroize::Zeroizing<String>);
 impl ApiKey {
     /// # Errors
-    /// [`Agent37Failure::InvalidInput`] for one [`AccessKey::new`] refuses.
+    /// [`Agent37Failure::InvalidInput`] for a key that is empty, too long,
+    /// or holds anything but visible ASCII, which no header could carry.
     pub fn new(key: impl Into<String>) -> Result<Self, Agent37Failure> {
-        AccessKey::new(key)
-            .map(Self)
-            .map_err(|_| Agent37Failure::InvalidInput)
+        let key = key.into();
+        if key.is_empty() || key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Agent37Failure::InvalidInput);
+        }
+        Ok(Self(zeroize::Zeroizing::new(key)))
     }
     pub(super) fn expose(&self) -> &str {
-        self.0.expose()
+        &self.0
     }
 }
 impl std::fmt::Debug for ApiKey {
@@ -34,7 +37,7 @@ impl std::fmt::Debug for ApiKey {
 #[derive(Clone, Debug)]
 pub struct Agent37Config {
     key: ApiKey,
-    api: String,
+    pub(super) api: String,
     tunnel: String,
 }
 impl Agent37Config {

@@ -23,6 +23,13 @@ pub struct Seen {
     /// The move it is held for, if any.
     pub hold: Option<MoveKey>,
 }
+impl Seen {
+    /// Whether it was stopped, or is on its way there: a cloud that refuses a
+    /// second stop need not be asked for one.
+    pub fn rests(&self) -> bool {
+        matches!(self.state, MachineState::Stopping | MachineState::Stopped)
+    }
+}
 
 /// One configured cloud account. An adapter implements this and an
 /// application uses [`super::IMachines`]:

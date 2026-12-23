@@ -52,14 +52,14 @@ pub(super) fn authorization(
         scope.date,
         hex(&Sha256::digest(canonical.as_bytes()))
     );
-    let first = zeroize::Zeroizing::new(format!("AWS4{}", credentials.secret.expose()));
+    let first = zeroize::Zeroizing::new(format!("AWS4{}", credentials.secret().expose()));
     let mut key = mac(first.as_bytes(), day);
     for part in [scope.region, scope.service, "aws4_request"] {
         key = mac(&key, part);
     }
     format!(
         "{ALGORITHM} Credential={}/{within}, SignedHeaders={names}, Signature={}",
-        credentials.id,
+        credentials.id(),
         hex(&mac(&key, &to_sign))
     )
 }
@@ -129,11 +129,12 @@ mod tests {
     /// The example AWS publishes with the algorithm.
     #[test]
     fn a_request_is_signed_as_aws_signs_its_example() {
-        let credentials = AwsCredentials {
-            id: "AKIDEXAMPLE".into(),
-            secret: AccessKey::new("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY").unwrap(),
-            session: None,
-        };
+        let credentials = AwsCredentials::new(
+            "AKIDEXAMPLE",
+            AccessKey::new("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY").unwrap(),
+            None,
+        )
+        .unwrap();
         let scope = Scope {
             region: "us-east-1",
             service: "iam",

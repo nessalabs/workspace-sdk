@@ -4,9 +4,13 @@ use super::{
     *,
 };
 use crate::{
-    domain::machines::{Need, TEMPLATE_LABEL},
+    domain::machines::{MachineSize, Need, TEMPLATE_LABEL},
     ports::{AccessKey, IAccessKey},
-    providers::sandbox::machines::account::tests::Events,
+    providers::{
+        sandbox::machines::account::tests::{sandbox, Events},
+        NamedSize,
+    },
+    testing::{http_trouble::saying, Step, Trouble},
 };
 use serde_json::json;
 use std::{
@@ -49,12 +53,157 @@ async fn a_replaced_key_is_used_at_once_and_one_taken_away_is_not_used_again() {
 
     *held.0.lock().unwrap() = Some(token(TOKEN));
     let made = create().await.unwrap();
-    boat.rotate("another-token");
+    boat.take_only(&["another-token"]);
+    let refused = machines.prepare(&request).await;
+    assert_eq!(refused, Err(MachineError::Unauthorized));
     assert!(create().await.is_err());
     *held.0.lock().unwrap() = Some(token("another-token"));
     assert_eq!(create().await.as_ref(), Ok(&made));
     *held.0.lock().unwrap() = None;
     assert_eq!(create().await, Err(MachineError::Unauthorized));
+}
+
+#[tokio::test]
+async fn a_key_replaced_during_a_wait_is_used_for_the_rest_of_it() {
+    let held = Held(Arc::new(Mutex::new(Some(token(TOKEN)))));
+    let boat = FakeBoat::start_team(held.clone()).await;
+    let (machines, request) = (application(&boat), boat.request());
+    let made = machines.create(&request, &key()).await.unwrap();
+    let id = made.machine().id().unwrap();
+    boat.set(id, "state", json!("provisioning"));
+    let ready = machines.ready(&request, made.machine(), made.proven());
+    let replaced = async {
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
+        pause().await;
+        boat.take_only(&[TOKEN, "another-token"]);
+        *held.0.lock().unwrap() = Some(token("another-token"));
+        // What was sent with the old one is answered by now.
+        pause().await;
+        boat.take_only(&["another-token"]);
+        pause().await;
+        boat.set(id, "state", json!("ready"));
+    };
+    assert_eq!(tokio::join!(ready, replaced).0, Ok(()));
+}
+
+#[tokio::test]
+async fn a_vm_is_asked_for_as_the_team_says() {
+    let sizes = vec![NamedSize::new("huge", 32_000, 65_536, (500, 500))];
+    let boat = FakeBoat::start_team_as(token(TOKEN), |team| {
+        let team = team.with_org("org_1").with_machine_type("large");
+        team.with_sizes(sizes)
+    })
+    .await;
+    boat.be("org_1");
+    let (machines, request) = (application(&boat), boat.request());
+    let made = machines.create(&request, &key()).await.unwrap();
+    let id = made.machine().id().unwrap();
+    assert_eq!(boat.made_from(id)["type"], "large");
+    // Through the receipt, the wake and the stop too.
+    machines
+        .stop(made.machine(), StopReason::Idle)
+        .await
+        .unwrap();
+    let ready = machines.ready(&request, made.machine(), made.proven());
+    assert_eq!(ready.await, Ok(()));
+
+    let size = machines.limits().sizes[0];
+    let sized = request.into_builder().size(MachineSize {
+        milli_cpus: size.milli_cpus,
+        memory_mib: size.memory_mib,
+        disk_gib: size.max_disk_gib,
+    });
+    let another = MachineKey::new("another-size").unwrap();
+    let made = machines.create(&sized.build().unwrap(), &another).await;
+    let made = made.unwrap();
+    assert_eq!(boat.made_from(made.machine().id().unwrap())["type"], "huge");
+}
+
+/// WAKE-002 through the whole adapter.
+#[tokio::test]
+async fn a_vm_that_was_woken_and_is_not_ready_is_stopped_again() {
+    let boat = start().await;
+    let (machines, request) = (application(&boat), boat.request());
+    let made = machines.create(&request, &key()).await.unwrap();
+    let id = made.machine().id().unwrap();
+    machines
+        .stop(made.machine(), StopReason::Idle)
+        .await
+        .unwrap();
+    // The two reads before the wake pass, and the one after it does not.
+    boat.trouble(Step::Read, Trouble::Nothing);
+    boat.trouble(Step::Read, Trouble::Nothing);
+    boat.trouble(Step::Read, Trouble::Offline);
+    let ready = machines.ready(&request, made.machine(), made.proven());
+    assert_eq!(ready.await, Err(MachineError::Provider));
+    assert_eq!(boat.woken_for().len(), 1);
+    assert_eq!(boat.state(id), "archived");
+}
+
+#[tokio::test]
+async fn an_answer_about_another_vm_is_no_answer() {
+    let mut other = sandbox();
+    other["sandbox"]["id"] = json!("bx_98765432");
+    let base = saying(other.to_string()).await;
+    let team = BoatTeam::new(token(TOKEN), Arc::new(Events::default()));
+    let cloud = BoatCloud::for_team(team.with_base_path(base)).unwrap();
+    let request = request(SNAPSHOT, Lifetime::Unlimited);
+    let adopted = cloud.adopt(&request, &key(), "bx_23456789").await;
+    assert_eq!(adopted, Err(MachineError::Provider));
+    for bad in ["", "bx 1", "../bx_23456789"] {
+        let adopted = cloud.adopt(&request, &key(), bad).await;
+        assert_eq!(adopted, Err(MachineError::InvalidInput), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_boat_would_not_take_is_refused_before_it_is_sent() {
+    let boat = start().await;
+    let machines = application(&boat);
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let long = |count: usize, length: usize| -> BTreeMap<_, _> {
+        let many = (0..count).map(|n| (format!("V{n}"), "x".repeat(length)));
+        many.collect()
+    };
+    let asked = |template: &str, days: u32, variables: BTreeMap<String, String>, secret| {
+        let secrets = if secret {
+            variables.keys().cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
+        request(template, Lifetime::Hard(day * days))
+            .into_builder()
+            .variables(variables)
+            .secrets(secrets)
+            .build()
+            .unwrap()
+    };
+    for (request, expected) in [
+        (asked(SNAPSHOT, 30, long(1, 8), false), Ok(())),
+        (
+            asked(SNAPSHOT, 31, long(1, 8), false),
+            Err(MachineError::InvalidInput),
+        ),
+        (
+            asked(SNAPSHOT, 1, long(20, 4_000), false),
+            Err(MachineError::InvalidInput),
+        ),
+        (asked(SNAPSHOT, 1, long(20, 4_000), true), Ok(())),
+        (
+            asked(SNAPSHOT, 1, long(64, 4_096), true),
+            Err(MachineError::InvalidInput),
+        ),
+        (
+            asked("a/b", 1, long(1, 8), false),
+            Err(MachineError::InvalidInput),
+        ),
+        (
+            asked("not-saved", 1, long(1, 8), false),
+            Err(MachineError::Missing),
+        ),
+    ] {
+        assert_eq!(machines.prepare(&request).await, expected);
+    }
 }
 
 #[tokio::test]
@@ -109,6 +258,13 @@ async fn a_found_vm_is_judged_by_its_own_receipt() {
     for (field, value, expected) in [
         ("state", json!("error"), Ok(Some(RefusalCause::Failed))),
         ("state", json!("provisioning"), Ok(None)),
+        // The file with its secrets was not written.
+        (
+            "setupStatus",
+            json!("failed"),
+            Ok(Some(RefusalCause::Failed)),
+        ),
+        ("setupStatus", json!("completed"), Ok(None)),
         (
             "labels",
             labels("other"),
@@ -169,9 +325,14 @@ async fn a_vm_is_woken_with_its_limit_and_judged_again() {
     assert_eq!(refused.cause, RefusalCause::LifetimeNotEnforced);
     boat.set(id, "ttlSeconds", json!(3600));
 
-    let foreign = Proven::new("boat:a:b:1:agents".into(), None).unwrap();
-    let ready = machines.ready(&request, made.machine(), &foreign).await;
-    assert_eq!(ready, Err(MachineError::InvalidInput));
+    let identity = made.proven().identity().to_owned();
+    for foreign in [
+        Proven::new("boat:a:b:1:agents".into(), None).unwrap(),
+        Proven::new(identity, Some("sha256:b".into())).unwrap(),
+    ] {
+        let ready = machines.ready(&request, made.machine(), &foreign).await;
+        assert_eq!(ready, Err(MachineError::InvalidInput));
+    }
 }
 
 #[tokio::test]
@@ -183,6 +344,7 @@ async fn a_refused_creation_says_why_and_an_unsure_one_does_not() {
         (401, "unauthorized", MachineError::Unauthorized),
         (403, "forbidden", MachineError::Unauthorized),
         (403, "machine_class_plan_required", MachineError::Funds),
+        (403, "plan_required", MachineError::Funds),
         (402, "billing_required", MachineError::Funds),
         (429, "member_limit_reached", MachineError::Funds),
         (429, "rate_limited", MachineError::Provider),
@@ -219,7 +381,10 @@ fn a_team_is_refused_what_boat_could_not_take() {
         team().with_base_path("not an address"),
         team().with_machine_type(""),
         team().with_secret_file("relative/path"),
-        team().with_secret_file("/nul\0"),
+        team().with_secret_file("/etc/env"),
+        team().with_secret_file("/tmp/"),
+        team().with_secret_file("/tmp/../etc/env"),
+        team().with_secret_file("/tmp/nul\0"),
     ] {
         assert_eq!(
             BoatCloud::for_team(bad).err(),

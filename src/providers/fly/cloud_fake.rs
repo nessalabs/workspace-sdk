@@ -9,6 +9,7 @@ use crate::testing::{
 use crate::{
     domain::machines::{Lifetime, MachineSize},
     ports::AccessKey,
+    providers::waking::Patience,
 };
 use axum::{
     extract::{Path, Query, Request, State},
@@ -42,14 +43,14 @@ struct App {
     refuse_next: Option<u16>,
 }
 impl App {
-    fn add(&mut self, name: Option<&Value>, config: Value) -> Value {
+    fn add(&mut self, name: Option<&Value>, region: Option<&Value>, config: Value) -> Value {
         self.next += 1;
         let id = format!("d891{:010x}", self.next);
         let name = name
             .cloned()
             .unwrap_or_else(|| json!(format!("their-{id}")));
         let machine = json!({
-            "id": id, "name": name, "state": "started", "region": "iad",
+            "id": id, "name": name, "state": "started", "region": region.unwrap_or(&json!("iad")),
             "instance_id": "01H", "private_ip": "fdaa::1", "config": config,
             "image_ref": {"registry": "registry.fly.io", "digest": "sha256:platform"},
             "created_at": "2026-12-23T08:00:00Z",
@@ -106,7 +107,7 @@ async fn create(State(app): State<Shared>, Json(body): Json<Value>) -> Response 
     if app.machines.iter().any(|m| m["name"] == body["name"]) {
         return refused(409);
     }
-    let mut created = app.add(Some(&body["name"]), config.clone());
+    let mut created = app.add(body.get("name"), body.get("region"), config.clone());
     created["state"] = json!("created");
     Json(created).into_response()
 }
@@ -201,7 +202,12 @@ impl FakeFly {
     pub(super) fn config(&self, app: &str) -> FlyConfig {
         let key = AccessKey::new(TOKEN).unwrap();
         let config = FlyConfig::new(app, key).unwrap();
-        config.with_api_base(&self.base).unwrap()
+        let mut config = config.with_api_base(&self.base).unwrap();
+        config.patience = Patience {
+            limit: Duration::from_secs(5),
+            pause: Duration::from_millis(10),
+        };
+        config
     }
     /// Change what `path` of machine `id` says.
     pub(super) fn set(&self, id: &str, path: &str, value: Value) {
@@ -259,7 +265,7 @@ impl IContractCloud for FakeFly {
             None => json!({"someone": "else's"}),
         };
         let config = json!({"image": image("sandbox"), "metadata": metadata});
-        let machine = self.app.lock().unwrap().add(None, config);
+        let machine = self.app.lock().unwrap().add(None, None, config);
         machine["id"].as_str().unwrap().to_owned()
     }
     fn plant_other(&self, key: &MachineKey) -> String {

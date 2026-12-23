@@ -1,6 +1,6 @@
 //! The few calls of Fly's Machines API that [`super::FlyCloud`] makes, each
 //! answer read strictly and bounded.
-use super::config::FlyConfig;
+use super::config::{plain, FlyConfig};
 use crate::{
     domain::machines::{MachineError, MachineSize, KEY_LABEL},
     providers::bounded_http,
@@ -8,6 +8,11 @@ use crate::{
 use reqwest::Method;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
+
+/// The most that is read of a list, which Fly answers whole, with every
+/// machine's variables: some hundred machines with the most a request may
+/// hold, or many thousands with a few.
+const MAX_LIST: usize = 64 * 1024 * 1024;
 
 /// A machine as Fly describes it.
 #[derive(Deserialize)]
@@ -103,8 +108,8 @@ pub(super) struct Api {
 }
 impl Api {
     pub fn new(config: FlyConfig) -> Result<Self, MachineError> {
-        let http =
-            bounded_http::client(Duration::from_secs(60)).map_err(|_| MachineError::Provider)?;
+        let http = bounded_http::client(&config.api, Duration::from_secs(60))
+            .map_err(|_| MachineError::Provider)?;
         Ok(Self { http, config })
     }
     pub fn config(&self) -> &FlyConfig {
@@ -117,10 +122,21 @@ impl Api {
         path: &str,
         shape: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<Vec<u8>, Refusal> {
+        self.call_for(bounded_http::MAX_ANSWER, method, path, shape)
+            .await
+    }
+    /// [`Self::call`] for an answer of at most `most` bytes.
+    async fn call_for(
+        &self,
+        most: usize,
+        method: Method,
+        path: &str,
+        shape: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<Vec<u8>, Refusal> {
         let key = self.config.key.key().await.map_err(Refusal::NotSent)?;
         let url = format!("{}/v1/apps/{}{path}", self.config.api, self.config.app);
         let request = self.http.request(method, url).bearer_auth(key.expose());
-        let answer = bounded_http::answer(shape(request)).await;
+        let answer = bounded_http::answer(shape(request), most).await;
         let (status, body) = answer.ok_or(Refusal::Unknown)?;
         match status.is_success() {
             true => Ok(body),
@@ -137,14 +153,22 @@ impl Api {
     pub async fn list(&self, key: Option<&str>) -> Result<Vec<Machine>, Refusal> {
         let filter = key.map(|key| (format!("metadata.{KEY_LABEL}"), key));
         let filter: Vec<_> = filter.into_iter().collect();
-        let answer = self.call(Method::GET, "/machines", |request| request.query(&filter));
+        let answer = self.call_for(MAX_LIST, Method::GET, "/machines", |request| {
+            request.query(&filter)
+        });
         decode(&answer.await?)
     }
     /// One machine, or `None` when Fly does not know it.
     pub async fn read(&self, id: &str) -> Result<Option<Machine>, Refusal> {
-        let path = format!("/machines/{id}");
-        let body = found(self.call(Method::GET, &path, |request| request).await)?;
-        body.map(|body| decode(&body)).transpose()
+        let path = machine(id)?;
+        let answer = self.call(Method::GET, &path, |request| request).await;
+        let Some(body) = found(answer)? else {
+            return Ok(None);
+        };
+        match decode::<Machine>(&body)? {
+            machine if machine.id == id => Ok(Some(machine)),
+            _ => Err(Refusal::Unknown),
+        }
     }
     pub async fn create(&self, new: NewMachine<'_>) -> Result<Machine, Refusal> {
         let body = Create {
@@ -175,26 +199,33 @@ impl Api {
         decode(&answer.await?)
     }
     pub async fn start(&self, id: &str) -> Result<(), Refusal> {
-        let path = format!("/machines/{id}/start");
+        let path = machine(id)? + "/start";
         self.call(Method::POST, &path, |request| request)
             .await
             .map(drop)
     }
     pub async fn stop(&self, id: &str) -> Result<(), Refusal> {
-        let path = format!("/machines/{id}/stop");
+        let path = machine(id)? + "/stop";
         self.call(Method::POST, &path, |request| request)
             .await
             .map(drop)
     }
     /// Delete a machine, running or not. One Fly does not know is accepted.
     pub async fn delete(&self, id: &str) -> Result<(), Refusal> {
-        let path = format!("/machines/{id}");
+        let path = machine(id)?;
         let force = [("force", "true")];
         let answer = self.call(Method::DELETE, &path, |request| request.query(&force));
         found(answer.await).map(drop)
     }
 }
 
+/// The path of machine `id`.
+fn machine(id: &str) -> Result<String, Refusal> {
+    match plain(id) {
+        true => Ok(format!("/machines/{id}")),
+        false => Err(Refusal::NotSent(MachineError::InvalidInput)),
+    }
+}
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Refusal> {
     serde_json::from_slice(body).map_err(|_| Refusal::Unknown)
 }

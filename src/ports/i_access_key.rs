@@ -33,9 +33,10 @@ impl fmt::Debug for AccessKey {
     }
 }
 
-/// Where an adapter reads the key of its cloud account. It is asked before
-/// every operation, so a key the application replaced is used at once and one
-/// it took away is not used again. An [`AccessKey`] is itself one that never
+/// Where an adapter reads the key of its cloud account. It is asked each time
+/// the adapter goes to the cloud, also in the middle of a long wait, so a key
+/// the application replaced is used at once and one it took away is not used
+/// again. An [`AccessKey`] is itself one that never
 /// changes.
 #[async_trait]
 pub trait IAccessKey: Send + Sync {

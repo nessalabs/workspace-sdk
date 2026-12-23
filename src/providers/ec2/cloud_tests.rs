@@ -3,7 +3,7 @@ use crate::{
     domain::machines::{MachineRef, Removal},
     ports::{AccessKey, IMachines},
     providers::{ec2::config::Ec2Config, waking::Patience, CloudMachines, NamedSize},
-    testing::{IContractCloud, MemoryRetiredKeys, Step, Trouble},
+    testing::{http_trouble::saying, IContractCloud, MemoryRetiredKeys, Step, Trouble},
 };
 use cloud_fake::{credentials, FakeEc2, Image as FakeImage, IMAGE, OTHER_IMAGE, TEMPLATE};
 use std::{
@@ -50,6 +50,7 @@ async fn an_instance_is_made_from_the_newest_image_of_that_name() {
             name,
             created,
             root_gib: 8,
+            data: None,
         });
     }
     let machines = application(ec2.cloud());
@@ -65,6 +66,7 @@ async fn an_instance_is_made_from_the_newest_image_of_that_name() {
         name: TEMPLATE,
         created: "2026-12-05T00:00:00.000Z",
         root_gib: 8,
+        data: None,
     });
     assert_eq!(machines.create(&ec2.request(), &key()).await, Ok(made));
 }
@@ -122,6 +124,134 @@ async fn a_key_always_gets_the_same_subnet_and_not_every_key_the_same_one() {
     assert_eq!(used.len(), 2);
 }
 
+/// A request repeated in another subnet could make a second instance.
+#[tokio::test]
+async fn a_subnet_that_goes_moves_only_the_keys_it_had() {
+    let ec2 = FakeEc2::start().await;
+    let all = ["subnet-a", "subnet-b", "subnet-c"];
+    let within = |subnets: &[&str]| {
+        let subnets = subnets.iter().map(|&subnet| subnet.into()).collect();
+        Ec2Cloud::new(ec2.config().with_subnets(subnets).unwrap()).unwrap()
+    };
+    let (before, after) = (within(&all), within(&["subnet-b", "subnet-a"]));
+    let mut moved = 0;
+    for index in 0..60 {
+        let key = MachineKey::new(format!("ec2-subnet-{index}")).unwrap();
+        match before.subnet(&key) {
+            Some("subnet-c") => moved += 1,
+            same => assert_eq!(after.subnet(&key), same),
+        }
+    }
+    assert!((1..40).contains(&moved), "{moved}");
+}
+
+/// EC2 can say for a while that it does not know an instance that runs.
+#[tokio::test]
+async fn an_instance_is_not_called_removed_because_ec2_does_not_know_it() {
+    let ec2 = FakeEc2::start().await;
+    let machines = application(ec2.cloud());
+    let made = machines.create(&ec2.request(), &key()).await.unwrap();
+    ec2.refuse_next(400, "InvalidInstanceID.NotFound");
+    let unsure = machines.remove(made.machine()).await;
+    assert_eq!(unsure, Err(MachineError::Provider));
+    assert_eq!(ec2.billed().len(), 1);
+
+    ec2.hide_for(2);
+    let view = machines.state(made.machine()).await.unwrap();
+    assert_eq!(view.map(|view| view.state), Some(MachineState::Running));
+    ec2.hide_for(2);
+    let removed = machines.remove(made.machine()).await;
+    assert_eq!(removed, Ok(Removal::Removed));
+    assert_eq!(ec2.billed(), []);
+}
+
+#[tokio::test]
+async fn an_instance_is_made_as_its_config_says() {
+    let ec2 = FakeEc2::start().await;
+    ec2.add_image(FakeImage {
+        id: OTHER_IMAGE,
+        name: "with-data",
+        created: "2026-12-01T00:00:00.000Z",
+        root_gib: 8,
+        data: Some("/dev/sdf"),
+    });
+    let size = MachineSize {
+        milli_cpus: 2_000,
+        memory_mib: 1_024,
+        disk_gib: 9,
+    };
+    let sizes = vec![NamedSize::new("t3.micro", 2_000, 1_024, (8, 10))];
+    let config = ec2.config().with_launch_template_version("7").unwrap();
+    let config = config.with_image_tag("our-images").unwrap();
+    let config = config.with_sizes(sizes, size).unwrap();
+    let cloud = Ec2Cloud::new(config).unwrap();
+    assert_eq!(cloud.limits().sizes.len(), 1);
+    let lifetime = crate::domain::machines::Lifetime::Unlimited;
+    let request = MachineRequest::builder("with-data", lifetime);
+    let request = request.build().unwrap();
+    let made = application(cloud).create(&request, &key()).await.unwrap();
+    let form = ec2.made(made.machine().id().unwrap()).form;
+    for (name, expected) in [
+        ("LaunchTemplate.Version", "7"),
+        ("InstanceType", "t3.micro"),
+        ("BlockDeviceMapping.1.Ebs.VolumeSize", "9"),
+        ("BlockDeviceMapping.2.DeviceName", "/dev/sdf"),
+        ("BlockDeviceMapping.2.Ebs.DeleteOnTermination", "true"),
+    ] {
+        assert_eq!(form[name], expected, "{name}");
+    }
+    assert_eq!(form.get("BlockDeviceMapping.2.Ebs.VolumeSize"), None);
+    assert_eq!(ec2.asked_images_by(), "tag:our-images");
+}
+
+#[tokio::test]
+async fn an_answer_that_makes_no_sense_is_no_answer() {
+    let page = |root: &str, id: &str, rest: &str| {
+        format!(
+            "<{root}><reservationSet><item><instancesSet><item><instanceId>{id}</instanceId>\
+             <imageId>{IMAGE}</imageId><instanceState><name>running</name></instanceState></item>\
+             </instancesSet></item></reservationSet>{rest}</{root}>"
+        )
+    };
+    let (id, other) = ("i-0123456789abcdef0", "i-0123456789abcdef1");
+    let root = "DescribeInstancesResponse";
+    for (answer, read, listed) in [
+        (page(root, id, ""), true, true),
+        (page(root, other, ""), false, true),
+        (page("html", id, ""), false, false),
+        (format!("<{root}><reservationSet><item>"), false, false),
+        // Pages without an end.
+        (page(root, id, "<nextToken>1</nextToken>"), true, false),
+    ] {
+        let config = FakeEc2::start().await.config();
+        let config = config.with_endpoint(&saying(answer.clone()).await).unwrap();
+        let cloud = Ec2Cloud::new(config).unwrap();
+        let (one, all) = (cloud.read(id).await, cloud.list().await);
+        assert_eq!(one.is_ok(), read, "{answer}: {one:?}");
+        assert_eq!(all.is_ok(), listed, "{answer}: {all:?}");
+    }
+    let cloud = FakeEc2::start().await.cloud();
+    for bad in ["", "i-", "i-0123456", "i-0123456G", "ami-0123456789abcdef0"] {
+        assert_eq!(cloud.read(bad).await, Err(MachineError::InvalidInput));
+    }
+}
+
+/// One being deleted is not there to be used.
+#[tokio::test]
+async fn an_instance_being_deleted_is_missing_to_who_wants_to_use_it() {
+    let ec2 = FakeEc2::start().await;
+    let cloud = ec2.cloud();
+    let id = ec2.plant(Some(&key()));
+    let request = ec2.request();
+    for state in ["shutting-down", "terminated"] {
+        ec2.change(&id, |made| made.state = state.into());
+        let adopted = cloud.adopt(&request, &key(), &id).await;
+        assert_eq!(adopted, Err(MachineError::Missing), "{state}");
+        let ready = cloud.ready(&request, &id, &proven(IMAGE).unwrap()).await;
+        assert_eq!(ready, Err(MachineError::Missing), "{state}");
+    }
+}
+
 #[tokio::test]
 async fn a_request_ec2_could_not_meet_is_refused_before_it_is_sent() {
     let ec2 = FakeEc2::start().await;
@@ -130,6 +260,7 @@ async fn a_request_ec2_could_not_meet_is_refused_before_it_is_sent() {
         name: "large-image",
         created: "2026-12-01T00:00:00.000Z",
         root_gib: 30,
+        data: None,
     });
     let machines = application(ec2.cloud());
     let long = BTreeMap::from([("LONG".to_owned(), "x".repeat(4_000))]);
@@ -264,6 +395,10 @@ fn a_config_is_refused_what_aws_could_not_have() {
     let sold = |disk| vec![NamedSize::new("t3.micro", 2_000, 1_024, disk)];
     assert!(config().with_sizes(sold((8, 10)), size).is_ok());
     assert!(config().with_sizes(sold((10, 10)), size).is_err());
+    for id in ["", "AKIA/1", &"A".repeat(129)] {
+        let secret = AccessKey::new("secret").unwrap();
+        assert!(crate::ports::AwsCredentials::new(id, secret, None).is_err());
+    }
     let debug = format!("{:?}", credentials());
     assert!(!debug.contains("fixture"), "{debug}");
     assert!(AccessKey::new("").is_err());

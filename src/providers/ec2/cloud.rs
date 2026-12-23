@@ -11,8 +11,15 @@
 //! ```
 //!
 //! EC2 answers a repeated client token with the instance it made for it, so
-//! two attempts at one moment make one. One whose instance is deleted makes no
-//! other.
+//! two attempts at one moment make one, but only within one availability zone.
+//! Which zone that is can change with the launch template and the subnets, so
+//! this cloud promises no more than [`Idempotency::Tagged`]. A token whose
+//! instance is deleted makes no other.
+//! <https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-idempotency.html>
+//!
+//! For a while after it made an instance, EC2 may say that there is none. That
+//! answer is therefore asked for several times before it is believed, and a
+//! deletion is never taken to have happened because of it.
 //!
 //! EC2 does not stop an instance by itself, so only
 //! [`crate::domain::machines::Lifetime::Unlimited`] is offered. The variables
@@ -46,6 +53,10 @@ const PROVEN_PREFIX: &str = "ec2:";
 const MAX_TAG: usize = 256;
 /// The most user data an instance is given, before it is encoded.
 const MAX_USER_DATA: usize = 16 * 1024;
+/// The tag the AWS console shows an instance by. No label can have its name.
+const NAME_TAG: &str = "Name";
+/// How many times EC2 has to say that it does not know an instance.
+const LOOKS: usize = 3;
 /// What EC2 answers when the account's limits do not allow an instance.
 const FUNDS: [&str; 4] = [
     "InstanceLimitExceeded",
@@ -74,8 +85,8 @@ const TOKEN_KNOWN: [&str; 2] = [
 /// [`crate::providers::CloudMachines`].
 ///
 /// A request's template is what the account's own image is tagged with. Of
-/// several with one name the newest is taken. A label called `Name` is what
-/// the AWS console shows an instance as.
+/// several with one name the newest is taken. The AWS console shows an
+/// instance by its key.
 #[derive(Clone)]
 pub struct Ec2Cloud(Api);
 impl Ec2Cloud {
@@ -117,25 +128,40 @@ impl Ec2Cloud {
         }
     }
     /// The subnet of `key`'s instance. A repeated request has to name the
-    /// same one.
+    /// same one, so another key's subnet coming or going changes nothing.
     fn subnet(&self, key: &MachineKey) -> Option<&str> {
-        let subnets = &self.0.config().subnets;
-        let digest = Sha256::digest(key.as_str());
-        let number = digest
-            .iter()
-            .take(4)
-            .fold(0, |n, b| n << 8 | usize::from(*b));
-        let at = number.checked_rem(subnets.len())?;
-        subnets.get(at).map(String::as_str)
+        let weight = |subnet: &&String| Sha256::digest(format!("{key} {subnet}"));
+        let subnets = self.0.config().subnets.iter();
+        subnets.max_by_key(weight).map(String::as_str)
     }
-    /// Whether the new instance `id` can be found by its key. For a while EC2
-    /// may not show one it just made, and says that there is none.
+    /// Instance `id`, or `None` when it is deleted, or EC2 went on saying that
+    /// it does not know it.
+    async fn instance(&self, id: &str) -> Result<Option<Instance>, MachineError> {
+        for look in 0..LOOKS {
+            if look > 0 {
+                tokio::time::sleep(self.0.config().appears.pause).await;
+            }
+            if let Some(instance) = self.0.read(id).await? {
+                return Ok(state(&instance.state).is_some().then_some(instance));
+            }
+        }
+        Ok(None)
+    }
+    /// Instance `id`, unless it is deleted or being deleted.
+    async fn kept(&self, id: &str) -> Result<Instance, MachineError> {
+        self.instance(id)
+            .await?
+            .filter(|instance| state(&instance.state) != Some(MachineState::Removing))
+            .ok_or(MachineError::Missing)
+    }
+    /// Whether EC2 shows the new instance `id`, by its key and by its id.
     async fn appeared(&self, key: &MachineKey, id: &str) -> bool {
         let appears = self.0.config().appears;
         let looked = tokio::time::timeout(appears.limit, async {
             loop {
                 let found = self.0.list(Some(key.as_str())).await.unwrap_or_default();
-                if found.iter().any(|instance| instance.id == id) {
+                let named = found.iter().any(|instance| instance.id == id);
+                if named && matches!(self.0.read(id).await, Ok(Some(_))) {
                     return;
                 }
                 tokio::time::sleep(appears.pause).await;
@@ -148,7 +174,7 @@ impl Ec2Cloud {
 #[async_trait]
 impl IMachineCloud for Ec2Cloud {
     fn limits(&self) -> Limits {
-        let mut limits = Limits::new(Backstop::None, Idempotency::Native);
+        let mut limits = Limits::new(Backstop::None, Idempotency::Tagged);
         let sizes = self.0.config().sizes.iter();
         limits.sizes = sizes.map(|size| size.offer).collect();
         limits.network = NetworkControl::InsideOnly;
@@ -167,7 +193,7 @@ impl IMachineCloud for Ec2Cloud {
         if !instance_id(id) {
             return Err(MachineError::InvalidInput);
         }
-        Ok(self.0.read(id).await?.and_then(seen))
+        Ok(self.instance(id).await?.and_then(seen))
     }
     async fn list(&self) -> Result<Vec<Seen>, MachineError> {
         let all = self.0.list(None).await?;
@@ -184,6 +210,7 @@ impl IMachineCloud for Ec2Cloud {
         let own = [
             (KEY_LABEL, key.as_str()),
             (TEMPLATE_LABEL, request.template()),
+            (NAME_TAG, key.as_str()),
         ];
         let created = self
             .0
@@ -199,9 +226,12 @@ impl IMachineCloud for Ec2Cloud {
             })
             .await;
         match created {
-            Ok(made) if instance_id(&made.id) && self.appeared(key, &made.id).await => Ok(
-                Submitted::Named(Made::new(key.clone(), made.id, proven, None)),
-            ),
+            Ok(made) if self.appeared(key, &made.id).await => Ok(Submitted::Named(Made::new(
+                key.clone(),
+                made.id,
+                proven,
+                None,
+            ))),
             Ok(_) => Ok(Submitted::Unknown),
             Err(refusal) => ruled_out(refusal).map_or(Ok(Submitted::Unknown), Err),
         }
@@ -212,9 +242,12 @@ impl IMachineCloud for Ec2Cloud {
         key: &MachineKey,
         id: &str,
     ) -> Result<Made, MachineError> {
-        let instance = self.0.read(id).await?.ok_or(MachineError::Missing)?;
+        let instance = self.kept(id).await?;
         let made_from = instance.tags.get(TEMPLATE_LABEL).map(String::as_str);
-        let refused = (made_from != Some(request.template())).then_some(WRONG_IMAGE);
+        let refused = (made_from != Some(request.template())).then_some(Refused {
+            cause: RefusalCause::WrongImage,
+            detail: "wrong_image",
+        });
         let proven = proven(&instance.image).map_err(|_| MachineError::Provider)?;
         Ok(Made::new(key.clone(), id, proven, refused))
     }
@@ -225,54 +258,45 @@ impl IMachineCloud for Ec2Cloud {
         proven: &Proven,
     ) -> Result<(), MachineError> {
         let machine = Proved {
-            api: &self.0,
+            cloud: self,
             id,
             image: image(proven)?,
         };
         waking::ready(&machine, self.0.config().patience).await
     }
     async fn stop(&self, id: &str, _reason: StopReason) -> Result<(), MachineError> {
-        let at_rest = |state| matches!(state, MachineState::Stopping | MachineState::Stopped);
-        match self.read(id).await? {
-            Some(seen) if at_rest(seen.state) => Ok(()),
-            _ => Ok(self.0.stop(id).await?),
-        }
+        // EC2 accepts a second stop.
+        Ok(self.0.stop(id).await?)
     }
     async fn delete(&self, id: &str) -> Result<(), MachineError> {
         Ok(self.0.delete(id).await?)
     }
 }
 
-const WRONG_IMAGE: Refused = Refused {
-    cause: RefusalCause::WrongImage,
-    detail: "wrong_image",
-};
-
 /// One instance and the image it has to run.
 struct Proved<'a> {
-    api: &'a Api,
+    cloud: &'a Ec2Cloud,
     id: &'a str,
     image: &'a str,
 }
 #[async_trait]
 impl IWakes for Proved<'_> {
     async fn standing(&self) -> Result<MachineState, MachineError> {
-        let instance = self.api.read(self.id).await?;
-        let instance = instance.ok_or(MachineError::Missing)?;
-        match state(&instance.state) {
-            Some(MachineState::Removing) | None => Err(MachineError::Missing),
-            Some(_) if instance.image != self.image => {
-                Err(MachineError::AdmissionRejected(WRONG_IMAGE))
-            }
-            Some(state) => Ok(state),
+        let instance = self.cloud.kept(self.id).await?;
+        if instance.image != self.image {
+            return Err(MachineError::AdmissionRejected(Refused {
+                cause: RefusalCause::Changed,
+                detail: "image_changed",
+            }));
         }
+        state(&instance.state).ok_or(MachineError::Missing)
     }
     async fn wake(&self) -> Result<(), MachineError> {
-        Ok(self.api.start(self.id).await?)
+        Ok(self.cloud.0.start(self.id).await?)
     }
     async fn put_back(&self) {
         // The failure told is the one before it.
-        let _ = self.api.stop(self.id).await;
+        let _ = self.cloud.0.stop(self.id).await;
     }
 }
 
