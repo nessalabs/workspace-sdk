@@ -56,7 +56,7 @@ All on Linux with git 2.43 and Rust 1.97, debug builds, without network. The ver
 | `random_folders_arrive_whole_or_not_at_all` with `MOVE_SEEDS=3000..4000` | Passed: 955 moves arrived, 1,044 were given up and put back. Seeds 0 to 3,000 passed on the versions before |
 | 17 rules removed from the code, one at a time | A test failed for every one |
 | `check.mjs --models` and `probe-models.mjs` | Every rule of the seven models held, and every broken version was caught |
-| Every command of `scripts/quality-gate.sh`, one by one, except the two speed measurements of the runtime | Passed, except `terminal_path_search_skips_a_non_executable_shadow_before_a_valid_program`, which fails when run as root and passes as another user. It is not part of this change |
+| Every command of `scripts/quality-gate.sh`, one by one | Passed, except `terminal_path_search_skips_a_non_executable_shadow_before_a_valid_program`, which fails as root, because root passes over file permissions. It passes as root without that right (`setpriv --bounding-set=-dac_override,-dac_read_search`). It is not part of this change |
 
 Tests that call `ssh` need its client installed.
 
