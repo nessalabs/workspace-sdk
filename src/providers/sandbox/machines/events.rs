@@ -45,8 +45,8 @@ pub enum MachineEvent {
         cause: StopCause,
         failure: Option<&'static str>,
     },
-    /// A rollback of a new VM was asked; `confirmed` is false unless Boat
-    /// confirmed the deletion, which it never does today.
+    /// The deletion of a VM was asked; `confirmed` is true only when Boat no
+    /// longer knew the VM. Its acceptance of a deletion confirms nothing.
     RollbackObserved { vm: String, confirmed: bool },
 }
 

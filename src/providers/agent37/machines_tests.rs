@@ -1,14 +1,21 @@
 use super::*;
-use crate::providers::agent37::{ApiKey, Size};
+use crate::{
+    providers::agent37::{ApiKey, Size},
+    testing::http_trouble::{layer, HttpTrouble},
+};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
+    middleware::from_fn_with_state,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 pub(in crate::providers::agent37) const TEMPLATE: &str = "nessa-runtime@3";
 pub(in crate::providers::agent37) const DIGEST: &str = "sha256:abc";
@@ -38,7 +45,7 @@ pub(in crate::providers::agent37) struct Fake {
 }
 pub(in crate::providers::agent37) type Shared = Arc<Mutex<Fake>>;
 
-fn instance(id: &str, status: &str, key: Option<&str>) -> Value {
+pub(in crate::providers::agent37) fn instance(id: &str, status: &str, key: Option<&str>) -> Value {
     json!({
         "id": id, "status": status, "template": TEMPLATE, "template_revision": 3,
         "image_digest": DIGEST, "metadata": key.map(|key| json!({ KEY_TAG: key })),
@@ -67,7 +74,8 @@ async fn create(State(fake): State<Shared>, Json(body): Json<Value>) -> Response
     }
     fake.next += 1;
     let id = format!("inst{:06}", fake.next);
-    let mut made = instance(&id, "running", body["metadata"][KEY_TAG].as_str());
+    let mut made = instance(&id, "running", None);
+    made["metadata"] = body["metadata"].clone();
     if on == OnCreate::OtherTemplate {
         made["template"] = json!("agent37-base");
     }
@@ -124,6 +132,7 @@ async fn template(Path(name): Path<String>) -> Response {
 pub(in crate::providers::agent37) struct Server {
     pub(in crate::providers::agent37) fake: Shared,
     pub(in crate::providers::agent37) machines: Agent37Machines,
+    pub(in crate::providers::agent37) trouble: Arc<HttpTrouble>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Server {
@@ -134,11 +143,13 @@ impl Drop for Server {
 impl Server {
     pub(in crate::providers::agent37) async fn start() -> Self {
         let fake = Shared::default();
+        let trouble = Arc::new(HttpTrouble::default());
         let router = Router::new()
             .route("/v1/instances", get(list).post(create))
             .route("/v1/instances/{id}", get(one).delete(delete))
             .route("/v1/instances/{id}/{action}", post(action))
             .route("/v1/templates/{name}", get(template))
+            .layer(from_fn_with_state(trouble.clone(), layer))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -152,6 +163,7 @@ impl Server {
         Self {
             fake,
             machines,
+            trouble,
             task,
         }
     }
@@ -161,12 +173,12 @@ impl Server {
     fn calls(&self) -> Vec<String> {
         std::mem::take(&mut self.fake.lock().unwrap().calls)
     }
-    fn set(&self, id: &str, field: &str, value: Value) {
+    pub(in crate::providers::agent37) fn set(&self, id: &str, field: &str, value: Value) {
         let mut fake = self.fake.lock().unwrap();
         let found = fake.instances.iter_mut().find(|i| i["id"] == id).unwrap();
         found[field] = value;
     }
-    fn add(&self, value: Value) {
+    pub(in crate::providers::agent37) fn add(&self, value: Value) {
         self.fake.lock().unwrap().instances.push(value);
     }
 }

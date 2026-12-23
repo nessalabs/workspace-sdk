@@ -2,6 +2,7 @@
 //! adapters execute trusted code on their hosts and do not provide a sandbox.
 #[cfg(feature = "agent37")]
 pub mod agent37;
+mod cloud_machines;
 #[cfg(feature = "container")]
 mod container;
 mod creation;
@@ -18,6 +19,7 @@ mod space;
 mod ssh;
 mod supervisor_deployment;
 mod system_command_runner;
+pub use cloud_machines::CloudMachines;
 #[cfg(feature = "container")]
 pub use container::{ContainerAttachOptions, ContainerConfig, ContainerProvider};
 pub use creation::{find_or_create, CreationFailure, CreationOrigin};

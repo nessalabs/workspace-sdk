@@ -10,6 +10,8 @@ pub mod ports;
 pub mod providers;
 pub mod runtime;
 pub mod supervisor;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub use application::*;
 pub use domain::*;
 pub use error::{Error, Result};

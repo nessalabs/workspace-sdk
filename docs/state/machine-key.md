@@ -1,0 +1,83 @@
+---
+id: "machine-key"
+title: "Get a machine once and find it again"
+kind: "statechart"
+status: "implemented"
+summary: "One key names one machine from before it is asked for until after it is removed, on every cloud."
+parent: "workspace-sdk"
+sources:
+  [
+    "src/ports/i_machines.rs",
+    "src/ports/i_machine_cloud.rs",
+    "src/application/cloud_machines.rs",
+    "src/providers/creation.rs",
+    "src/testing/machines_contract.rs",
+  ]
+diagramLinks: { Moving: machine-move }
+model: { "spec": "tla/machine-key.tla", "config": "tla/machine-key.cfg" }
+---
+
+A cloud machine costs money from the moment it exists, even when the answer that named it was lost. The caller makes a key and saves it before asking. From then on the key names that machine: asking again finds it, and removing it retires the key for good.
+
+`IMachines` is what an application uses. `CloudMachines` is its one implementation and owns every rule on this page. A cloud adapter implements `IMachineCloud`, which only reports and changes what the cloud has, so a new cloud gets the same rules without writing them again.
+
+## Example: the answer to a creation is lost
+
+An application saves key `box-17-a` and asks for a machine. The cloud makes it, but the connection drops first and the application sees `ProvisioningUncertain`. It asks again with the same key and request. The SDK looks for the key's label on the cloud, finds the machine, and answers it. If the application gives up instead, it calls `remove` with the key alone, and repeats that until the answer is `Removed`.
+
+## Progress and ownership
+
+```mermaid
+stateDiagram-v2
+    [*] --> Looking: caller saves the key / create
+    Looking --> Asking: nothing carries the key
+    Looking --> Named: one machine carries it
+    Looking --> Ambiguous: several carry it
+    Asking --> Named: answered
+    Asking --> Looking: answer lost, ask again
+    Named --> InUse: key not retired
+    Named --> Removing: key retired meanwhile
+    InUse --> InUse: ready, stop, state
+    InUse --> Moving: leave
+    Moving --> InUse: release
+    InUse --> Removing: remove / retire the key first
+    Ambiguous --> Removing: remove / all of them
+    Removing --> Removing: not confirmed, ask again
+    Removing --> Removed: nothing carries the key
+```
+
+| Fact | Owner |
+| --- | --- |
+| Which keys exist and what each is for | The application, saved before the first ask |
+| Which keys are given up | The application's store, through `IRetiredKeys` |
+| Which machines exist, carry a key and bill | The cloud, read through labels it was given in the creation request |
+| When a machine starts, stops or is given up, its budget and its network rules | The application |
+| One machine per key, removed stays removed, others untouched | `CloudMachines` |
+
+## Rules
+
+| Rule | What it promises | Checked by |
+| --- | --- | --- |
+| MACHINE-001 | Every machine carries its key's label from creation, so `list` shows it even if the caller lost its id. | `AlwaysFindable`; contract `lost_answers_make_one_machine` |
+| MACHINE-002 | A request to make one is sent only after a search by key found none. | `NoSecondOverAKnownOne`; `lost_answers_make_one_machine` |
+| MACHINE-003 | Several machines under one key are `Ambiguous`: all are listed, none is chosen, and `remove` removes all. | `NeverChosen`; `several_machines_are_never_chosen_between` |
+| MACHINE-004 | The key is retired before anything is deleted, and read again after a creation is answered. A retired key never hands out a machine. | `RemovedStaysRemoved`; `a_removed_machine_stays_removed` |
+| MACHINE-005 | A machine that lands late, after its key was retired, is listed as retired, and `remove` takes it away. | `RetiredIsSwept`; `a_late_machine_is_swept` |
+| MACHINE-006 | A machine that does not carry the key is never stopped, changed or removed, even when its id is given. | `OthersUntouched`; `other_machines_are_never_touched` |
+| MACHINE-007 | What a cloud cannot do is in `limits()`, and a request that needs it is refused before the cloud is asked. | `what_a_cloud_cannot_do_is_told_first` |
+| MACHINE-008 | A failed read is an error, never an empty list or an absent machine. | `a_failed_read_is_never_an_empty_answer` |
+| MACHINE-009 | Stopping, waking, removing and taking a snapshot can each be repeated after a lost answer. | `every_step_can_be_repeated`, `a_snapshot_is_taken_once` |
+
+## Failure and retry
+
+`ProvisioningUncertain`, `Timeout`, `Provider` and `Records` say nothing about whether a machine exists. Repeat the same call. `NotFound` from `remove` means nothing carries the key now; a creation the cloud has not acted on yet can still land, so an application that ever lost a creation's answer calls `list` from time to time and removes whatever it reports as retired or does not recognize. The SDK does not run that sweep by itself.
+
+Attempts for one key are serialized by the caller. Where `limits().idempotency` is `Tagged`, two attempts at the same moment, or one that lands after a second was sent, can make two machines. They are both found, and MACHINE-003 applies.
+
+## Cost
+
+An operation on a machine whose id is known makes a constant number of requests. Without the id it searches by key: one filtered request on Boat, and one read of the account's whole list on Agent37, which has no filter. `list` reads every machine of the account once, page by page. One retired key is kept for each machine ever removed.
+
+## Model coverage
+
+The model has one key, one serialized caller, up to two creation requests that can be lost or land at any later moment, and another person's machine. It assumes the cloud's list shows a machine as soon as it exists; a cloud that lists late can lead to a second machine, which MACHINE-003 then covers. It does not model snapshots, admission, time or the cloud's own idempotency keys. Seven controls remove one rule each, and the checker finds the failure for every one.

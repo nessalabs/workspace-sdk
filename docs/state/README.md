@@ -17,6 +17,7 @@ diagramLinks:
   Preparation: runtime-preparation
   Evidence: verification-current
   Files: workspace-files
+  Clouds: machine-key
 ---
 
 Workspace SDK lets an application open a target, run a program, reconnect after its client exits, and bring selected files home for review. Applications supply accounts, access, private state locations, supervisor binaries, and agent logic.
@@ -27,6 +28,7 @@ flowchart TD
     Workspace --> Execution[Managed execution]
     Workspace --> Sync[File sync and handoff]
     Workspace --> Files[Browse and observe files]
+    App --> Clouds[Machines on any cloud]
     Files --> Editing[Managed local editing]
     Workspace --> Preparation[Runtime preparation]
     Preparation --> Execution
@@ -50,6 +52,7 @@ Source checkpoint: inspected baseline `0b7bbc0a9be0cce0713df05be56f2a63d6c14c30`
 - If opening timed out, [inspect the saved identity](open-identity.md) before deciding whether to retry creation.
 - If a file poll failed halfway, [retain the last complete view](directory-baseline.md).
 - If a run is Lost, [do not hand it off as stopped](handoff.md).
+- If a cloud machine's creation or removal had no answer, [ask again with its key](machine-key.md).
 - Compare [provider boundaries](providers.md) before promising isolation or deletion.
 - Keep [private receipts and leases](persistence.md) outside transferred projects.
 

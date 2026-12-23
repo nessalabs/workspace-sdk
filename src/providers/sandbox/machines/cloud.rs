@@ -1,33 +1,39 @@
 //! Boat as one of a caller's clouds: [`BoatMachines`] behind the
-//! provider-neutral [`IMachines`] port.
+//! provider-neutral [`IMachineCloud`] port.
 //!
 //! ```text
-//! MachineRequest + (environment, machine type) ─► MachineSpec
-//! create ─► Created ─► Made { proven: "boat:<env id>:<version id>:<version>:<env name>" }
+//! MachineRequest + (environment, machine type) ─► MachineSpec + the key as a label
+//! submit, adopt ─► Created ─► Made { proven: "boat:<env id>:<version id>:<version>:<env name>" }
 //! ready(proven) ─► EnvironmentIdentity ─► BoatMachines::ready
-//! remove ─► Created::restore(RollbackNewVm) ─► roll_back
+//! find ─► the account's list, filtered by the key's label
 //! ```
+//!
+//! The key is Boat's own idempotency key too, so two attempts at one moment
+//! make one VM. Boat forgets it after a day; the label stays with the VM.
 //!
 //! Boat's backstop is a hard lifetime: a [`Lifetime::Idle`] is refused.
 use super::{
-    account::{BoatMachines, Created, Disposition as BoatDisposition},
+    account::{BoatMachines, Created},
     environment::{AdmissionRefusal, AdmissionRejection, EnvironmentIdentity},
     events::StopCause,
     spec::{MachineFailure, MachineSpec},
 };
 use crate::{
     domain::machines::{
-        Backstop, Disposition, Lifetime, MachineError, MachineRequest, Made, Proven, RefusalCause,
-        Refused, StopReason,
+        Backstop, Idempotency, Labels, Lifetime, Limits, MachineError, MachineKey, MachineRef,
+        MachineRequest, MachineState, Made, Proven, RefusalCause, Refused, StopReason, KEY_LABEL,
     },
-    ports::IMachines,
+    ports::{IConnection, IMachineCloud, Seen, SocketForward, Submitted},
+    providers::{openssh::SshConnection, sandbox::ssh_route},
 };
 use async_trait::async_trait;
+use sandbox_client::{Sandbox, SandboxState};
+use std::sync::Arc;
 
 const PROVEN_PREFIX: &str = "boat";
 
-/// One Boat account's VMs, made in one environment at one size, as
-/// [`IMachines`].
+/// One Boat account's VMs, made in one environment at one size, for
+/// [`crate::providers::CloudMachines`].
 #[derive(Clone)]
 pub struct BoatCloud {
     machines: BoatMachines,
@@ -88,9 +94,11 @@ impl BoatCloud {
 }
 
 #[async_trait]
-impl IMachines for BoatCloud {
-    fn backstop(&self) -> Backstop {
-        Backstop::HardLifetime
+impl IMachineCloud for BoatCloud {
+    fn limits(&self) -> Limits {
+        let mut limits = Limits::new(Backstop::HardLifetime, Idempotency::Native);
+        limits.connections = true;
+        limits
     }
     async fn prepare(&self, request: &MachineRequest) -> Result<(), MachineError> {
         self.machines
@@ -98,54 +106,171 @@ impl IMachines for BoatCloud {
             .await
             .map_err(error)
     }
-    async fn create(&self, request: &MachineRequest, key: &str) -> Result<Made, MachineError> {
-        let created = self
+    async fn find(&self, key: &MachineKey) -> Result<Vec<Seen>, MachineError> {
+        let found = self
             .machines
-            .create(&self.spec(request)?, key)
+            .vms(Some(format!("{KEY_LABEL}={key}")))
             .await
             .map_err(error)?;
-        Ok(Made::new(
-            created.vm().to_owned(),
-            proven(created.admission())?,
-            created.refusal().map(refused),
-            match created.disposition() {
-                BoatDisposition::RollbackNewVm => Disposition::Remove,
-                BoatDisposition::RetainTarget => Disposition::Retain,
-            },
-        ))
+        Ok(found.into_iter().map(seen).collect())
+    }
+    async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
+        Ok(self.machines.vm(id).await.map_err(error)?.map(seen))
+    }
+    async fn list(&self) -> Result<Vec<Seen>, MachineError> {
+        let all = self.machines.vms(None).await.map_err(error)?;
+        Ok(all.into_iter().map(seen).collect())
+    }
+    async fn submit(
+        &self,
+        request: &MachineRequest,
+        key: &MachineKey,
+    ) -> Result<Submitted<Made>, MachineError> {
+        let labels = request
+            .labels()
+            .iter()
+            .chain([(KEY_LABEL, key.as_str())])
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        let spec = self.spec(request)?.with_labels(labels);
+        match self.machines.create(&spec, key.as_str()).await {
+            // Made, and not read back: found and judged again by its key,
+            // rather than refused for good.
+            Ok(created) if unread(&created) => Ok(Submitted::Unknown),
+            Ok(created) => Ok(Submitted::Named(made(&created, key)?)),
+            Err(MachineFailure::ProvisioningUncertain) => Ok(Submitted::Unknown),
+            Err(failure) => Err(error(failure)),
+        }
+    }
+    async fn adopt(
+        &self,
+        request: &MachineRequest,
+        key: &MachineKey,
+        id: &str,
+    ) -> Result<Made, MachineError> {
+        let state = match self.read(id).await? {
+            Some(seen) => seen.state,
+            None => return Err(MachineError::Missing),
+        };
+        // Boat wipes a new VM's inherited credentials while it starts, so it
+        // cannot pass its checks before it has started.
+        if state == MachineState::Starting {
+            return Err(MachineError::ProvisioningUncertain);
+        }
+        let spec = self.spec(request)?;
+        let mut created = self.machines.adopt(&spec, id).await.map_err(error)?;
+        // One answer that made no sense is not enough to refuse a machine
+        // someone may be working on.
+        if unread(&created) {
+            created = self.machines.adopt(&spec, id).await.map_err(error)?;
+        }
+        let made = made(&created, key)?;
+        Ok(match (state, made.refusal()) {
+            (MachineState::Failed, None) => Made::new(
+                made.machine().clone(),
+                made.proven().clone(),
+                Some(Refused {
+                    cause: RefusalCause::Failed,
+                    detail: "failed",
+                }),
+            ),
+            _ => made,
+        })
     }
     async fn ready(
         &self,
         request: &MachineRequest,
-        machine: &str,
+        id: &str,
         proven: &Proven,
     ) -> Result<(), MachineError> {
         let identity = identity(proven)?;
         self.machines
-            .ready(&self.spec(request)?, machine, &identity)
+            .ready(&self.spec(request)?, id, &identity)
             .await
             .map(drop)
             .map_err(error)
     }
-    async fn stop(&self, machine: &str, reason: StopReason) -> Result<(), MachineError> {
+    async fn stop(&self, id: &str, reason: StopReason) -> Result<(), MachineError> {
+        // Boat does not say how it answers a second stop.
+        if let Some(seen) = self.read(id).await? {
+            if matches!(seen.state, MachineState::Stopping | MachineState::Stopped) {
+                return Ok(());
+            }
+        }
         let cause = match reason {
             StopReason::Idle => StopCause::Idle,
             StopReason::Closed => StopCause::Closed,
             StopReason::NotReady => StopCause::NotReady,
             StopReason::NotAdmitted => StopCause::NotAdmitted,
         };
-        self.machines.stop(machine, cause).await.map_err(error)
+        self.machines.stop(id, cause).await.map_err(error)
     }
-    async fn remove(&self, made: &Made) -> Result<(), MachineError> {
-        made.removable()?;
-        let created = Created::restore(
-            made.machine().to_owned(),
-            identity(made.proven())?,
-            BoatDisposition::RollbackNewVm,
+    async fn delete(&self, id: &str) -> Result<(), MachineError> {
+        self.machines.delete(id).await.map_err(error)
+    }
+    async fn connect(
+        &self,
+        id: &str,
+        forward: Option<SocketForward>,
+    ) -> Result<Arc<dyn IConnection>, MachineError> {
+        let api = self.machines.api();
+        match SshConnection::connect(|_directory| ssh_route::route(api, id), forward).await {
+            Ok(connection) => Ok(connection),
+            Err(crate::Error::Timeout(_)) => Err(MachineError::Timeout),
+            Err(_) => Err(MachineError::Provider),
+        }
+    }
+}
+
+/// Whether a VM was refused only because its receipt could not be read, which
+/// one bad answer is enough for.
+fn unread(created: &Created) -> bool {
+    created.refusal().is_some_and(|refused| {
+        matches!(
+            refused.cause(),
+            AdmissionRefusal::ReceiptUnavailable | AdmissionRefusal::InvalidReceipt
         )
-        .map_err(error)?;
-        self.machines.roll_back(&created).await.map_err(error)
+    })
+}
+
+/// `vm` as every cloud reports one.
+fn seen(vm: Sandbox) -> Seen {
+    let labels = || {
+        vm.labels
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    };
+    Seen {
+        key: vm
+            .labels
+            .get(KEY_LABEL)
+            .and_then(|key| MachineKey::new(key).ok()),
+        labels: Labels::reported(labels()),
+        state: match vm.state {
+            SandboxState::Ready | SandboxState::Idle | SandboxState::Running => {
+                MachineState::Running
+            }
+            SandboxState::Archiving => MachineState::Stopping,
+            SandboxState::Archived => MachineState::Stopped,
+            SandboxState::Error | SandboxState::Cancelled => MachineState::Failed,
+            SandboxState::Init
+            | SandboxState::Provisioning
+            | SandboxState::Provisioned
+            | SandboxState::Cloning
+            | SandboxState::Unknown => MachineState::Starting,
+        },
+        hold: None,
+        id: vm.id,
     }
+}
+
+/// A creation's answer.
+fn made(created: &Created, key: &MachineKey) -> Result<Made, MachineError> {
+    Ok(Made::new(
+        MachineRef::new(key.clone()).with_id(created.vm()),
+        proven(created.admission())?,
+        created.refusal().map(refused),
+    ))
 }
 
 /// What a VM was admitted under, as a proof: Boat reports no digest.
@@ -205,14 +330,14 @@ fn refused(rejection: &AdmissionRejection) -> Refused {
 fn error(failure: MachineFailure) -> MachineError {
     match failure {
         MachineFailure::InvalidInput => MachineError::InvalidInput,
-        MachineFailure::Provider => MachineError::Provider,
+        // Only a roll back ends uncertain, and this adapter asks for none.
+        MachineFailure::Provider | MachineFailure::CleanupUncertain => MachineError::Provider,
         MachineFailure::Missing => MachineError::Missing,
         MachineFailure::EnvironmentUnavailable => MachineError::EnvironmentUnavailable,
         MachineFailure::AdmissionRejected(rejection) => {
             MachineError::AdmissionRejected(refused(&rejection))
         }
         MachineFailure::ProvisioningUncertain => MachineError::ProvisioningUncertain,
-        MachineFailure::CleanupUncertain => MachineError::CleanupUncertain,
     }
 }
 

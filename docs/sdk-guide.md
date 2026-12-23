@@ -73,6 +73,22 @@ The helper is Rust, so targets using a prebuilt artifact need no Python interpre
 
 Build a `CreateRequest` with `CreateRequest::new` or `with_options` and then set `resources`; the SDK fills in the saved provision key itself. Each workspace ID has one saved `MachineRecord`. The provider first checks the request with `check_create` or `check_attach`, which have no effect, so a request that can never succeed reserves nothing. Then `create` saves the record as `Provisioning` (with the provider's idempotency key, derived from the ID and the record's generation, so a create made after a forget never reuses an old key) and `attach` as `Attaching`, both before the provider does anything. The record then becomes `Ready` with the target's descriptor, or `Refused` with a typed `Refusal` when the provider rejects the target; records never move back, a Ready target never changes its reference, ownership or admission, and a Ready target can be refused only under the admission it was made Ready with. Repeating the same request continues from the saved state: a pending create asks the provider again with the same key, Ready reconnects, and Refused returns the saved refusal without calling the provider. When two callers race, the first outcome saved wins and the other caller gets it too. A different request under the same ID, including attaching where a create was reserved, returns a conflict. A record upgraded from an older state file (`RequestOrigin::Upgraded`) is adopted by the first create or attach that fits it. If a create never got an outcome and the provider confirms it holds nothing for it, `forget_unfinished(id, revision)` deletes the pending record read at that revision; revisions never repeat, so a request still in flight cannot land on a later record. `record(id)` reads it in any state; `workspace(id)` reconnects a Ready target and `connect(reference)` a saved reference, without recreating missing state. `owned_workspace(id)` and `connect_owned(reference)` return the stop and destroy operations only for a saved Ready target this SDK created; a target only reconnected here never qualifies, whatever its locator claims.
 
+### Machines on any cloud
+
+`IMachines` gets a machine from any cloud and gives it back. Make a `MachineKey`, save it, then call `create`; after a lost answer, call `create` again with the same key and request. Save the `MachineRef` and `Proven` it answers and pass them to `ready` before each use. To give a machine up, call `remove` until it answers `Removed` or `NotFound`: the key is retired first, so a retry that is still running cannot bring the machine back.
+
+```rust,ignore
+let cloud = BoatCloud::new(boat_machines, "agents", "small")?;
+let machines = CloudMachines::new(Arc::new(cloud), retired_keys);
+let key = MachineKey::new("box-17-a")?; // saved before the next line
+let made = machines.create(&request, &key).await?;
+machines.ready(&request, made.machine(), made.proven()).await?;
+```
+
+Read `limits()` to choose a cloud: a request it cannot meet is refused with `NotOffered` before the cloud is asked. The application supplies `IRetiredKeys`, a durable record of the keys it gave up. It also decides when a machine starts, stops and is given up, and removes the machines `list` reports as retired. The rules and their checks are in [Get a machine once and find it again](state/machine-key.md).
+
+A new cloud implements `IMachineCloud` and runs `machines_contract!` against a stand-in for its service. `testing::StandInCloud` is a whole cloud in memory for an application's own tests.
+
 `Machines` keeps SDK-owned machines awake while something uses them. `hold(id, name)` wakes a resting machine and returns a `MachineUse` guard; the machine is in use exactly while a guard is alive. `rest_idle()` is the one path that stops machines, once they have had no use for the idle time the caller chose; `rest_every(period, report)` runs it on a timer. Opening for use and resting take the same per-machine lock, so a rest never stops a machine a new use has just opened. A machine that is being opened is skipped by a rest pass. Keep one `Machines` per state store, because its lock lives in memory. A `MachineUse` gives the workspace's operations but not stop or destroy; it derefs to `Workspace`, which has no public path to the backend's `Lifecycle`. A provider's own auto-stop lifetime is only a backstop for a process that dies.
 
 `MemoryStateRepository` is only built with the `testing` feature: it forgets every record on drop, so a restarted caller would create a second target.

@@ -63,6 +63,13 @@ pub(super) struct Instance {
     pub metadata: Option<BTreeMap<String, serde_json::Value>>,
 }
 impl Instance {
+    /// Its metadata, except values that are not strings.
+    pub fn labels(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.metadata
+            .iter()
+            .flatten()
+            .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+    }
     /// A metadata value this SDK wrote, if it is a string.
     pub fn tag(&self, name: &str) -> Option<&str> {
         self.metadata.as_ref()?.get(name)?.as_str()

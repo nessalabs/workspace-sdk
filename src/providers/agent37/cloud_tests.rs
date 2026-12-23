@@ -1,6 +1,13 @@
 use super::*;
-use crate::ports::i_machines_contract::{contract, Case};
-use crate::providers::agent37::machines::tests::{Server, DIGEST, KEY, TEMPLATE};
+use crate::{
+    domain::machines::Removal,
+    ports::IMachines,
+    providers::{
+        agent37::machines::tests::{instance, Server, DIGEST, KEY, TEMPLATE},
+        CloudMachines,
+    },
+    testing::{IContractCloud, MemoryRetiredKeys, Step, Trouble},
+};
 use std::{collections::BTreeMap, time::Duration};
 
 fn request(lifetime: Lifetime) -> MachineRequest {
@@ -12,33 +19,125 @@ fn request(lifetime: Lifetime) -> MachineRequest {
     .unwrap()
 }
 
+#[async_trait]
+impl IContractCloud for Server {
+    fn cloud(&self) -> Arc<dyn IMachineCloud> {
+        Arc::new(Agent37Cloud::new(self.machines.clone()))
+    }
+    fn request(&self) -> MachineRequest {
+        request(Lifetime::Idle(Duration::from_secs(900)))
+    }
+    fn unenforced(&self) -> Lifetime {
+        Lifetime::Hard(Duration::from_secs(3600))
+    }
+    fn other_proof(&self) -> Proven {
+        proof_of(&format!("agent37:{TEMPLATE}#3"), Some("sha256:other"))
+    }
+    fn trouble(&self, step: Step, trouble: Trouble) {
+        self.trouble.next(step, trouble);
+    }
+    async fn act_late(&self) {
+        self.trouble.act_late().await;
+    }
+    fn asked(&self) -> usize {
+        self.trouble.asked()
+    }
+    fn billed(&self) -> Vec<(String, Option<MachineKey>)> {
+        let fake = self.fake.lock().unwrap();
+        fake.instances
+            .iter()
+            .map(|instance| {
+                let key = instance["metadata"][KEY_LABEL].as_str();
+                (
+                    instance["id"].as_str().unwrap().to_owned(),
+                    key.map(|key| MachineKey::new(key).unwrap()),
+                )
+            })
+            .collect()
+    }
+    fn plant(&self, key: Option<&MachineKey>) -> String {
+        let count = self.fake.lock().unwrap().instances.len();
+        let id = format!("plant{count:05}");
+        self.add(instance(&id, "running", key.map(MachineKey::as_str)));
+        id
+    }
+}
+crate::machines_contract!(Server::start().await);
+
+fn application(server: &Server) -> CloudMachines {
+    CloudMachines::new(server.cloud(), Arc::new(MemoryRetiredKeys::default()))
+}
+fn key() -> MachineKey {
+    MachineKey::new(KEY).unwrap()
+}
+
 #[tokio::test]
-async fn agent37_passes_the_machines_contract() {
+async fn a_machines_proof_names_its_release_and_digest() {
     let server = Server::start().await;
-    let cloud = Agent37Cloud::new(server.machines.clone());
-    let made = contract(
-        &cloud,
-        Case {
-            request: request(Lifetime::Idle(Duration::from_secs(900))),
-            key: KEY,
-            unenforced: Lifetime::Hard(Duration::from_secs(3600)),
-            other: Proven::new(format!("agent37:{TEMPLATE}#3"), Some("sha256:other".into()))
-                .unwrap(),
-        },
-    )
-    .await;
+    let made = application(&server)
+        .create(&server.request(), &key())
+        .await
+        .unwrap();
     assert_eq!(made.proven().identity(), format!("agent37:{TEMPLATE}#3"));
     assert_eq!(made.proven().digest(), Some(DIGEST));
-    // Another cloud's machine is never asked of this one.
-    let boats = Made::restore(
-        made.machine().to_owned(),
-        Proven::new("boat:a:b:1:agents".into(), None).unwrap(),
-        Disposition::Remove,
-    );
-    assert_eq!(cloud.remove(&boats).await, Err(MachineError::InvalidInput));
-    // Agent37 confirms a deletion.
-    cloud.remove(&made).await.unwrap();
-    assert!(server.fake.lock().unwrap().instances.is_empty());
+}
+
+#[tokio::test]
+async fn every_agent37_status_has_one_meaning() {
+    let server = Server::start().await;
+    let id = server.plant(Some(&key()));
+    let machines = application(&server);
+    for (status, expected) in [
+        ("provisioning", Some(MachineState::Starting)),
+        ("starting", Some(MachineState::Starting)),
+        ("waking", Some(MachineState::Starting)),
+        ("something_new", Some(MachineState::Starting)),
+        ("running", Some(MachineState::Running)),
+        ("stopping", Some(MachineState::Stopping)),
+        ("stopped", Some(MachineState::Stopped)),
+        ("sleeping", Some(MachineState::Stopped)),
+        ("failed", Some(MachineState::Failed)),
+        ("deleting", Some(MachineState::Removing)),
+        ("deleted", None),
+    ] {
+        server.set(&id, "status", status.into());
+        for machine in [MachineRef::new(key()), MachineRef::new(key()).with_id(&id)] {
+            let view = machines.state(&machine).await.unwrap();
+            assert_eq!(view.map(|view| view.state), expected, "{status}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_agent37_has_not_finished_is_pending() {
+    let server = Server::start().await;
+    let id = server.plant(Some(&key()));
+    server.set(&id, "status", "deleting".into());
+    let machines = application(&server);
+    let machine = MachineRef::new(key());
+    assert_eq!(machines.remove(&machine).await, Ok(Removal::Pending));
+    server.set(&id, "status", "deleted".into());
+    assert_eq!(machines.remove(&machine).await, Ok(Removal::NotFound));
+}
+
+#[test]
+fn a_size_is_one_agent37_sells() {
+    let asked = |milli_cpus, memory_mib, disk_gib| {
+        size(MachineSize {
+            milli_cpus,
+            memory_mib,
+            disk_gib,
+        })
+    };
+    assert_eq!(asked(4000, 8192, 20), Ok(Size::new(4, 8, 20).unwrap()));
+    for unsold in [
+        asked(4500, 8192, 20),
+        asked(4000, 8193, 20),
+        asked(4000, 8192, 21),
+        asked(300_000, 8192, 20),
+    ] {
+        assert_eq!(unsold, Err(MachineError::InvalidInput));
+    }
 }
 
 #[test]

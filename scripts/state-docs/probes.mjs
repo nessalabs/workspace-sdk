@@ -55,6 +55,90 @@ const cases = [
     'phase = "Captured" /\\ source = "Stopped"',
     'phase = "Captured"',
   ],
+  [
+    "machine-key",
+    "label-after-creation",
+    "AlwaysFindable",
+    "labelled' = labelled \\cup {made + 1}",
+    "labelled' = labelled",
+  ],
+  [
+    "machine-key",
+    "ask-without-looking",
+    "NoSecondOverAKnownOne",
+    'phase = "Finding" /\\ Keyed = {}',
+    'phase = "Finding"',
+  ],
+  [
+    "machine-key",
+    "choose-among-several",
+    "NeverChosen",
+    'phase = "Finding" /\\ Cardinality(Keyed) = 1',
+    'phase = "Finding" /\\ Cardinality(Keyed) >= 1',
+  ],
+  [
+    "machine-key",
+    "delete-before-retiring",
+    "RemovedStaysRemoved",
+    "/\\ retired /\\ Keyed # {}",
+    "/\\ Keyed # {}",
+  ],
+  [
+    "machine-key",
+    "use-without-reading-again",
+    "RemovedStaysRemoved",
+    'phase = "Named" /\\ ~retired /\\ using',
+    'phase = "Named" /\\ using',
+  ],
+  [
+    "machine-key",
+    "delete-what-is-not-keyed",
+    "OthersUntouched",
+    "live' = live \\ Keyed",
+    "live' = {}",
+  ],
+  [
+    "machine-key",
+    "sweep-only-once",
+    "RetiredIsSwept",
+    "/\\ retired /\\ Keyed # {}",
+    "/\\ retired /\\ ~removed /\\ Keyed # {}",
+  ],
+  [
+    "machine-move",
+    "wake-a-held-source",
+    "NeverBoth",
+    'source = "Stopped" /\\ ~held',
+    'source = "Stopped"',
+  ],
+  [
+    "machine-move",
+    "wake-the-destination-early",
+    "NeverBoth",
+    'destination = "Stopped" /\\ settled = "Moved"',
+    'destination = "Stopped"',
+  ],
+  [
+    "machine-move",
+    "capture-while-running",
+    "NothingLeftBehind",
+    '/\\ held /\\ source = "Stopped" /\\ settled = "Open"',
+    '/\\ settled = "Open"',
+  ],
+  [
+    "machine-move",
+    "decide-twice",
+    "NeverBoth",
+    '/\\ settled = "Open" /\\ held\n',
+    "/\\ held\n",
+  ],
+  [
+    "machine-move",
+    "remove-an-unsettled-source",
+    "SomewhereToGo",
+    "/\\ settled = \"Moved\" /\\ source' = \"Removed\"",
+    "/\\ source' = \"Removed\"",
+  ],
 ];
 export const probes = cases.map(([document, name, rule, before, after]) => ({
   document,
@@ -63,6 +147,7 @@ export const probes = cases.map(([document, name, rule, before, after]) => ({
   mutate(spec) {
     if (spec.split(before).length !== 2)
       throw new Error("Mutation target must match exactly once");
-    return spec.replace(before, after);
+    // As a function, so a `$` in a replacement is never read as a pattern.
+    return spec.replace(before, () => after);
   },
 }));

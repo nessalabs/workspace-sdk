@@ -11,7 +11,7 @@ pub const IDLE: std::ops::RangeInclusive<Duration> =
 /// disk range in GB. Agent37 answers any other combination with
 /// `invalid_request`, or silently caps a request for more cores at the
 /// shape's own.
-const SHAPES: [(u8, u16, std::ops::RangeInclusive<u16>); 4] = [
+pub(super) const SHAPES: [(u8, u16, std::ops::RangeInclusive<u16>); 4] = [
     (2, 4, 2..=12),
     (4, 8, 2..=20),
     (4, 16, 2..=40),

@@ -168,28 +168,44 @@ impl Agent37Target {
         &self,
         forward: Option<SocketForward>,
     ) -> Result<Arc<SshConnection>> {
-        let config = self.api.config().clone();
-        let identity = self.identity.clone();
-        let instance = self.locator.instance.clone();
-        let user = self.user;
-        SshConnection::connect(
-            |directory| async move {
-                let socket = directory.join("tunnel.sock");
-                let tunnel = Tunnel::serve(&config, &instance, &socket)?;
-                Ok(Route {
-                    user: user.into(),
-                    key: identity.pair().clone(),
-                    dial: Dial::Tunnel {
-                        socket,
-                        host: format!("{instance}.agent37"),
-                    },
-                    guard: Some(Box::new(tunnel)),
-                })
-            },
+        connect(
+            &self.api,
+            self.identity.clone(),
+            &self.locator.instance,
+            self.user,
             forward,
         )
         .await
     }
+}
+
+/// Sign in to `instance` as `user`, over a tunnel of the connection's own.
+pub(super) async fn connect(
+    api: &Api,
+    identity: Arc<Agent37Identity>,
+    instance: &str,
+    user: &'static str,
+    forward: Option<SocketForward>,
+) -> Result<Arc<SshConnection>> {
+    let config = api.config().clone();
+    let instance = instance.to_owned();
+    SshConnection::connect(
+        |directory| async move {
+            let socket = directory.join("tunnel.sock");
+            let tunnel = Tunnel::serve(&config, &instance, &socket)?;
+            Ok(Route {
+                user: user.into(),
+                key: identity.pair().clone(),
+                dial: Dial::Tunnel {
+                    socket,
+                    host: format!("{instance}.agent37"),
+                },
+                guard: Some(Box::new(tunnel)),
+            })
+        },
+        forward,
+    )
+    .await
 }
 
 #[async_trait]

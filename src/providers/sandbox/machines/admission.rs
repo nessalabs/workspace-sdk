@@ -13,7 +13,8 @@ use super::{
     spec::{MachineFailure, MachineSpec},
 };
 use crate::{
-    ports::{ICreationSite, Idempotency, Submitted},
+    domain::machines::Idempotency,
+    ports::{ICreationSite, Submitted},
     providers::{find_or_create, CreationFailure},
 };
 use async_trait::async_trait;
@@ -268,6 +269,7 @@ impl ICreationSite for Creation<'_> {
                 env: Some(spec.variables().clone().into_iter().collect()),
                 from: Some(spec.image().into()),
                 snapshots: Some(true),
+                labels: Some(spec.labels().clone()).filter(|labels| !labels.is_empty()),
                 ..Default::default()
             });
         // Nothing is sent once the budget is spent, so that answer is certain.
@@ -427,6 +429,27 @@ pub(super) async fn create(
         admission,
         refusal,
         disposition,
+    })
+}
+
+/// Judge `vm`, which an earlier creation made from `spec`, by the checks a
+/// replayed creation gets.
+pub(super) async fn adopt(
+    boat: &Boat,
+    spec: &MachineSpec,
+    vm: &str,
+) -> Result<Created, MachineFailure> {
+    let admission = environment(boat, spec).await?;
+    let refusal = match check(boat, spec, vm, &admission, spec.lifetime()).await {
+        Ok(_) => None,
+        Err(MachineFailure::AdmissionRejected(rejection)) => Some(rejection),
+        Err(failure) => return Err(failure),
+    };
+    Ok(Created {
+        vm: vm.to_owned(),
+        admission,
+        refusal,
+        disposition: Disposition::RetainTarget,
     })
 }
 

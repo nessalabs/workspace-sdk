@@ -23,16 +23,16 @@ use super::{
     spec::MachineSpec,
 };
 use crate::{
-    domain::machines::Rest,
-    ports::{ICreationSite, Idempotency, Submitted},
+    domain::machines::{Idempotency, Labels, Rest, KEY_LABEL},
+    ports::{ICreationSite, Submitted},
     providers::{find_or_create, CreationFailure, CreationOrigin},
 };
 use async_trait::async_trait;
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 use tokio::time::Instant;
 
 /// The metadata name an instance's creation key is kept under.
-pub(super) const KEY_TAG: &str = "workspace_sdk_key";
+pub(super) const KEY_TAG: &str = KEY_LABEL;
 /// How often a wait reads the instance again.
 const POLL: Duration = Duration::from_secs(2);
 /// How long making a machine ready may take by default.
@@ -202,6 +202,7 @@ impl Agent37Machines {
         let site = Creation {
             api: &self.api,
             spec,
+            labels: &Labels::default(),
         };
         let (instance, origin) =
             find_or_create(&site, key)
@@ -366,10 +367,68 @@ impl Agent37Machines {
     }
 }
 
+/// What [`super::Agent37Cloud`] does for the SDK's own rules about keys:
+/// single requests, with nothing looked for first.
+impl Agent37Machines {
+    pub(super) fn api(&self) -> &Api {
+        &self.api
+    }
+    /// Ask for one instance carrying `key` and `labels`.
+    pub(super) async fn submit(
+        &self,
+        spec: &MachineSpec,
+        key: &str,
+        labels: &Labels,
+    ) -> Result<Submitted<Created>, Agent37Failure> {
+        valid_key(key)?;
+        let site = Creation {
+            api: &self.api,
+            spec,
+            labels,
+        };
+        let Submitted::Named(instance) = site.submit(key).await? else {
+            return Ok(Submitted::Unknown);
+        };
+        match judged(instance, spec, key, true) {
+            Ok(created) => Ok(Submitted::Named(created)),
+            // Named, and still being made: looked for again by its key.
+            Err(Agent37Failure::ProvisioningUncertain) => Ok(Submitted::Unknown),
+            Err(failure) => Err(failure),
+        }
+    }
+    /// Judge `instance`, found carrying `key`, as [`Self::create`] does.
+    pub(super) async fn adopt(
+        &self,
+        spec: &MachineSpec,
+        key: &str,
+        instance: &str,
+    ) -> Result<Created, Agent37Failure> {
+        valid_instance(instance)?;
+        judged(self.api.instance(instance).await?, spec, key, false)
+    }
+    /// Every instance of the workspace.
+    pub(super) async fn instances(&self) -> Result<Vec<Instance>, Agent37Failure> {
+        Ok(self.api.instances().await?)
+    }
+    /// `instance`, or `None` when it is not one of the workspace's.
+    pub(super) async fn instance(
+        &self,
+        instance: &str,
+    ) -> Result<Option<Instance>, Agent37Failure> {
+        valid_instance(instance)?;
+        match self.api.instance(instance).await {
+            Ok(found) => Ok(Some(found)),
+            Err(refusal) if refusal.status() == Some(404) => Ok(None),
+            Err(refusal) => Err(refusal.into()),
+        }
+    }
+}
+
 /// Making one instance from a spec, for the SDK's creation algorithm.
 struct Creation<'a> {
     api: &'a Api,
     spec: &'a MachineSpec,
+    labels: &'a Labels,
 }
 #[async_trait]
 impl ICreationSite for Creation<'_> {
@@ -401,7 +460,7 @@ impl ICreationSite for Creation<'_> {
             name: &name,
             region: spec.region,
             resources: spec.size,
-            metadata: BTreeMap::from([(KEY_TAG, key)]),
+            metadata: self.labels.iter().chain([(KEY_TAG, key)]).collect(),
             env: &spec.variables,
             auto_sleep: true,
             idle_timeout_seconds: spec.idle.as_secs(),

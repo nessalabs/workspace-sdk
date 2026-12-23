@@ -18,7 +18,10 @@
 //! SDK's per-workspace record serializes them; across processes, the caller
 //! must (one owner per account, or a lock of its own). Two targets carrying
 //! one key are then reported, never chosen between.
-use crate::ports::{ICreationSite, Idempotency, Submitted};
+use crate::{
+    domain::machines::Idempotency,
+    ports::{ICreationSite, Submitted},
+};
 
 /// How the target a creation returned came to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 fn variables(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -39,11 +40,15 @@ fn a_request_is_checked_when_made() {
 
 #[test]
 fn a_requests_debug_never_shows_variable_values() {
-    let request =
-        MachineRequest::new("t", Lifetime::Unlimited, variables(&[("TOKEN", "secret")])).unwrap();
+    let request = MachineRequest::new(
+        "t",
+        Lifetime::Unlimited,
+        variables(&[("TOKEN", "hidden-value")]),
+    )
+    .unwrap();
     let shown = format!("{request:?}");
     assert!(shown.contains("TOKEN"));
-    assert!(!shown.contains("secret"));
+    assert!(!shown.contains("hidden-value"));
 }
 
 #[test]
@@ -94,15 +99,96 @@ fn a_saved_proof_is_checked_again_when_loaded() {
 }
 
 #[test]
-fn only_a_machine_made_for_the_caller_alone_is_removable() {
-    let proof = Proven::new("x".into(), None).unwrap();
-    assert!(
-        Made::restore("m".into(), proof.clone(), Disposition::Remove)
-            .removable()
-            .is_ok()
+fn labels_are_plain_bounded_and_never_the_sdks_own() {
+    let labels = |pairs: &[(&str, &str)]| Labels::new(variables(pairs));
+    assert!(labels(&[("project", "a-1")]).is_ok());
+    for bad in [
+        labels(&[("Project", "a")]),
+        labels(&[("", "a")]),
+        labels(&[("1st", "a")]),
+        labels(&[("project", "")]),
+        labels(&[("project", "a b")]),
+        labels(&[("project", &"x".repeat(MAX_LABEL + 1))]),
+        labels(&[(&"x".repeat(64), "a")]),
+        labels(&[(KEY_LABEL, "stolen-key")]),
+        labels(&[("workspace_sdk_other", "a")]),
+    ] {
+        assert_eq!(bad, Err(MachineError::InvalidInput));
+    }
+    let many = (0..=MAX_LABELS)
+        .map(|i| (format!("l{i}"), "x".into()))
+        .collect();
+    assert!(Labels::new(many).is_err());
+    let reported = Labels::reported([
+        (KEY_LABEL, "some-key-1"),
+        ("project", "a-1"),
+        ("Other Tool", "x"),
+    ]);
+    assert_eq!(reported, labels(&[("project", "a-1")]).unwrap());
+    assert!(reported.contain(&Labels::default()));
+    assert!(!Labels::default().contain(&reported));
+}
+
+#[test]
+fn a_requests_extras_are_checked_and_secrets_are_named_only() {
+    let request = MachineRequest::new(
+        "t",
+        Lifetime::Unlimited,
+        variables(&[("TOKEN", "hidden-value")]),
+    )
+    .unwrap();
+    let absent = request.clone().with_secrets(["OTHER".to_owned()].into());
+    assert_eq!(absent, Err(MachineError::InvalidInput));
+    let secret = request.clone().with_secrets(["TOKEN".to_owned()].into());
+    assert!(!format!("{secret:?}").contains("hidden-value"));
+    for host in ["", "two hosts", "a\nb"] {
+        let only = Network::Only([host.to_owned()].into());
+        assert!(request.clone().with_network(only).is_err(), "{host:?}");
+    }
+    let only = Network::Only(["*.example.com".to_owned(), "10.0.0.0/8".to_owned()].into());
+    assert!(request.with_network(only).is_ok());
+}
+
+#[test]
+fn a_cloud_offers_nothing_it_does_not_name() {
+    let limits = Limits::new(Backstop::HardLifetime, Idempotency::Tagged);
+    let request = MachineRequest::new("t", Lifetime::Unlimited, variables(&[("A", "x")])).unwrap();
+    assert_eq!(limits.meet(&request), Ok(()));
+    let size = MachineSize {
+        milli_cpus: 2000,
+        memory_mib: 4096,
+        disk_gib: 8,
+    };
+    let mut sized = limits.clone();
+    sized.sizes = vec![SizeOffer {
+        milli_cpus: 2000,
+        memory_mib: 4096,
+        min_disk_gib: 2,
+        max_disk_gib: 8,
+    }];
+    let asked = |size| sized.meet(&request.clone().with_size(size));
+    assert_eq!(asked(size), Ok(()));
+    let unsold = Err(MachineError::NotOffered(Need::Size));
+    assert_eq!(
+        asked(MachineSize {
+            disk_gib: 9,
+            ..size
+        }),
+        unsold
     );
     assert_eq!(
-        Made::restore("m".into(), proof, Disposition::Retain).removable(),
-        Err(MachineError::InvalidInput)
+        asked(MachineSize {
+            disk_gib: 1,
+            ..size
+        }),
+        unsold
     );
+    assert_eq!(
+        asked(MachineSize {
+            memory_mib: 4095,
+            ..size
+        }),
+        unsold
+    );
+    assert_eq!(limits.meet(&request.with_size(size)), unsold);
 }

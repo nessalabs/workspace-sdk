@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// The account Agent37's system templates run as, and sign in to.
-const USER: &str = "node";
+pub(super) const USER: &str = "node";
 
 /// Attach options for an instance the caller made and made ready.
 #[derive(Clone, Debug, Serialize, Deserialize)]

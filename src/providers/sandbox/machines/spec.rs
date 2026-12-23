@@ -22,6 +22,7 @@ pub struct MachineSpec {
     machine_type: String,
     lifetime: Option<u32>,
     variables: BTreeMap<String, String>,
+    labels: BTreeMap<String, String>,
 }
 
 impl MachineSpec {
@@ -52,6 +53,7 @@ impl MachineSpec {
             machine_type: machine_type.into(),
             lifetime,
             variables,
+            labels: BTreeMap::new(),
         };
         let named = |name: &str| {
             !name.is_empty()
@@ -71,6 +73,16 @@ impl MachineSpec {
             return Err(MachineFailure::InvalidInput);
         }
         Ok(spec)
+    }
+    /// The same VMs carrying `labels` from their creation, already in the
+    /// form Boat takes.
+    pub(super) fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.labels = labels;
+        self
+    }
+    /// Labels set on a VM when it is made.
+    pub(super) fn labels(&self) -> &BTreeMap<String, String> {
+        &self.labels
     }
     /// The snapshot a VM is made from.
     pub fn image(&self) -> &str {
@@ -102,6 +114,7 @@ impl fmt::Debug for MachineSpec {
             .field("machine_type", &self.machine_type)
             .field("lifetime", &self.lifetime)
             .field("variables", &self.variables.keys().collect::<Vec<_>>())
+            .field("labels", &self.labels)
             .finish()
     }
 }

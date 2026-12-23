@@ -13,7 +13,7 @@ const VM: &str = "bx_23456789";
 
 /// Every event the machines recorded, in order.
 #[derive(Default)]
-struct Events(Mutex<Vec<MachineEvent>>);
+pub(in crate::providers::sandbox::machines) struct Events(Mutex<Vec<MachineEvent>>);
 impl IMachineEvents for Events {
     fn record(&self, event: MachineEvent) {
         self.0.lock().unwrap().push(event);
@@ -230,11 +230,11 @@ async fn replayed_archived_receipt_retains_existing_resume_path_without_startup_
     assert_eq!(state.commands, 0);
 }
 
-fn environment() -> Value {
+pub(in crate::providers::sandbox::machines) fn environment() -> Value {
     serde_json::from_str(include_str!("fixtures/boat-v1-environment.json")).unwrap()
 }
 
-fn sandbox() -> Value {
+pub(in crate::providers::sandbox::machines) fn sandbox() -> Value {
     let mut value: Value =
         serde_json::from_str(include_str!("fixtures/boat-v1-sandbox.json")).unwrap();
     value["sandbox"]["id"] = json!(VM);

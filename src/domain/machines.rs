@@ -1,97 +1,35 @@
-//! A caller's machines on any cloud, in one set of values: what it asks
-//! for, what a machine was proven to run, how a cloud stops a machine left
-//! running, and how an operation fails. The port is
+//! A caller's machines on any cloud, in one set of values: what names a
+//! machine, what it is asked to be, what a cloud can do, what a machine was
+//! proven to run, where it stands, and how an operation fails. The port is
 //! [`crate::ports::IMachines`]; each cloud's adapter maps its own types onto
 //! these.
 //!
 //! ```text
-//! MachineRequest ─► create(key) ─► Made { machine, proven, refusal?, disposition }
-//!                                      │ saved by the caller
-//!                   ready(machine, proven) ◄┘   (proven compared exactly)
-//!                   stop(machine, reason)       remove(made) if Remove
+//! MachineKey, saved by the caller first
+//!   └► create(MachineRequest, key) ─► Made { MachineRef, Proven, refusal? }
+//!                                        │ saved by the caller
+//!      ready(MachineRef, Proven)  ◄──────┤   (proven compared exactly)
+//!      stop(MachineRef)                  │
+//!      remove(MachineRef) ◄──────────────┘   (the key alone is enough)
 //! ```
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt, time::Duration};
+mod key;
+mod limits;
+mod request;
+mod standing;
 
-/// The most variables one machine is made with.
-pub const MAX_MACHINE_VARIABLES: usize = 64;
-/// The longest variable value, in bytes.
-pub const MAX_MACHINE_VARIABLE: usize = 4096;
+pub use key::{MachineKey, MachineRef, MoveKey, SnapshotKey, KEY_LABEL};
+pub use limits::{Idempotency, Limits, Need, SizeOffer, SnapshotLimits};
+pub use request::{
+    Labels, MachineRequest, MachineSize, Network, MAX_LABEL, MAX_LABELS, MAX_MACHINE_VARIABLE,
+    MAX_MACHINE_VARIABLES, MAX_NETWORK_HOSTS,
+};
+pub use standing::{Inventory, MachineCheckpoint, MachineState, MachineView, Removal, Snapshot};
+
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
 /// The longest [`Proven`] identity or digest, in bytes.
 pub const MAX_PROVEN: usize = 512;
-
-/// What one machine is made from, on whichever cloud.
-///
-/// Its `Debug` shows variable names only, never their values.
-#[derive(Clone, PartialEq, Eq)]
-pub struct MachineRequest {
-    template: String,
-    lifetime: Lifetime,
-    variables: BTreeMap<String, String>,
-}
-impl MachineRequest {
-    /// A machine made from `template` (the cloud's image or pinned
-    /// template), stopped by its cloud as `lifetime` says, holding
-    /// `variables` in its environment. Each cloud checks the template's
-    /// form, and whether it can keep the lifetime ([`Backstop`]).
-    ///
-    /// # Errors
-    /// [`MachineError::InvalidInput`] for an empty template or one over 128
-    /// bytes or with anything but printable ASCII, more than
-    /// [`MAX_MACHINE_VARIABLES`] variables, a variable not named like a
-    /// shell variable (at most 128 bytes), or a value over
-    /// [`MAX_MACHINE_VARIABLE`] bytes or holding NUL.
-    pub fn new(
-        template: impl Into<String>,
-        lifetime: Lifetime,
-        variables: BTreeMap<String, String>,
-    ) -> Result<Self, MachineError> {
-        let template = template.into();
-        let named = |name: &str| {
-            !name.is_empty()
-                && name.len() <= 128
-                && !name.as_bytes()[0].is_ascii_digit()
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        };
-        if template.is_empty()
-            || template.len() > 128
-            || !template.bytes().all(|b| b.is_ascii_graphic())
-            || lifetime.duration().is_some_and(|d| d.is_zero())
-            || variables.len() > MAX_MACHINE_VARIABLES
-            || variables.iter().any(|(name, value)| {
-                !named(name) || value.len() > MAX_MACHINE_VARIABLE || value.contains('\0')
-            })
-        {
-            return Err(MachineError::InvalidInput);
-        }
-        Ok(Self {
-            template,
-            lifetime,
-            variables,
-        })
-    }
-    /// The image or pinned template.
-    pub fn template(&self) -> &str {
-        &self.template
-    }
-    /// How its cloud stops it when nothing else does.
-    pub fn lifetime(&self) -> Lifetime {
-        self.lifetime
-    }
-    /// Variables set in it when it is made.
-    pub fn variables(&self) -> &BTreeMap<String, String> {
-        &self.variables
-    }
-}
-impl fmt::Debug for MachineRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MachineRequest")
-            .field("template", &self.template)
-            .field("lifetime", &self.lifetime)
-            .field("variables", &self.variables.keys().collect::<Vec<_>>())
-            .finish()
-    }
-}
 
 /// How a machine's cloud stops it if its caller never does: the backstop
 /// against one left running and billing.
@@ -203,17 +141,6 @@ impl TryFrom<ProvenRecord> for Proven {
     }
 }
 
-/// Whether a machine a creation answered may be removed. Boat's own
-/// `boat_machines::Disposition` maps onto it: `RollbackNewVm` is
-/// [`Self::Remove`], `RetainTarget` is [`Self::Retain`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Disposition {
-    /// It is the caller's alone: made under its key. It may be removed.
-    Remove,
-    /// It may be in use elsewhere, or not be the caller's: never removed.
-    Retain,
-}
-
 /// Why a machine is refused. A refused machine is never used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalCause {
@@ -244,39 +171,26 @@ pub struct Refused {
     pub detail: &'static str,
 }
 
-/// What a creation answered: the machine, what it was proven to run,
-/// whether it was refused, and whether it may be removed. A refused machine
-/// is still named, so the caller can record it and remove it.
+/// What a creation answered: the machine, what it was proven to run, and
+/// whether it was refused. A refused machine is still named, so the caller
+/// can record it and remove it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Made {
-    machine: String,
+    machine: MachineRef,
     proven: Proven,
     refusal: Option<Refused>,
-    disposition: Disposition,
 }
 impl Made {
     /// A creation's answer, as an adapter makes it.
-    pub fn new(
-        machine: String,
-        proven: Proven,
-        refusal: Option<Refused>,
-        disposition: Disposition,
-    ) -> Self {
+    pub fn new(machine: MachineRef, proven: Proven, refusal: Option<Refused>) -> Self {
         Self {
             machine,
             proven,
             refusal,
-            disposition,
         }
     }
-    /// A creation the caller saved and loads again, so it can still remove
-    /// a machine it made. It holds no refusal: the caller kept whatever it
-    /// decided.
-    pub fn restore(machine: String, proven: Proven, disposition: Disposition) -> Self {
-        Self::new(machine, proven, None, disposition)
-    }
-    /// The machine's id on its cloud.
-    pub fn machine(&self) -> &str {
+    /// The machine, with its cloud's id. Save it.
+    pub fn machine(&self) -> &MachineRef {
         &self.machine
     }
     /// What it was proven to run; for a refused machine, what it reported
@@ -288,20 +202,6 @@ impl Made {
     /// Why it was refused, if it was.
     pub fn refusal(&self) -> Option<&Refused> {
         self.refusal.as_ref()
-    }
-    /// Whether it may be removed.
-    pub fn disposition(&self) -> Disposition {
-        self.disposition
-    }
-    /// Refuse to remove one that may be in use elsewhere.
-    ///
-    /// # Errors
-    /// [`MachineError::InvalidInput`] unless it is [`Disposition::Remove`].
-    pub fn removable(&self) -> Result<(), MachineError> {
-        match self.disposition {
-            Disposition::Remove => Ok(()),
-            Disposition::Retain => Err(MachineError::InvalidInput),
-        }
     }
 }
 
@@ -326,6 +226,27 @@ pub enum MachineError {
     /// was asked of the cloud.
     #[error("invalid input")]
     InvalidInput,
+    /// The cloud cannot do this, as its [`Limits`] say; nothing was asked of
+    /// it.
+    #[error("not offered by this cloud: {0:?}")]
+    NotOffered(Need),
+    /// The machine's key was given up: no machine is made or used under it
+    /// again.
+    #[error("the machine's key was given up")]
+    KeyRetired,
+    /// The machine is held for a move, or for another move than the one
+    /// named. It stays stopped until that move releases it.
+    #[error("held for a move")]
+    Held,
+    /// The machine must be running for this, and is not.
+    #[error("not running")]
+    NotRunning,
+    /// What the machine holds is more than one snapshot may.
+    #[error("too large for a snapshot")]
+    TooLarge,
+    /// The caller's own record of retired keys could not be read or written.
+    #[error("the record of retired keys failed")]
+    Records,
     /// The cloud does not know the machine, image or template.
     #[error("missing")]
     Missing,
@@ -344,24 +265,21 @@ pub enum MachineError {
     /// A machine may or may not have been made: ask again with the same key.
     #[error("provisioning uncertain")]
     ProvisioningUncertain,
-    /// More than one machine carries the key. Asking again does not settle
-    /// it: the owner removes the extra one.
+    /// More than one machine carries the key, and none is chosen. Asking
+    /// again does not settle it: remove the key's machines and use a new key.
     #[error("ambiguous: more than one machine carries the key")]
     Ambiguous,
     /// The machine did not become ready, or stop, within the budget.
     #[error("timed out")]
     Timeout,
-    /// A removal was asked and not confirmed.
-    #[error("cleanup uncertain")]
-    CleanupUncertain,
     /// Anything else the cloud or the network did.
     #[error("the cloud failed")]
     Provider,
 }
 
-/// Where a machine stands as its cloud reports it now, coarsely and the same
-/// for every cloud: what a caller reads to learn whether a stop it asked for
-/// has taken effect. Only [`Rest::Resting`] says a stop took effect.
+/// Where a machine stands as [`crate::providers`]' own machine types report
+/// it to a caller that does not use [`crate::ports::IMachines`], which answers
+/// a [`MachineState`] instead. Only [`Rest::Resting`] says a stop took effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rest {
     /// Not at rest: it runs, starts, failed in a way the cloud may still
