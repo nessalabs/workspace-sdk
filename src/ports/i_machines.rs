@@ -88,6 +88,8 @@ pub trait IMachines: Send + Sync {
     /// [`MachineError::Ambiguous`] when more than one
     /// carries the key. [`MachineError::KeyRetired`] once the key was given
     /// up, also while this was being asked.
+    /// [`MachineError::EnvironmentUnavailable`] when the account has to be
+    /// fixed first, which says nothing about the machine.
     async fn create(
         &self,
         request: &MachineRequest,
@@ -103,7 +105,10 @@ pub trait IMachines: Send + Sync {
     /// proven; [`MachineError::Timeout`] or [`MachineError::Provider`] when
     /// it does not become ready in time; [`MachineError::Missing`] for a
     /// machine that is gone; [`MachineError::KeyRetired`] for one given up;
-    /// [`MachineError::Held`] for one held for a move.
+    /// [`MachineError::Held`] for one held for a move;
+    /// [`MachineError::EnvironmentUnavailable`] as for [`Self::create`]. A
+    /// machine can fail at every wake, so the caller limits how often it
+    /// repeats this.
     async fn ready(
         &self,
         request: &MachineRequest,

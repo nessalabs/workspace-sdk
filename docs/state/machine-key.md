@@ -68,7 +68,7 @@ stateDiagram-v2
 | MACHINE-008 | A failed read is an error, on whichever page, never a shorter list or an absent machine. | `a_failed_read_is_never_an_empty_answer`, `every_machine_is_listed` |
 | MACHINE-009 | Stopping, waking, removing and taking a snapshot can each be repeated after a lost answer. | `every_step_can_be_repeated`, `a_snapshot_is_taken_once` |
 | MACHINE-010 | A machine is restored from exactly the snapshot the caller saved. Several under one key, which a late attempt can leave, are `Ambiguous`. | `a_snapshot_is_taken_once` |
-| MACHINE-011 | A machine that runs something else than was asked for is named and refused. An answer that made no sense is an error, not a refusal. | `an_error_that_says_nothing_happened_is_true`, `a_machine_that_is_not_what_was_asked_for_is_refused`; Boat `a_found_vm_gets_the_checks_a_new_one_does`, `a_vm_with_a_wipe_pending_passes_once_it_was_stopped`, Agent37 `a_digest_that_makes_no_sense_is_never_a_refusal` |
+| MACHINE-011 | A machine that runs something else than was asked for is named and refused. An answer that made no sense is an error, not a refusal. | `an_error_that_says_nothing_happened_is_true`, `a_machine_that_is_not_what_was_asked_for_is_refused`; Boat `a_found_vm_gets_the_checks_a_new_one_does`, `a_vm_with_a_wipe_pending_passes_once_it_was_stopped`, Agent37 `an_answer_that_makes_no_sense_is_never_a_refusal` |
 | MACHINE-012 | An error says that nothing changed only when nothing did, whichever request of the operation failed. | `an_error_that_says_nothing_happened_is_true` |
 
 ## Failure and retry

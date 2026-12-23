@@ -16,7 +16,7 @@
 use super::{
     api::{Instance, Status},
     failure::{AdmissionRefusal, Agent37Failure},
-    machines::{valid_instance, Admission, Agent37Machines, Created},
+    machines::{sensible, valid_instance, Admission, Agent37Machines, Created},
     provider::USER,
     spec::{MachineSpec, Size, IDLE, SHAPES},
     target, Agent37Identity,
@@ -254,9 +254,9 @@ fn made(
         observed.digest.clone(),
     );
     let proven = match (reported, created.refusal()) {
-        (Ok(proven), _) => proven,
-        (Err(_), Some(AdmissionRefusal::Failed)) => proof(request.template(), None, None)?,
-        (Err(_), _) => return Err(MachineError::Provider),
+        (Ok(proven), _) if sensible(&observed.template) => proven,
+        (_, Some(AdmissionRefusal::Failed)) => proof(request.template(), None, None)?,
+        _ => return Err(MachineError::Provider),
     };
     Ok(Made::new(
         key.clone(),

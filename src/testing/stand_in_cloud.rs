@@ -129,6 +129,8 @@ pub(super) enum Flaw {
     ArrivesBeforeRefusing,
     /// An answer that made no sense is told as a refusal.
     RefusesTheUnread,
+    /// The same, when the machine is made ready.
+    RefusesTheUnreadWake,
     /// A creation answers with some other machine's id.
     NamesAnother,
     /// A machine found by its key turns out not to carry it.
@@ -504,24 +506,33 @@ impl IMachineCloud for StandInCloud {
         proven: &Proven,
     ) -> Result<(), MachineError> {
         let (id, proven) = (id.to_owned(), proven.clone());
-        self.ask(Step::Start, move |account| {
-            let any = account.has(Flaw::AnyProof);
-            let careless = account.has(Flaw::WakesHeld);
-            let machine = account.known(&id)?;
-            if machine.seen.hold.is_some() && !careless {
-                return Err(MachineError::Held);
+        let asked = self
+            .ask(Step::Start, move |account| {
+                let any = account.has(Flaw::AnyProof);
+                let careless = account.has(Flaw::WakesHeld);
+                let machine = account.known(&id)?;
+                if machine.seen.hold.is_some() && !careless {
+                    return Err(MachineError::Held);
+                }
+                if proof(&machine.template)? != proven && !any {
+                    return Err(MachineError::AdmissionRejected(Refused {
+                        cause: RefusalCause::Changed,
+                        detail: "changed",
+                    }));
+                }
+                machine.seen.state = MachineState::Running;
+                Ok(())
+            })
+            .await;
+        match asked {
+            Asked::Garbled if self.account().has(Flaw::RefusesTheUnreadWake) => {
+                Err(MachineError::AdmissionRejected(Refused {
+                    cause: RefusalCause::Unproven,
+                    detail: "unread",
+                }))
             }
-            if proof(&machine.template)? != proven && !any {
-                return Err(MachineError::AdmissionRejected(Refused {
-                    cause: RefusalCause::Changed,
-                    detail: "changed",
-                }));
-            }
-            machine.seen.state = MachineState::Running;
-            Ok(())
-        })
-        .await
-        .known()
+            asked => asked.known(),
+        }
     }
     async fn stop(&self, id: &str, _reason: StopReason) -> Result<(), MachineError> {
         let id = id.to_owned();

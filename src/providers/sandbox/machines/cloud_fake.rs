@@ -34,6 +34,7 @@ struct Account {
     /// The body each VM was made from.
     made_from: HashMap<String, Value>,
     dialed: Vec<String>,
+    environment: Value,
 }
 impl Account {
     /// A VM as Boat describes one, ready to use.
@@ -113,6 +114,10 @@ async fn list(
         }}),
     )
 }
+async fn environments(State(account): State<Shared>) -> Json<Value> {
+    let environment = account.lock().unwrap().environment.clone();
+    Json(json!({"ok": true, "type": "environments.list", "environments": [environment]}))
+}
 async fn one(State(account): State<Shared>, Path(id): Path<String>) -> Response {
     match account.lock().unwrap().vm(&id) {
         Some(vm) => {
@@ -174,8 +179,7 @@ impl FakeBoat {
     pub(super) async fn start() -> Self {
         let account = Shared::default();
         let trouble = Arc::new(HttpTrouble::default());
-        let environments = json!({"ok": true, "type": "environments.list",
-            "environments": [environment()]});
+        account.lock().unwrap().environment = environment();
         let router = Router::new()
             .route(
                 "/api/v1/me",
@@ -184,10 +188,7 @@ impl FakeBoat {
                     "user": {"id": "11111111-1111-4111-8111-111111111111"}}))
                 }),
             )
-            .route(
-                "/api/v1/environments",
-                get(move || async move { Json(environments) }),
-            )
+            .route("/api/v1/environments", get(environments))
             .route(
                 "/api/v1/named-snapshots/{name}",
                 get(|| async { missing() }),
@@ -222,6 +223,9 @@ impl FakeBoat {
     }
     pub(super) fn set(&self, id: &str, field: &str, value: Value) {
         self.account.lock().unwrap().vm(id).unwrap()[field] = value;
+    }
+    pub(super) fn change_environment(&self, field: &str, value: Value) {
+        self.account.lock().unwrap().environment[field] = value;
     }
     /// Forget every idempotency key, as Boat does after a day.
     pub(super) fn forget_keys(&self) {

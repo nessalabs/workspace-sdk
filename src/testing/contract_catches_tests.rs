@@ -83,6 +83,7 @@ async fn a_failure_that_claims_too_much() {
         (Flaw::HoldsBeforeRefusing, nothing),
         (Flaw::ArrivesBeforeRefusing, nothing),
         (Flaw::RefusesTheUnread, "a verdict on a good machine"),
+        (Flaw::RefusesTheUnreadWake, "a verdict on a good machine"),
     ] {
         let flawed = StandInCloud::new().with_flaw(flaw);
         let test = async move {

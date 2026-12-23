@@ -114,9 +114,13 @@ async fn a_vm_with_a_wipe_pending_passes_once_it_was_stopped() {
     let refused = MachineError::AdmissionRejected(FAILED);
     assert_eq!(ready.await, Err(refused));
     // Nor does its receipt have to make sense.
+    boat.set(&id, "wipePendingUntilRestart", false.into());
     boat.set(&id, "setupError", "boom".into());
     let failed = machines.create(&request, &key()).await.unwrap();
     assert_eq!(failed.refusal(), Some(&FAILED));
+    let ready = machines.ready(&request, made.machine(), made.proven());
+    let refused = MachineError::AdmissionRejected(FAILED);
+    assert_eq!(ready.await, Err(refused));
     boat.set(&id, "setupError", serde_json::Value::Null);
 
     // The restart makes the checks the wipe came before.
@@ -129,6 +133,20 @@ async fn a_vm_with_a_wipe_pending_passes_once_it_was_stopped() {
         panic!("it was made ready");
     };
     assert_eq!(refused.cause, RefusalCause::WrongImage);
+}
+
+/// What is wrong with the account is not held against the VM.
+#[tokio::test]
+async fn an_account_whose_environment_cannot_be_used_refuses_no_vm() {
+    let boat = FakeBoat::start().await;
+    let (machines, request) = (application(&boat), boat.request());
+    let made = machines.create(&request, &key()).await.unwrap();
+    boat.change_environment("passSecrets", true.into());
+    let unusable = MachineError::EnvironmentUnavailable;
+    let created = machines.create(&request, &key()).await;
+    assert_eq!(created, Err(unusable.clone()));
+    let ready = machines.ready(&request, made.machine(), made.proven());
+    assert_eq!(ready.await, Err(unusable));
 }
 
 #[tokio::test]

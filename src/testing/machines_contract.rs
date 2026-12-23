@@ -461,9 +461,13 @@ pub async fn an_error_that_says_nothing_happened_is_true(subject: &impl IContrac
             honest.asks(&[(step, trouble)], stop).await;
         }
         app.reaches(machine, MachineState::Stopped).await;
-        for step in [Step::Read, Step::Start] {
+        // Its first read finds the machine, and the next ones judge it.
+        let (first, next) = ((Step::Read, trouble), (Step::Read, Trouble::Nothing));
+        for troubles in [vec![first], vec![next, first], vec![(Step::Start, trouble)]] {
+            again(|| machines.stop(machine, StopReason::Idle)).await;
+            app.reaches(machine, MachineState::Stopped).await;
             let ready = || machines.ready(request, machine, made.proven());
-            honest.asks(&[(step, trouble)], ready).await;
+            honest.asks(&troubles, ready).await;
         }
         if machines.limits().snapshots.is_some() {
             let name = &SnapshotKey::new(format!("contract-truth-{index}")).unwrap();

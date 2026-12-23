@@ -469,24 +469,32 @@ impl ICreationSite for Creation<'_> {
     }
 }
 
+/// Whether a template or digest Agent37 named is one a [`Proven`] can hold.
+pub(super) fn sensible(named: &str) -> bool {
+    Proven::new(named.into(), None).is_ok()
+}
+
 /// `found` still runs what it was admitted under.
 ///
 /// # Errors
 /// [`Agent37Failure::AdmissionRejected`] when it runs something else or does
-/// not say, unless it failed; [`Agent37Failure::Provider`] for a digest that
-/// is none.
+/// not say, unless it failed; [`Agent37Failure::Provider`] for a template or
+/// digest that makes no sense.
 fn still_runs(found: &Instance, admitted: &Admission) -> Result<(), Agent37Failure> {
     if found.status.gone() {
         return Ok(());
     }
     let refused = |cause| Err(Agent37Failure::AdmissionRejected(cause));
     if found.template != admitted.template {
-        return refused(AdmissionRefusal::ImageChanged);
+        return match sensible(&found.template) {
+            true => refused(AdmissionRefusal::ImageChanged),
+            false => Err(Agent37Failure::Provider),
+        };
     }
     match found.image_digest.as_deref() {
         Some(digest) if digest == admitted.digest => Ok(()),
         None | Some("") => refused(AdmissionRefusal::MissingDigest),
-        Some(digest) if Proven::new(digest.into(), None).is_err() => Err(Agent37Failure::Provider),
+        Some(digest) if !sensible(digest) => Err(Agent37Failure::Provider),
         Some(_) => refused(AdmissionRefusal::ImageChanged),
     }
 }

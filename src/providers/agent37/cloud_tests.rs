@@ -261,17 +261,24 @@ async fn a_deletion_agent37_refuses_never_reads_as_nothing_happened() {
 }
 
 #[tokio::test]
-async fn a_digest_that_makes_no_sense_is_never_a_refusal() {
+async fn an_answer_that_makes_no_sense_is_never_a_refusal() {
     let server = Server::start().await;
     let (machines, request) = (application(&server), server.request());
     let made = machines.create(&request, &key()).await.unwrap();
     let id = made.machine().id().unwrap().to_owned();
-    for nonsense in [json!("sha256:a b"), json!("d".repeat(600))] {
-        server.set(&id, "image_digest", nonsense);
+    let digest = json!(DIGEST);
+    for (field, nonsense, sound) in [
+        ("image_digest", json!("sha256:a b"), &digest),
+        ("image_digest", json!("d".repeat(600)), &digest),
+        ("template", json!("a b"), &json!(TEMPLATE)),
+        ("template", json!(""), &json!(TEMPLATE)),
+    ] {
+        server.set(&id, field, nonsense);
         let created = machines.create(&request, &key()).await;
         assert_eq!(created, Err(MachineError::Provider));
         let ready = machines.ready(&request, made.machine(), made.proven());
         assert_eq!(ready.await, Err(MachineError::Provider));
+        server.set(&id, field, sound.clone());
     }
     let unproven = Refused {
         cause: RefusalCause::Unproven,
