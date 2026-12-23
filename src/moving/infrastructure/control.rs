@@ -123,7 +123,10 @@ impl Control {
         let _lock = self.lock("ledger.lock", Duration::from_secs(30))?;
         self.ledger()?.may_work()?;
         let shared = self.lock_file("work.lock")?;
-        FileExt::try_lock_shared(&shared).map_err(|_| MoveError::Held)?;
+        if let Err(error) = FileExt::try_lock_shared(&shared) {
+            let taken = error.kind() == fs2::lock_contended_error().kind();
+            return Err(if taken { MoveError::Held } else { error.into() });
+        }
         Ok(WorkPermit { _shared: shared })
     }
     /// Wait until every permit was given back. The folder is held already, so

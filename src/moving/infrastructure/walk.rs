@@ -1,7 +1,7 @@
 //! What a folder holds: taking its checkpoint, and comparing it with one.
 use super::{
     disk::{digest_file, present, Disk},
-    git::{Git, Settings},
+    git::Git,
 };
 use crate::{
     checkpoint::{ignored, load_ignore},
@@ -27,12 +27,6 @@ pub(crate) struct Seen {
     pub left_behind: Vec<LeftBehind>,
     /// The folders that are repositories.
     pub repositories: BTreeSet<String>,
-}
-
-/// A checkpoint, and what of it only this machine may know.
-pub(crate) struct Captured {
-    pub checkpoint: Checkpoint,
-    pub raw_settings: BTreeMap<String, Settings>,
 }
 
 /// What one repository says about the files in it.
@@ -75,12 +69,6 @@ pub(crate) fn joined(folder: &str, name: &str) -> String {
         format!("{folder}/{name}")
     }
 }
-/// Whether `path` is `folder` or in it.
-pub(crate) fn within(path: &str, folder: &str) -> bool {
-    path.strip_prefix(folder)
-        .is_some_and(|rest| folder.is_empty() || rest.is_empty() || rest.starts_with('/'))
-}
-
 /// Read every file under `root`, but the SDK's own folder there.
 ///
 /// O(n log n) in the number of names, and reads every byte that travels.
@@ -219,25 +207,20 @@ fn entry(child: &DirEntry, path: &str) -> Result<Option<Entry>> {
 
 /// Take the checkpoint of `root`. Git's own files that travel are kept in
 /// `keep`.
-pub(crate) fn capture(git: &Git, root: &Path, keep: &Path, disk: &Disk) -> Result<Captured> {
+pub(crate) fn capture(git: &Git, root: &Path, keep: &Path, disk: &Disk) -> Result<Checkpoint> {
     let seen = walk(git, root)?;
     let mut left_behind = seen.left_behind;
     let mut repositories = Vec::new();
-    let mut raw_settings = BTreeMap::new();
     for path in seen.repositories {
         let read = git.read(&root.join(&path), &path, keep, disk)?;
         left_behind.extend(read.left_behind);
         repositories.push(read.repository);
-        raw_settings.insert(path, read.raw_settings);
     }
     left_behind.dedup();
-    Ok(Captured {
-        checkpoint: Checkpoint {
-            entries: seen.entries.into_values().collect(),
-            repositories,
-            left_behind,
-        },
-        raw_settings,
+    Ok(Checkpoint {
+        entries: seen.entries.into_values().collect(),
+        repositories,
+        left_behind,
     })
 }
 
@@ -371,34 +354,51 @@ fn differing_repository(
 }
 /// Whether something in `root`, where `expected` was being put in place, is
 /// someone else's. What is missing does not count, and what cannot be told is
-/// taken for someone's. `made` are the repositories that came with it.
+/// taken for someone's. No rule about what to ignore is asked: every name
+/// counts. `made` are the repositories that came with it, as they were made,
+/// and `git_stays` whether the folder's own `.git` was never moved.
 pub(crate) fn has_strays(
     git: &Git,
     root: &Path,
     expected: &Checkpoint,
-    made: &[&Repository],
+    made: &[Repository],
+    git_stays: bool,
     look: &Path,
     disk: &Disk,
 ) -> bool {
     let find = || -> Result<bool> {
         let wanted: BTreeMap<_, _> = expected.entries.iter().map(|e| (e.path(), e)).collect();
-        let seen = walk(git, root)?;
-        let differs = seen
-            .entries
-            .iter()
-            .any(|(path, found)| wanted.get(path.as_str()) != Some(&found));
-        let unknown = seen.left_behind.iter().any(|left| {
-            let next = wanted.range(left.path.as_str()..).next();
-            !next.is_some_and(|(path, _)| within(path, &left.path))
-        });
-        if differs || unknown {
-            return Ok(true);
+        let mut folders = vec![String::new()];
+        while let Some(folder) = folders.pop() {
+            for child in fs::read_dir(root.join(&folder))? {
+                let child = child?;
+                let Ok(name) = child.file_name().into_string() else {
+                    return Ok(true);
+                };
+                if folder.is_empty() && name == super::control::CONTROL {
+                    continue;
+                }
+                let is_made = || made.iter().any(|repository| repository.path == folder);
+                if name == ".git" && ((folder.is_empty() && git_stays) || is_made()) {
+                    continue;
+                }
+                let path = joined(&folder, &name);
+                match wanted.get(path.as_str()) {
+                    Some(entry) if is_there(root, entry)? => {}
+                    _ => return Ok(true),
+                }
+                if child.file_type()?.is_dir() {
+                    folders.push(path);
+                }
+            }
         }
         for repository in made {
             let at = root.join(&repository.path);
             if present(&at)?.is_some() && Git::is_repository(&at)? {
                 let now = git.read(&at, &repository.path, look, disk)?.repository;
-                if differing_repository(&now, repository, true).is_some() {
+                if differing_repository(&now, repository, true).is_some()
+                    || now.settings != repository.settings
+                {
                     return Ok(true);
                 }
             }

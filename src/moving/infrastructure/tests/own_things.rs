@@ -6,10 +6,12 @@ use crate::moving::{
 };
 use std::{
     fs, io,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 /// What stayed behind when `lab.a` went to `lab.b`.
@@ -62,7 +64,13 @@ async fn an_address_with_a_token_stays_wherever_it_is_written() {
     for key in ["branch.main.remote", "remote.pushDefault"] {
         git(&lab.a, &["config", key, address]);
     }
+    for (name, last) in [("url", "insteadOf"), ("remote", "fetch"), ("http", "proxy")] {
+        let key = format!("{name}.{address}.{last}");
+        git(&lab.a, &["config", &key, "https://example.invalid/"]);
+    }
     let left = stayed(&lab).await;
+    assert!(!format!("{left:?}").contains("TOKEN"), "{left:?}");
+    assert!(left.contains(&(".git/config:url.*.insteadof".into(), Why::Setting)));
     assert!(left
         .iter()
         .any(|(path, why)| path.ends_with("branch.main.remote") && *why == Why::Credential));
@@ -228,7 +236,10 @@ async fn a_late_request_to_arrive_does_not_bring_back_what_was_undone() {
             Ok(())
         })),
     );
-    lab.mover.give_up(&one, &from, &to).await.unwrap_err();
+    lab.mover
+        .give_up(&one, Some(&from), Some(&to))
+        .await
+        .unwrap_err();
     assert!(undone.load(Ordering::SeqCst));
     // It may be received again, but it never replaces what was kept.
     let _ = open(&lab.b).arrive(&one, &Packed::new()).await;
@@ -238,26 +249,28 @@ async fn a_late_request_to_arrive_does_not_bring_back_what_was_undone() {
     assert_eq!(read(&kept, "0/x"), "someone wrote this");
 }
 
-#[tokio::test]
-async fn both_ends_are_told_the_one_that_goes_on_first() {
-    for (carried, order) in [(true, ["b", "a"]), (false, ["a", "b"])] {
-        let lab = Lab::new();
-        write(&lab.a, "x", "1");
-        let from = Hooked::new(&lab.a);
-        let mut to = Hooked::new(&lab.b);
-        to.asked = Arc::clone(&from.asked);
-        if carried {
-            lab.mover.carry(&key("one"), &from, &to).await.unwrap();
-        } else {
-            lab.mover.give_up(&key("one"), &from, &to).await.unwrap();
-        }
-        let asked = from.asked.lock().unwrap();
-        let last: Vec<_> = asked[asked.len() - 2..]
-            .iter()
-            .map(|(root, step)| (root.file_name().unwrap().to_str().unwrap(), *step))
-            .collect();
-        assert_eq!(last, [(order[0], "release"), (order[1], "vacate")]);
-    }
+/// The other machine says for ever that it is working.
+fn busy_for_ever(root: &Path) -> Hooked {
+    let mut folder = Hooked::new(root);
+    folder.takes = Duration::from_secs(1 << 30);
+    folder
+}
+#[tokio::test(start_paused = true)]
+async fn neither_end_waits_for_the_other_to_be_told() {
+    let lab = Lab::new();
+    write(&lab.a, "x", "1");
+    let one = key("one");
+    let checkpoint = open(&lab.a).leave(&one).await.unwrap();
+    open(&lab.b).need(&one, &checkpoint).await.unwrap();
+    let hour = Duration::from_secs(3600);
+    let (stuck, to) = (busy_for_ever(&lab.a), open(&lab.b));
+    let asked = lab.mover.give_up(&one, Some(&stuck), Some(&to));
+    tokio::time::timeout(hour, asked).await.unwrap_err();
+    assert_eq!(to.standing().await, Ok(Standing::Free));
+    let (from, stuck) = (open(&lab.a), busy_for_ever(&lab.b));
+    let asked = lab.mover.give_up(&one, Some(&from), Some(&stuck));
+    tokio::time::timeout(hour, asked).await.unwrap_err();
+    assert_eq!(from.standing().await, Ok(Standing::Free));
 }
 
 #[tokio::test]
@@ -269,8 +282,7 @@ async fn a_side_that_is_gone_does_not_hold_the_other() {
     let checkpoint = open(&lab.b).leave(&key("two")).await.unwrap();
     let laptop = open(&lab.a);
     laptop.need(&key("two"), &checkpoint).await.unwrap();
-    let gone = Hooked::new(&lab.b).before("", || Err(MoveError::Lost));
-    let answer = lab.mover.give_up(&key("two"), &gone, &laptop).await;
+    let answer = lab.mover.give_up(&key("two"), None, Some(&laptop)).await;
     assert_eq!(answer, Err(MoveError::Lost));
     assert_eq!(laptop.standing().await, Ok(Standing::Away));
     // And after it: the work goes on where it arrived.
@@ -281,11 +293,84 @@ async fn a_side_that_is_gone_does_not_hold_the_other() {
     let answer = lab.mover.carry(&key("one"), &gone, &to).await;
     assert_eq!(answer.unwrap_err(), MoveError::Lost);
     drop(to.work().unwrap());
+    // Also when the source cannot even be opened.
+    let late = lab.mover.give_up(&key("one"), None, Some(&to)).await;
+    assert_eq!(late, Err(MoveError::Lost));
+    drop(to.work().unwrap());
     // Asked again, it tells the source, which still knows what stayed.
     let again = lab.mover.carry(&key("one"), &open(&lab.a), &to).await;
     assert_eq!(again.unwrap().left_behind, Some(vec![]));
     let again = lab.mover.carry(&key("one"), &open(&lab.a), &to).await;
     assert_eq!(again.unwrap().left_behind, None);
+}
+
+#[tokio::test]
+async fn an_edit_while_everything_is_put_in_place_stops_the_move() {
+    let lab = Lab::new();
+    write(&lab.a, "x", "1");
+    let (there, done) = (lab.b.clone(), AtomicBool::new(false));
+    let to = open_with(
+        &lab.b,
+        Some(Arc::new(move |step| {
+            if step == "flush" && there.join("x").exists() && !done.swap(true, Ordering::SeqCst) {
+                write(&there, "x", "an editor saved this");
+            }
+            Ok(())
+        })),
+    );
+    let answer = lab.mover.carry(&key("one"), &open(&lab.a), &to).await;
+    assert_eq!(answer.unwrap_err(), MoveError::Disturbed("x".into()));
+    lab.give_up("one", &lab.a, &lab.b).await.unwrap();
+    let kept = lab.b.join(".workspace-sdk/move/moves/move-one/given-up/0");
+    assert_eq!(read(&kept, "x"), "an editor saved this");
+}
+
+#[tokio::test]
+async fn edits_that_rules_would_leave_out_are_kept_too() {
+    for (path, rules) in [
+        (".npmrc", ""),
+        ("dist/app.js", "dist/\n"),
+        ("dist/new", "dist/\n"),
+    ] {
+        let lab = Lab::new();
+        repository(&lab.a);
+        write(&lab.a, ".gitignore", rules);
+        write(&lab.a, ".npmrc", "original");
+        write(&lab.a, "dist/app.js", "original");
+        git(&lab.a, &["add", "-f", "."]);
+        commit(&lab.a, "first");
+        lab.carry("one", &lab.a, &lab.b).await.unwrap();
+        write(&lab.b, "y", "from the box");
+        let laptop = lab.a.clone();
+        let from = Hooked::new(&lab.b).before("unchanged", move || {
+            write(&laptop, path, "hours of work");
+            Err(MoveError::Lost)
+        });
+        let answer = lab.mover.carry(&key("two"), &from, &open(&lab.a)).await;
+        answer.unwrap_err();
+        lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+        let kept = lab.a.join(".workspace-sdk/move/moves/move-two/given-up/0");
+        assert_eq!(read(&kept, path), "hours of work");
+        assert_eq!(read(&lab.a, ".npmrc"), "original");
+    }
+}
+
+#[tokio::test]
+async fn work_that_arrived_is_not_replaced_by_another_project() {
+    let lab = Lab::new();
+    write(&lab.a, "x", "1");
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    let other = lab.at.path().join("other");
+    write(&other, "y", "another project");
+    let answer = lab.carry("two", &other, &lab.b).await;
+    assert_eq!(answer, Err(MoveError::HasWork("x".into())));
+    lab.give_up("two", &other, &lab.b).await.unwrap();
+    drop(open(&lab.b).work().unwrap());
+    // Nor when it once left from here and came back the same.
+    lab.carry("three", &lab.b, &lab.a).await.unwrap();
+    lab.carry("four", &lab.a, &lab.b).await.unwrap();
+    let answer = lab.carry("five", &other, &lab.b).await;
+    assert_eq!(answer, Err(MoveError::HasWork("x".into())));
 }
 
 #[tokio::test]

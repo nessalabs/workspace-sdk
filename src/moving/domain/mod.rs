@@ -18,4 +18,4 @@ pub(crate) use names::{
     control_name, git_name, may_be_tracked, rebuilt_name, secret_path, travelling_state,
 };
 pub(crate) use plan::{plan, Change};
-pub(crate) use settings::{every_repository_has, travels, without_credentials};
+pub(crate) use settings::{every_repository_has, travels, without_address, without_credentials};

@@ -191,6 +191,10 @@ impl Ledger {
             _ => Err(MoveError::InvalidInput("nothing arrives here".into())),
         }
     }
+    /// Whether the work of the folder in which something arrives had left it.
+    pub fn was_away(&self) -> bool {
+        matches!(&self.state, State::Arriving { was_away, .. } if *was_away)
+    }
     /// Whether the folder is held as the source of `asked`.
     pub fn leaving(&self, asked: &MoveKey) -> Result<(), MoveError> {
         self.not_ended(asked, End::Source)?;

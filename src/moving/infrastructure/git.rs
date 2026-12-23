@@ -2,9 +2,9 @@
 //! worktrees, submodules and every way of storing refs look the same.
 use super::disk::{open_file, present, read_small, Disk};
 use crate::moving::domain::{
-    every_repository_has, may_be_tracked, sha256, travelling_state, travels, without_credentials,
-    Blob, Change, Head, Index, LeftBehind, MoveError, Refusal, Repository, StateFile, Why,
-    KEPT_REFS,
+    every_repository_has, may_be_tracked, sha256, travelling_state, travels, without_address,
+    without_credentials, Blob, Change, Head, Index, LeftBehind, MoveError, Refusal, Repository,
+    StateFile, Why, KEPT_REFS,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -41,15 +41,16 @@ struct Places {
 /// What reading a repository answers.
 pub(crate) struct Read {
     pub repository: Repository,
-    /// The travelling settings as written here, credentials included. They
-    /// never leave this machine.
-    pub raw_settings: Settings,
     pub left_behind: Vec<LeftBehind>,
 }
 
 /// What changes in one repository that is there already.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RepositoryPlan {
+    /// Other worktrees share it, or it is kept outside the folder. It is
+    /// changed where it is. Any other repository is changed in a copy, which
+    /// then takes its place.
+    pub in_place: bool,
     pub refs: BTreeMap<String, Change<String>>,
     pub settings: BTreeMap<String, Change<Vec<String>>>,
     /// `None` when the source did not change them.
@@ -261,9 +262,9 @@ impl Git {
                 format!("{path}/.git/{name}")
             }
         };
-        let (raw_settings, settings) = self.settings(at, |key, why| {
+        let settings = self.settings(at, |key, why| {
             left_behind.push(LeftBehind {
-                path: named(&format!("config:{key}")),
+                path: named(&format!("config:{}", without_address(key))),
                 why,
             });
         })?;
@@ -307,17 +308,12 @@ impl Git {
         };
         Ok(Read {
             repository,
-            raw_settings,
             left_behind,
         })
     }
 
-    /// Every travelling setting, as written and as it travels.
-    fn settings(
-        &self,
-        at: &Path,
-        mut stays: impl FnMut(&str, Why),
-    ) -> Result<(Settings, Settings)> {
+    /// Every travelling setting, as it travels.
+    fn settings(&self, at: &Path, mut stays: impl FnMut(&str, Why)) -> Result<Settings> {
         let listed = self.run(
             at,
             &["config", "--local", "--no-includes", "--null", "--list"],
@@ -335,7 +331,7 @@ impl Git {
                 b"",
             )?)?;
         }
-        let (mut raw, mut stripped) = (Settings::new(), Settings::new());
+        let mut settings = Settings::new();
         for item in listed.split('\0').filter(|item| !item.is_empty()) {
             let (key, value) = item.split_once('\n').unwrap_or((item, "true"));
             if key == "extensions.partialclone"
@@ -349,18 +345,15 @@ impl Git {
                 }
                 continue;
             }
-            raw.entry(key.to_owned())
-                .or_default()
-                .push(value.to_owned());
             let travelling = without_credentials(key, value);
             if travelling.as_deref() != Some(value) {
                 stays(key, Why::Credential);
             }
             if let Some(value) = travelling {
-                stripped.entry(key.to_owned()).or_default().push(value);
+                settings.entry(key.to_owned()).or_default().push(value);
             }
         }
-        Ok((raw, stripped))
+        Ok(settings)
     }
     fn head(&self, at: &Path) -> Result<Head> {
         let output = self.ask(at, &["symbolic-ref", "-q", "HEAD"], b"")?;
@@ -663,72 +656,66 @@ impl Git {
         }
         Ok(())
     }
-    /// Bring the stashes to what `change` says, or back.
-    pub fn change_stashes(
-        &self,
-        at: &Path,
-        change: &Change<Stashes>,
-        back: bool,
-        disk: &Disk,
-    ) -> Result<()> {
-        let none = Stashes::new();
-        let (from, to) = if back {
-            (&change.to, &change.from)
-        } else {
-            (&change.from, &change.to)
-        };
-        let to = to.as_ref().unwrap_or(&none);
+    /// Whether each of `changes` is what it was before.
+    pub fn has_refs(&self, at: &Path, changes: &BTreeMap<String, Change<String>>) -> Result<bool> {
+        let now = self.refs(at)?;
+        Ok(changes
+            .iter()
+            .all(|(name, change)| now.get(name) == change.from.as_ref()))
+    }
+    /// Bring the stashes of a copy to what `change` says.
+    pub fn change_stashes(&self, at: &Path, change: &Change<Stashes>, disk: &Disk) -> Result<()> {
         let is = self.stashes(at)?;
-        if is == *to {
-            return Ok(());
-        }
-        // The oldest are stored first, so what an earlier try got to is the end
-        // of the list. Anything else is someone's work.
-        if is != *from.as_ref().unwrap_or(&none) && !to.ends_with(&is) {
-            if back {
-                return Ok(());
-            }
+        if is != change.from.clone().unwrap_or_default() {
             return Err(Refusal::ChangedOnBoth("refs/stash".into()).into());
         }
         if let Some((newest, _)) = is.first() {
             disk.step("git stash")?;
             self.run(at, &["update-ref", "-d", "refs/stash", newest], b"")?;
         }
-        for (commit, message) in to.iter().rev() {
+        self.store_stashes(at, change.to.iter().flatten(), disk)
+    }
+    /// Put those of `stashes` that are not here on top of the ones that are.
+    /// Other worktrees made some of them, so none goes. It can be repeated.
+    pub fn add_stashes(&self, at: &Path, stashes: &Stashes, disk: &Disk) -> Result<()> {
+        let here = self.stashes(at)?;
+        let missing = stashes
+            .iter()
+            .filter(|(commit, _)| !here.iter().any(|(own, _)| own == commit));
+        self.store_stashes(at, missing, disk)
+    }
+    /// The newest come first, and are stored last.
+    fn store_stashes<'a>(
+        &self,
+        at: &Path,
+        stashes: impl Iterator<Item = &'a (String, String)>,
+        disk: &Disk,
+    ) -> Result<()> {
+        let stashes: Vec<_> = stashes.collect();
+        for (commit, message) in stashes.into_iter().rev() {
             disk.step("git stash")?;
             self.run(at, &["stash", "store", "-q", "-m", message, commit], b"")?;
         }
         Ok(())
     }
-    /// Bring settings to what `changes` says. Going back, `raw` has them with
-    /// their credentials.
+    /// Bring settings to what `changes` says. The others stay as they are
+    /// written, with their credentials.
     pub fn change_settings(
         &self,
         at: &Path,
         changes: &BTreeMap<String, Change<Vec<String>>>,
-        back: Option<&Settings>,
         disk: &Disk,
     ) -> Result<()> {
-        let (_, now) = self.settings(at, |_, _| {})?;
+        if changes.is_empty() {
+            return Ok(());
+        }
         let file = self.places(at)?.shared.join("config");
         let name = file
             .to_str()
             .ok_or_else(|| Refusal::Name(file.to_string_lossy().into()))?;
         let mut added = String::new();
         for (key, change) in changes {
-            let is = now.get(key);
-            let to = if back.is_some() {
-                &change.from
-            } else {
-                &change.to
-            };
-            if is == to.as_ref() {
-                continue;
-            }
-            if back.is_some() && is.is_some() && is != change.to.as_ref() {
-                continue;
-            }
-            if is.is_some() {
+            if change.from.is_some() {
                 disk.step("git config")?;
                 let output = self.ask(at, &["config", "--file", name, "--unset-all", key], b"")?;
                 // 5: it is not in this file.
@@ -736,26 +723,19 @@ impl Git {
                     return Err(failed(&output));
                 }
             }
-            let values = match back {
-                Some(raw) => raw.get(key),
-                None => to.as_ref(),
-            };
-            for value in values.into_iter().flatten() {
+            for value in change.to.iter().flatten() {
                 added.push_str(&written(key, value));
             }
         }
-        if !added.is_empty() {
-            disk.step("git config")?;
-            let mut bytes = read_small(&file)?.unwrap_or_default();
-            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-                bytes.push(b'\n');
-            }
-            bytes.extend_from_slice(added.as_bytes());
-            let mode = fs::metadata(&file)?.permissions();
-            disk.save(&file, &bytes)?;
-            fs::set_permissions(&file, mode)?;
+        disk.step("git config")?;
+        let mut bytes = read_small(&file)?.unwrap_or_default();
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
         }
-        Ok(())
+        bytes.extend_from_slice(added.as_bytes());
+        let mode = fs::metadata(&file)?.permissions();
+        disk.save(&file, &bytes)?;
+        Ok(fs::set_permissions(&file, mode)?)
     }
     /// Bring unfinished work, the index and what is checked out to
     /// what `wanted` says. The bytes are in `kept`.
@@ -834,6 +814,60 @@ impl Git {
             }
         }
         self.cut_at(at, left.as_bytes(), disk)
+    }
+    /// Copy what is at `from`, the `.git` of a repository, to `to`. Neither git
+    /// nor Git LFS writes to an object it has, so the two share those files.
+    pub fn copy(from: &Path, to: &Path, disk: &Disk) -> Result<()> {
+        let mut waiting = vec![(from.to_owned(), to.to_owned(), false)];
+        while let Some((from, to, is_object)) = waiting.pop() {
+            disk.step("git copy")?;
+            let Some(found) = present(&from)? else {
+                continue;
+            };
+            if from.extension() == Some(OsStr::new("lock")) {
+                return Err(MoveError::Busy(format!("git holds {}", from.display())));
+            }
+            if found.is_dir() {
+                fs::create_dir(&to)?;
+                fs::set_permissions(&to, found.permissions())?;
+                for child in fs::read_dir(&from)? {
+                    let name = child?.file_name();
+                    let is_object = (is_object || name == "objects") && name != "info";
+                    waiting.push((from.join(&name), to.join(&name), is_object));
+                }
+            } else if found.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            } else if found.is_file() && !(is_object && fs::hard_link(&from, &to).is_ok()) {
+                fs::copy(&from, &to)?;
+            }
+        }
+        Ok(())
+    }
+    /// Whether the repository at `at` has to be changed where it is. The
+    /// repositories at `copied` are not.
+    pub fn is_in_place(&self, at: &Path, root: &Path, copied: &[PathBuf]) -> Result<bool> {
+        if self.is_shared(at)? {
+            return Ok(true);
+        }
+        let link = at.join(".git");
+        if present(&link)?.is_some_and(|found| found.is_dir()) {
+            return Ok(false);
+        }
+        // A submodule's is kept in the repository it is a part of.
+        let own = fs::canonicalize(self.places(at)?.own)?;
+        let inside = |folder: &Path| own.starts_with(folder.join(".git"));
+        if !copied.iter().any(|other| inside(other)) {
+            return if own.starts_with(root) && !inside(root) {
+                Err(Refusal::Repository(at.to_string_lossy().into_owned()).into())
+            } else {
+                Ok(true)
+            };
+        }
+        let written = read_small(&link)?.unwrap_or_default();
+        if written.starts_with(b"gitdir: /") {
+            return Err(Refusal::Repository(at.to_string_lossy().into_owned()).into());
+        }
+        Ok(false)
     }
     /// Whether other worktrees share this repository's branches and stashes.
     pub fn is_shared(&self, at: &Path) -> Result<bool> {

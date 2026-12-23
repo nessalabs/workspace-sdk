@@ -68,19 +68,25 @@ impl Mover {
         match self.records.decision(moving).await? {
             Some(Decision::Moved) => {
                 // The work goes on also when the source cannot be reached.
-                let opened = to.release(moving, End::Destination).await;
-                // The checkpoint is gone from the source once it was told.
-                let left_behind = match from.leave(moving).await {
-                    Ok(checkpoint) => Some(checkpoint.left_behind),
-                    Err(MoveError::MoveEnded) => None,
-                    Err(error) => return Err(error),
+                let source = async {
+                    // The checkpoint is gone from the source once it was told.
+                    let left_behind = match from.leave(moving).await {
+                        Ok(checkpoint) => Some(checkpoint.left_behind),
+                        Err(MoveError::MoveEnded) => None,
+                        Err(error) => return Err(error),
+                    };
+                    from.vacate(moving, End::Source).await?;
+                    Ok(left_behind)
                 };
-                from.vacate(moving, End::Source).await?;
+                let (opened, left_behind) =
+                    tokio::join!(to.release(moving, End::Destination), source);
                 opened?;
+                let left_behind = left_behind?;
                 return Ok(Carried { left_behind });
             }
             Some(Decision::Returned) => {
-                self.tell(moving, Decision::Returned, from, to).await?;
+                self.tell(moving, Decision::Returned, Some(from), Some(to))
+                    .await?;
                 return Err(MoveError::Decided(Decision::Returned));
             }
             None => {}
@@ -98,7 +104,7 @@ impl Mover {
         // Programs that ask nobody, such as editors, are seen here.
         from.unchanged(moving).await?;
         let stands = self.records.decide(moving, Decision::Moved).await?;
-        self.tell(moving, stands, from, to).await?;
+        self.tell(moving, stands, Some(from), Some(to)).await?;
         match stands {
             Decision::Moved => Ok(Carried {
                 left_behind: Some(checkpoint.left_behind),
@@ -109,8 +115,15 @@ impl Mover {
 
     /// Leave the work where it was. `to` gets back what it had.
     ///
-    /// Each folder is told also when the other cannot be reached, `from` first.
-    /// One that was not told stays held until this succeeds.
+    /// Both folders are told at the same time, so neither waits for a machine
+    /// that is slow or gone. `None` stands for one that cannot even be opened:
+    /// the other is told, and the answer is [`MoveError::Lost`]. When the move
+    /// was decided before, this tells that decision, so it also opens the
+    /// destination of a move whose source is gone.
+    ///
+    /// A folder that was not told stays held until this succeeds. It waits for
+    /// a machine as long as that says it is working. The caller can stop
+    /// waiting at any time and ask again.
     ///
     /// # Errors
     /// [`MoveError::Decided`] when the move had been decided the other way
@@ -118,8 +131,8 @@ impl Mover {
     pub async fn give_up(
         &self,
         moving: &MoveKey,
-        from: &dyn IFolder,
-        to: &dyn IFolder,
+        from: Option<&dyn IFolder>,
+        to: Option<&dyn IFolder>,
     ) -> Result<()> {
         let stands = self.records.decide(moving, Decision::Returned).await?;
         self.tell(moving, stands, from, to).await?;
@@ -129,26 +142,21 @@ impl Mover {
         }
     }
 
-    /// Tell both folders, the one that goes on first. The decision is saved, so
-    /// neither has to wait for the other.
+    /// Tell both folders. The decision is saved, so neither has to wait for the
+    /// other.
     async fn tell(
         &self,
         moving: &MoveKey,
         decision: Decision,
-        from: &dyn IFolder,
-        to: &dyn IFolder,
+        from: Option<&dyn IFolder>,
+        to: Option<&dyn IFolder>,
     ) -> Result<()> {
-        let (opened, left) = match decision {
-            Decision::Moved => (
-                to.release(moving, End::Destination).await,
-                from.vacate(moving, End::Source).await,
-            ),
-            Decision::Returned => (
-                from.release(moving, End::Source).await,
-                to.vacate(moving, End::Destination).await,
-            ),
-        };
-        opened.and(left)
+        let moved = decision == Decision::Moved;
+        let (source, destination) = tokio::join!(
+            tell(from, moving, End::Source, !moved),
+            tell(to, moving, End::Destination, moved)
+        );
+        source.and(destination)
     }
 
     async fn bring(
@@ -203,5 +211,20 @@ impl Mover {
             to.write(moving, &pieces, bytes).await?;
         }
         Ok(())
+    }
+}
+
+/// Tell one folder whether the work goes on in it.
+async fn tell(
+    folder: Option<&dyn IFolder>,
+    moving: &MoveKey,
+    end: End,
+    goes_on: bool,
+) -> Result<()> {
+    let folder = folder.ok_or(MoveError::Lost)?;
+    if goes_on {
+        folder.release(moving, end).await
+    } else {
+        folder.vacate(moving, end).await
     }
 }

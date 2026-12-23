@@ -343,11 +343,11 @@ impl Checkpoint {
     /// Names that a disk which ignores case could not tell apart, if any.
     ///
     /// O(n log n) in the number of entries.
-    pub(crate) fn names_alike(&self) -> Option<(String, String)> {
+    pub(crate) fn names_alike(&self) -> Option<String> {
         let mut seen = BTreeMap::new();
         self.entries.iter().find_map(|entry| {
             seen.insert(entry.path().to_lowercase(), entry.path())
-                .map(|other| (other.to_owned(), entry.path().to_owned()))
+                .map(|_| entry.path().to_owned())
         })
     }
 }
@@ -392,6 +392,14 @@ impl Repository {
         }
         if let Some(name) = names.into_iter().find(|name| !named(name)) {
             return Err(invalid("a ref", name));
+        }
+        // git does not list one that follows nothing, or itself.
+        let follows_none = |value: &String| {
+            let followed = value.strip_prefix("ref: ").map(|name| self.refs.get(name));
+            followed.is_some_and(|to| to.is_none_or(|to| to.starts_with("ref: ")))
+        };
+        if let Some((name, _)) = self.refs.iter().find(|(_, value)| follows_none(value)) {
+            return Err(invalid("a ref that follows no other", name));
         }
         for file in &self.state {
             check_path(&file.path)?;

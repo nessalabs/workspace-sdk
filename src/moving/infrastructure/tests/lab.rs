@@ -72,7 +72,9 @@ impl Lab {
             .map(drop)
     }
     pub async fn give_up(&self, name: &str, from: &Path, to: &Path) -> Result<(), MoveError> {
-        self.mover.give_up(&key(name), &open(from), &open(to)).await
+        self.mover
+            .give_up(&key(name), Some(&open(from)), Some(&open(to)))
+            .await
     }
 }
 pub fn open(root: &Path) -> Folder {
@@ -207,15 +209,24 @@ fn list(root: &Path, folder: &str, found: &mut Listing) {
 }
 fn what_git_says(at: &Path) -> String {
     let mut said = String::new();
+    let refs = [
+        "for-each-ref",
+        "--format=%(refname) %(objectname) %(symref)",
+    ];
+    for line in git(at, &refs).lines() {
+        if !line.starts_with("refs/workspace-sdk/") {
+            said += &format!("{line}\n");
+        }
+    }
+    // These two have no answer in a repository without commits.
     for args in [
-        &[
-            "for-each-ref",
-            "--format=%(refname) %(objectname) %(symref)",
-            "--exclude=refs/workspace-sdk",
-        ][..],
-        &["symbolic-ref", "-q", "HEAD"],
+        &["symbolic-ref", "-q", "HEAD"][..],
         &["rev-parse", "-q", "--verify", "HEAD"],
-        &["ls-files", "--stage", "-v"],
+    ] {
+        said += &format!("{args:?}\n{}\n", try_git(at, args).1);
+    }
+    for args in [
+        &["ls-files", "--stage", "-v"][..],
         &["status", "--porcelain=v2", "--branch", "--", ".", ":!.env"],
         &["stash", "list", "--format=%H %gs"],
         &[
@@ -227,7 +238,7 @@ fn what_git_says(at: &Path) -> String {
         &["diff"],
         &["diff", "--cached"],
     ] {
-        said += &format!("{args:?}\n{}\n", try_git(at, args).1);
+        said += &format!("{args:?}\n{}\n", git(at, args));
     }
     let (_, own) = try_git(at, &["rev-parse", "--absolute-git-dir"]);
     for name in [
@@ -382,7 +393,7 @@ pub struct Hooked {
     pretend: Box<Pretend>,
     pub asked: Arc<Mutex<Vec<(PathBuf, &'static str)>>>,
     root: PathBuf,
-    /// How long it takes to leave.
+    /// How long it takes to leave, and to be told.
     pub takes: Duration,
 }
 impl Hooked {
@@ -457,9 +468,11 @@ impl IFolder for Hooked {
         self.step("arrive")?.arrive(m, packed).await
     }
     async fn release(&self, m: &MoveKey, end: End) -> Result<(), MoveError> {
+        tokio::time::sleep(self.takes).await;
         self.step("release")?.release(m, end).await
     }
     async fn vacate(&self, m: &MoveKey, end: End) -> Result<(), MoveError> {
+        tokio::time::sleep(self.takes).await;
         self.step("vacate")?.vacate(m, end).await
     }
     async fn kept(&self) -> Result<Vec<MoveKey>, MoveError> {

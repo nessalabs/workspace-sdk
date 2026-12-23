@@ -54,6 +54,54 @@ async fn files_and_rules_that_cannot_be_read_do_not_wedge_the_folder() {
 }
 
 #[tokio::test]
+async fn a_repository_that_cannot_be_used_does_not_touch_the_one_that_is_there() {
+    type Pretend = fn(&mut Repository);
+    let bad: [Pretend; 5] = [
+        |r| {
+            drop(
+                r.settings
+                    .insert("core.autocrlf".into(), vec!["banana".into()]),
+            )
+        },
+        |r| {
+            drop(
+                r.settings
+                    .insert("core.sparsecheckout".into(), vec!["banana".into()]),
+            )
+        },
+        |r| {
+            drop(
+                r.settings
+                    .insert("index.sparse".into(), vec!["banana".into()]),
+            )
+        },
+        |r| {
+            drop(
+                r.refs
+                    .insert("refs/heads/precious".into(), "ref: refs/heads/none".into()),
+            )
+        },
+        |r| {
+            let itself = "ref: refs/heads/precious";
+            r.refs.insert("refs/heads/precious".into(), itself.into());
+        },
+    ];
+    for pretend in bad {
+        let lab = Lab::new();
+        repository(&lab.a);
+        write(&lab.a, "x", "1");
+        commit(&lab.a, "first");
+        git(&lab.a, &["branch", "precious"]);
+        lab.carry("one", &lab.a, &lab.b).await.unwrap();
+        // `carried` compares what git says before and after.
+        carried(&lab, move |c| pretend(&mut c.repositories[0]))
+            .await
+            .unwrap_err();
+        git(&lab.a, &["status"]);
+    }
+}
+
+#[tokio::test]
 async fn a_size_that_is_not_so_is_refused() {
     for (size, refused) in [(u64::MAX, true), (1 << 43, false)] {
         let lab = Lab::new();

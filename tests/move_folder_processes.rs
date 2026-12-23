@@ -127,7 +127,9 @@ async fn a_move_survives_the_death_of_either_side_at_any_moment() {
             let give_up = round % 4 == 2 && attempt > 4;
             let step = async {
                 if give_up {
-                    mover.give_up(&moving, &from_side, &to_side).await
+                    mover
+                        .give_up(&moving, Some(&from_side), Some(&to_side))
+                        .await
                 } else {
                     mover.carry(&moving, &from_side, &to_side).await.map(drop)
                 }

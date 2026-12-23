@@ -183,10 +183,10 @@ impl Inner {
         let keep = self.fresh(moving, "git")?;
         let captured = capture(&self.git, &self.root, &keep, &self.control.disk)?;
         // What another machine would refuse is refused here.
-        captured.checkpoint.check()?;
-        super::wire::text(&captured.checkpoint)?;
-        self.control.store(&saved, &captured.checkpoint)?;
-        Ok(captured.checkpoint)
+        captured.check()?;
+        super::wire::text(&captured)?;
+        self.control.store(&saved, &captured)?;
+        Ok(captured)
     }
     fn source(&self, moving: &MoveKey) -> Result<Arc<Source>> {
         self.control.ledger()?.leaving(moving)?;
@@ -366,7 +366,12 @@ impl Inner {
             left_behind: vec![],
         };
         let base = last.unwrap_or(nothing);
-        if !before.checkpoint.is_empty() {
+        if !before.is_empty() {
+            if !self.control.ledger()?.was_away() {
+                // Its work never left, or came back since.
+                let first = before.entries.first().map_or(".git", Entry::path);
+                return Err(MoveError::HasWork(first.to_owned()));
+            }
             let look = self.fresh(moving, "look")?;
             let found = difference(
                 &self.git,
@@ -383,14 +388,7 @@ impl Inner {
             }
         }
         self.tells_names_apart(moving, incoming)?;
-        let plan = Plan::new(
-            &self.root,
-            &self.git,
-            &base,
-            before.checkpoint,
-            before.raw_settings,
-            incoming.clone(),
-        )?;
+        let plan = Plan::new(&self.root, &self.git, &base, before, incoming.clone())?;
         note_repositories(&self.control, moving, &plan)?;
         self.control.store(&self.of(moving, "plan.json"), &plan)?;
         self.control.change(|ledger| {
@@ -400,7 +398,7 @@ impl Inner {
         })
     }
     fn tells_names_apart(&self, moving: &MoveKey, incoming: &Checkpoint) -> Result<()> {
-        let Some((_, name)) = incoming.names_alike() else {
+        let Some(name) = incoming.names_alike() else {
             return Ok(());
         };
         let probe = self.fresh(moving, "probe")?;
@@ -539,13 +537,6 @@ impl Inner {
     }
 
     fn release(&self, moving: &MoveKey, end: End) -> Result<()> {
-        let arrives =
-            matches!(self.control.standing()?, Standing::Arriving(held) if held == *moving);
-        if arrives && self.control.ledger()?.stage(moving)? == Stage::Arrived {
-            let plan = self.plan(moving)?;
-            self.control
-                .store(&self.control.path("last.json"), &plan.incoming)?;
-        }
         self.control.change(|ledger| ledger.release(moving, end))?;
         self.forget_source();
         tidy(&self.control, moving)
@@ -567,18 +558,21 @@ impl Inner {
                     Stage::Placing(phase) | Stage::Undoing(phase) => Some(phase),
                     Stage::Arrived => Some(Phase::Git),
                 };
+                let mut put_back = true;
                 if present(&self.of(moving, "plan.json"))?.is_some() {
                     let plan = self.plan(moving)?;
                     let arrival = self.arrival(moving, &plan);
                     if let Some(phase) = phase {
                         arrival.put_back(phase)?;
                     }
-                    arrival.unbuild()?;
+                    put_back = arrival.is_put_back()?;
                 }
                 // First of all room: a full disk may be why it was given up, and
                 // the ledger has to be written.
                 self.control.disk.remove(&self.of(moving, "incoming"))?;
-                unprotect(&self.root, &self.git, &self.control, moving)?;
+                if put_back {
+                    unprotect(&self.root, &self.git, &self.control, moving)?;
+                }
             }
             _ => {}
         }

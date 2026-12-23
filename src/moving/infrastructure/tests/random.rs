@@ -188,7 +188,10 @@ impl Round<'_> {
             let to = self.shaky(self.to, one_in);
             let given_up = attempt > give_up_after;
             let answer = if given_up {
-                self.lab.mover.give_up(&moving, &from, &to).await
+                self.lab
+                    .mover
+                    .give_up(&moving, Some(&from), Some(&to))
+                    .await
             } else {
                 self.lab.mover.carry(&moving, &from, &to).await.map(drop)
             };

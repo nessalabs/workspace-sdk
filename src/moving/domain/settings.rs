@@ -9,6 +9,11 @@ pub(crate) fn travels(key: &str) -> bool {
     };
     let last = rest.rsplit('.').next().unwrap_or_default();
     let named = rest.contains('.');
+    if rest.contains(':') {
+        // An address in the place of a name, which can hold a credential. No
+        // remote or branch can be called that.
+        return false;
+    }
     match section {
         "remote" => {
             named
@@ -34,6 +39,17 @@ pub(crate) fn travels(key: &str) -> bool {
         "pull" => rest == "rebase",
         "push" => rest == "default",
         _ => false,
+    }
+}
+
+/// `key` for a person to read, without an address in the place of its name:
+/// that can hold a credential.
+pub(crate) fn without_address(key: &str) -> String {
+    match (key.split_once('.'), key.rsplit_once('.')) {
+        (Some((section, rest)), Some((_, last))) if rest.contains(':') => {
+            format!("{section}.*.{last}")
+        }
+        _ => key.to_owned(),
     }
 }
 
@@ -66,7 +82,7 @@ pub(crate) fn without_credentials(key: &str, value: &str) -> Option<String> {
         // `ext::` and its like start a program; `git@host:path` does not.
         return (!value.contains("::") && !value.starts_with('-')).then(|| value.to_owned());
     };
-    if scheme.contains("::") {
+    if scheme.contains(':') || scheme == "ext" {
         return None;
     }
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -100,12 +116,19 @@ mod tests {
             "remote.origin.uploadpack",
             "user.signingkey",
             "remote.url",
+            "remote.https://me:pw@host/x.fetch",
         ] {
             assert!(!travels(key), "{key}");
         }
         for key in ["remote.or.igin.url", "branch.main.merge", "user.email"] {
             assert!(travels(key), "{key}");
         }
+    }
+    #[test]
+    fn an_address_is_not_named() {
+        let shown = without_address("url.https://me:pw@github.com/.insteadof");
+        assert_eq!(shown, "url.*.insteadof");
+        assert_eq!(without_address("alias.x"), "alias.x");
     }
     #[test]
     fn an_address_travels_without_what_signs_in() {
@@ -124,6 +147,7 @@ mod tests {
             ("../sibling", Some("../sibling")),
             ("ext::sh -c x", None),
             ("ext::sh://x", None),
+            ("ext://x", None),
             ("--upload-pack=x", None),
         ] {
             assert_eq!(strip(value).as_deref(), expected, "{value}");

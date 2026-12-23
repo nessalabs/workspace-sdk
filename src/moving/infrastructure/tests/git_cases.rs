@@ -1,9 +1,9 @@
 //! What git keeps, and how it can look on the way there and back.
 use super::lab::*;
-use crate::moving::{MoveError, Refusal};
+use crate::moving::{IFolder, MoveError, Refusal};
 use std::{
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -233,33 +233,240 @@ async fn more_or_all_of_a_history_can_be_fetched_on_the_way() {
     same(&listing(&lab.a), &listing(&lab.b), "there again");
 }
 
-#[tokio::test]
-async fn commits_that_were_replaced_can_be_found_until_they_are_let_go() {
-    let lab = Lab::new();
-    repository(&lab.a);
-    write(&lab.a, "x", "1");
-    commit(&lab.a, "first");
+/// Replace the newest commit on the box, and come back. The commit that was
+/// replaced is answered.
+async fn come_back_with_another_commit(lab: &Lab) -> String {
     write(&lab.a, "x", "2");
     commit(&lab.a, "second");
-    let old = git(&lab.a, &["rev-parse", "HEAD"]);
+    let old = git(&lab.a, &["rev-parse", "HEAD"]).trim().to_owned();
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
     git(&lab.b, &["reset", "-q", "--hard", "HEAD~1"]);
     write(&lab.b, "x", "3");
     commit(&lab.b, "another");
+    old
+}
+#[tokio::test]
+async fn commits_that_were_replaced_can_be_found_until_they_are_let_go() {
+    // The whole repository as it was is kept.
+    let lab = Lab::new();
+    repository(&lab.a);
+    write(&lab.a, "x", "1");
+    commit(&lab.a, "first");
+    write(&lab.a, ".git/hooks/pre-commit", "#!/bin/sh\n");
+    let old = come_back_with_another_commit(&lab).await;
     lab.carry("two", &lab.b, &lab.a).await.unwrap();
-    let kept = [
-        "for-each-ref",
-        "--format=%(objectname)",
-        "refs/workspace-sdk",
-    ];
-    assert!(git(&lab.a, &kept).contains(old.trim()));
     git(&lab.a, &["reflog", "expire", "--expire=now", "--all"]);
     git(&lab.a, &["gc", "-q", "--prune=now"]);
-    git(&lab.a, &["cat-file", "-e", old.trim()]);
-    crate::moving::IFolder::let_go(&open(&lab.a), &key("two"))
-        .await
-        .unwrap();
-    assert_eq!(git(&lab.a, &kept), "");
+    let kept = lab.a.join(".workspace-sdk/move/moves/move-two/old");
+    assert_eq!(git(&kept, &["rev-parse", "main"]).trim(), old);
+    git(&kept, &["fsck"]);
+    assert!(lab.a.join(".git/hooks/pre-commit").exists());
+    open(&lab.a).let_go(&key("two")).await.unwrap();
+    git(&lab.a, &["fsck"]);
+    // Where other worktrees share it, its commits are kept in it.
+    let lab = Lab::new();
+    let main = as_worktree(&lab);
+    let old = come_back_with_another_commit(&lab).await;
+    lab.carry("two", &lab.b, &lab.a).await.unwrap();
+    git(&main, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&main, &["gc", "-q", "--prune=now"]);
+    git(&main, &["cat-file", "-e", &old]);
+    open(&lab.a).let_go(&key("two")).await.unwrap();
+    assert_eq!(git(&main, &["for-each-ref", "refs/workspace-sdk"]), "");
+}
+
+fn stash(at: &Path, text: &str) {
+    write(at, "x", text);
+    git(at, &["stash", "push", "-q", "-m", text]);
+}
+#[tokio::test]
+async fn no_stash_is_lost_wherever_it_stops() {
+    for fail_at in 0..9 {
+        let lab = Lab::new();
+        repository(&lab.a);
+        write(&lab.a, "x", "1");
+        commit(&lab.a, "first");
+        stash(&lab.a, "precious");
+        lab.carry("one", &lab.a, &lab.b).await.unwrap();
+        git(&lab.b, &["stash", "drop", "-q"]);
+        stash(&lab.b, "box 1");
+        stash(&lab.b, "box 2");
+        let before = listing(&lab.a);
+        let steps = AtomicU64::new(0);
+        let to = open_with(
+            &lab.a,
+            Some(Arc::new(move |step| {
+                if step == "git stash" && steps.fetch_add(1, Ordering::SeqCst) == fail_at {
+                    return Err(io::Error::other("a crash"));
+                }
+                Ok(())
+            })),
+        );
+        let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
+        if answer.is_ok() {
+            assert_eq!(fail_at, 3);
+            return;
+        }
+        lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+        same(&before, &listing(&lab.a), "put back");
+    }
+    panic!("it never arrived");
+}
+
+#[tokio::test]
+async fn stashes_that_worktrees_share_are_only_added_to() {
+    let lab = Lab::new();
+    let main = as_worktree(&lab);
+    stash(&main, "precious");
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    git(&lab.b, &["stash", "drop", "-q"]);
+    stash(&lab.b, "from the box");
+    let other = main.clone();
+    let from = Hooked::new(&lab.b).before("unchanged", move || {
+        stash(&other, "of another worktree");
+        Err(MoveError::Lost)
+    });
+    let answer = lab.mover.carry(&key("two"), &from, &open(&lab.a)).await;
+    answer.unwrap_err();
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    lab.carry("three", &lab.b, &lab.a).await.unwrap();
+    let list = git(&main, &["stash", "list"]);
+    for text in ["precious", "from the box", "of another worktree"] {
+        assert_eq!(list.matches(text).count(), 1, "{text}: {list}");
+    }
+}
+
+#[tokio::test]
+async fn a_branch_someone_changed_meanwhile_hides_no_commit() {
+    let lab = Lab::new();
+    let main = as_worktree(&lab);
+    let old = come_back_with_another_commit(&lab).await;
+    let there = lab.a.clone();
+    let from = Hooked::new(&lab.b).before("unchanged", move || {
+        git(&there, &["commit", "-q", "--allow-empty", "-m", "someone"]);
+        Err(MoveError::Lost)
+    });
+    let answer = lab.mover.carry(&key("two"), &from, &open(&lab.a)).await;
+    answer.unwrap_err();
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    // Theirs stays, and what the branch was is still named.
+    assert!(git(&main, &["log", "--format=%s", "work"]).contains("someone"));
+    assert!(git(&main, &["for-each-ref", "refs/workspace-sdk"]).contains(&old));
+    assert_eq!(open(&lab.a).kept().await.unwrap(), [key("two")]);
+}
+
+#[tokio::test]
+async fn a_branch_checked_out_elsewhere_during_the_transfer_is_not_moved() {
+    let lab = Lab::new();
+    let main = as_worktree(&lab);
+    git(&main, &["branch", "dev"]);
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    git(&lab.b, &["checkout", "-q", "dev"]);
+    write(&lab.b, "x", "from the box");
+    commit(&lab.b, "second");
+    let other = main.clone();
+    let to = Hooked::new(&lab.a).before("arrive", move || {
+        git(&other, &["checkout", "-q", "dev"]);
+        Ok(())
+    });
+    let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
+    let taken = Refusal::CheckedOutElsewhere("refs/heads/dev".into());
+    assert_eq!(answer.unwrap_err(), MoveError::Refused(taken));
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    assert_eq!(git(&main, &["status", "--short"]), "");
+}
+
+#[tokio::test]
+async fn other_worktrees_can_be_used_at_every_step() {
+    let lab = Lab::new();
+    repository(&lab.a);
+    write(&lab.a, "x", "1");
+    commit(&lab.a, "first");
+    let other = lab.at.path().join("other");
+    let at = other.to_str().unwrap();
+    git(&lab.a, &["worktree", "add", "-q", "-b", "other", at]);
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    write(&lab.b, "x", "2");
+    commit(&lab.b, "second");
+    let to = open_with(
+        &lab.a,
+        Some(Arc::new(move |step| {
+            if step == "shift" || step == "flush" {
+                git(&other, &["status"]);
+            }
+            Ok(())
+        })),
+    );
+    let from = Hooked::new(&lab.b).before("unchanged", || Err(MoveError::Lost));
+    let answer = lab.mover.carry(&key("two"), &from, &to).await;
+    answer.unwrap_err();
+    let answer = lab.mover.give_up(&key("two"), Some(&from), Some(&to));
+    answer.await.unwrap();
+    assert_eq!(read(&lab.a, "x"), "1");
+    assert!(open(&lab.a).kept().await.unwrap().is_empty());
+    let from = open(&lab.b);
+    lab.mover.carry(&key("three"), &from, &to).await.unwrap();
+    same(
+        &without(listing(&lab.b), &[".git"]),
+        &without(listing(&lab.a), &[".git"]),
+        "back",
+    );
+}
+
+#[tokio::test]
+async fn a_fetch_at_the_destination_survives_a_move_that_is_given_up() {
+    let lab = Lab::new();
+    let whole = lab.at.path().join("whole");
+    repository(&whole);
+    for n in 0..4 {
+        write(&whole, "x", format!("{n}"));
+        commit(&whole, "more");
+    }
+    repository(&lab.a);
+    write(&lab.a, "x", "1");
+    commit(&lab.a, "first");
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    let checkpoint = open(&lab.b).leave(&key("two")).await.unwrap();
+    let laptop = open(&lab.a);
+    laptop.need(&key("two"), &checkpoint).await.unwrap();
+    let url = format!("file://{}", whole.display());
+    let to = "main:refs/remotes/whole/main";
+    git(&lab.a, &["fetch", "-q", "--depth", "1", &url, to]);
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    git(&lab.a, &["fsck", "--connectivity-only"]);
+    git(&lab.a, &["log", "refs/remotes/whole/main"]);
+}
+
+#[tokio::test]
+async fn a_submodule_goes_there_and_comes_back() {
+    let lab = Lab::new();
+    let library = lab.at.path().join("library");
+    repository(&library);
+    write(&library, "lib", "1");
+    commit(&library, "library");
+    repository(&lab.a);
+    let url = library.to_str().unwrap();
+    git(&lab.a, &["submodule", "--quiet", "add", url, "sub"]);
+    commit(&lab.a, "first");
+    assert!(lab.a.join(".git/modules/sub").is_dir());
+    let mut before = listing(&lab.a);
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    same(&before, &listing(&lab.b), "there");
+    write(&lab.b, "sub/lib", "2");
+    commit(&lab.b.join("sub"), "from the box");
+    commit(&lab.b, "second");
+    let there = listing(&lab.b);
+    // Given up it is as it was, and then it arrives.
+    let from = Hooked::new(&lab.b).before("unchanged", || Err(MoveError::Lost));
+    let answer = lab.mover.carry(&key("two"), &from, &open(&lab.a)).await;
+    answer.unwrap_err();
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    before = listing(&lab.a);
+    lab.carry("three", &lab.b, &lab.a).await.unwrap();
+    same(&there, &listing(&lab.a), "back");
+    assert_ne!(before, there);
+    assert!(lab.a.join("sub/.git").is_file());
+    git(&lab.a, &["submodule", "status"]);
 }
 
 #[tokio::test]
