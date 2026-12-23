@@ -1,48 +1,64 @@
 //! Agent37 as one of a caller's clouds: [`Agent37Machines`] behind the
-//! provider-neutral [`IMachines`] port.
+//! provider-neutral [`IMachineCloud`] port.
 //!
 //! ```text
 //! MachineRequest (+ size) ─► MachineSpec
-//! create ─► Created ─► Made { proven: "agent37:<template>[#<revision>]" + image digest }
+//! submit, adopt ─► Created ─► Made { proven: "agent37:<template>[#<revision>]" + image digest }
 //! ready(proven) ─► Admission ─► Agent37Machines::ready
-//! remove ─► delete
+//! find, list ─► every instance of the workspace: Agent37 has no filter
 //! ```
 //!
 //! Agent37's backstop is idle sleep, within [`IDLE`]: a [`Lifetime::Hard`]
 //! is refused, and [`Lifetime::Unlimited`] sleeps after the longest idle
-//! time, keeping its disk; [`IMachines::ready`] wakes it.
+//! time, keeping its disk; [`crate::ports::IMachines::ready`] wakes it. A key
+//! is found through the instance's metadata alone: Agent37 forgets a deleted
+//! instance's.
 use super::{
+    api::{Instance, Status},
     failure::{AdmissionRefusal, Agent37Failure},
-    machines::{Admission, Agent37Machines, Created},
-    spec::{MachineSpec, Size, IDLE},
+    machines::{sensible, valid_instance, Admission, Agent37Machines, Created},
+    provider::USER,
+    spec::{MachineSpec, Size, IDLE, SHAPES},
+    target, Agent37Identity,
 };
 use crate::{
     domain::machines::{
-        Backstop, Disposition, Lifetime, MachineError, MachineRequest, Made, Proven, RefusalCause,
-        Refused, StopReason,
+        Backstop, Idempotency, Labels, Lifetime, Limits, MachineError, MachineKey, MachineRequest,
+        MachineSize, MachineState, Made, Need, Proven, RefusalCause, Refused, SizeOffer,
+        StopReason, KEY_LABEL,
     },
-    ports::IMachines,
+    ports::{IConnection, IMachineCloud, Seen, SocketForward, Submitted},
 };
 use async_trait::async_trait;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const PROVEN_PREFIX: &str = "agent37:";
 
-/// One Agent37 workspace's instances, of one shape, as [`IMachines`].
+/// One Agent37 workspace's instances, for [`crate::providers::CloudMachines`].
 #[derive(Clone, Debug)]
 pub struct Agent37Cloud {
     machines: Agent37Machines,
     size: Option<Size>,
+    identity: Option<Arc<Agent37Identity>>,
 }
 impl Agent37Cloud {
-    /// `machines`' instances, of Agent37's smallest shape.
+    /// `machines`' instances, of Agent37's smallest shape where a request
+    /// names none.
     pub fn new(machines: Agent37Machines) -> Self {
         Self {
             machines,
             size: None,
+            identity: None,
         }
     }
-    /// The same instances in another shape.
+    /// The same instances, connected to as `identity`, whose key was
+    /// registered with [`Agent37Machines::register`]. Without one there are
+    /// no connections.
+    pub fn with_identity(mut self, identity: Arc<Agent37Identity>) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+    /// The same instances in another shape where a request names none.
     pub fn with_size(mut self, size: Size) -> Self {
         self.size = Some(size);
         self
@@ -62,20 +78,52 @@ impl Agent37Cloud {
         };
         let spec = MachineSpec::new(request.template(), idle, request.variables().clone())
             .map_err(error)?;
-        Ok(match self.size {
+        let size = match request.size() {
+            Some(asked) => Some(size(asked)?),
+            None => self.size,
+        };
+        Ok(match size {
             Some(size) => spec.with_size(size),
             None => spec,
         })
     }
 }
 
+const MIB_PER_GB: u32 = 1024;
+
+/// Agent37's name for a shape one of [`SHAPES`] covers.
+fn size(asked: MachineSize) -> Result<Size, MachineError> {
+    let cpu = u8::try_from(asked.milli_cpus / 1000).map_err(|_| MachineError::InvalidInput)?;
+    let memory =
+        u16::try_from(asked.memory_mib / MIB_PER_GB).map_err(|_| MachineError::InvalidInput)?;
+    let disk = u16::try_from(asked.disk_gib).map_err(|_| MachineError::InvalidInput)?;
+    if !asked.milli_cpus.is_multiple_of(1000) || !asked.memory_mib.is_multiple_of(MIB_PER_GB) {
+        return Err(MachineError::InvalidInput);
+    }
+    Size::new(cpu, memory, disk).map_err(error)
+}
+
 #[async_trait]
-impl IMachines for Agent37Cloud {
-    fn backstop(&self) -> Backstop {
-        Backstop::IdleSleep {
-            shortest: *IDLE.start(),
-            longest: *IDLE.end(),
-        }
+impl IMachineCloud for Agent37Cloud {
+    fn limits(&self) -> Limits {
+        let mut limits = Limits::new(
+            Backstop::IdleSleep {
+                shortest: *IDLE.start(),
+                longest: *IDLE.end(),
+            },
+            Idempotency::Tagged,
+        );
+        limits.sizes = SHAPES
+            .iter()
+            .map(|(cpu, memory, disk)| SizeOffer {
+                milli_cpus: u32::from(*cpu) * 1000,
+                memory_mib: u32::from(*memory) * MIB_PER_GB,
+                min_disk_gib: u32::from(*disk.start()),
+                max_disk_gib: u32::from(*disk.end()),
+            })
+            .collect();
+        limits.connections = self.identity.is_some();
+        limits
     }
     async fn prepare(&self, request: &MachineRequest) -> Result<(), MachineError> {
         self.machines
@@ -83,70 +131,139 @@ impl IMachines for Agent37Cloud {
             .await
             .map_err(error)
     }
-    async fn create(&self, request: &MachineRequest, key: &str) -> Result<Made, MachineError> {
-        let created = self
+    async fn find(&self, key: &MachineKey) -> Result<Vec<Seen>, MachineError> {
+        let mut found = self.list().await?;
+        found.retain(|seen| seen.key.as_ref() == Some(key));
+        Ok(found)
+    }
+    async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
+        valid_instance(id).map_err(error)?;
+        let found = self.machines.instance(id).await.map_err(asked)?;
+        Ok(found.and_then(seen))
+    }
+    async fn list(&self) -> Result<Vec<Seen>, MachineError> {
+        let all = self.machines.instances().await.map_err(asked)?;
+        Ok(all.into_iter().filter_map(seen).collect())
+    }
+    async fn submit(
+        &self,
+        request: &MachineRequest,
+        key: &MachineKey,
+    ) -> Result<Submitted<Made>, MachineError> {
+        let submitted = self
             .machines
-            .create(&self.spec(request)?, key)
+            .submit(&self.spec(request)?, key.as_str(), request.labels())
             .await
             .map_err(error)?;
-        Ok(made(&created, request))
+        Ok(match submitted {
+            // One that makes no sense is found by its key and read again.
+            Submitted::Named(created) => {
+                made(&created, request, key).map_or(Submitted::Unknown, Submitted::Named)
+            }
+            Submitted::Unknown => Submitted::Unknown,
+        })
+    }
+    async fn adopt(
+        &self,
+        request: &MachineRequest,
+        key: &MachineKey,
+        id: &str,
+    ) -> Result<Made, MachineError> {
+        let created = self
+            .machines
+            .adopt(&self.spec(request)?, key.as_str(), id)
+            .await
+            .map_err(asked)?;
+        made(&created, request, key)
     }
     async fn ready(
         &self,
         _request: &MachineRequest,
-        machine: &str,
+        id: &str,
         proven: &Proven,
     ) -> Result<(), MachineError> {
         self.machines
-            .ready(machine, &admission(proven)?)
+            .ready(id, &admission(proven)?)
             .await
-            .map_err(error)
+            .map_err(asked)
     }
-    async fn stop(&self, machine: &str, _reason: StopReason) -> Result<(), MachineError> {
-        self.machines.stop(machine).await.map_err(error)
+    async fn stop(&self, id: &str, _reason: StopReason) -> Result<(), MachineError> {
+        self.machines.stop(id).await.map_err(asked)
     }
-    async fn remove(&self, made: &Made) -> Result<(), MachineError> {
-        made.removable()?;
-        // Another cloud's machine is never asked of this one.
-        if !made.proven().identity().starts_with(PROVEN_PREFIX) {
-            return Err(MachineError::InvalidInput);
+    async fn delete(&self, id: &str) -> Result<(), MachineError> {
+        self.machines.delete(id).await.map_err(asked)
+    }
+    async fn connect(
+        &self,
+        id: &str,
+        forward: Option<SocketForward>,
+    ) -> Result<Arc<dyn IConnection>, MachineError> {
+        let identity = self
+            .identity
+            .clone()
+            .ok_or(MachineError::NotOffered(Need::Connections))?;
+        match target::connect(self.machines.api(), identity, id, USER, forward).await {
+            Ok(connection) => Ok(connection),
+            Err(crate::Error::Timeout(_)) => Err(MachineError::Timeout),
+            Err(_) => Err(MachineError::Provider),
         }
-        self.machines.delete(made.machine()).await.map_err(error)
     }
 }
 
-/// A creation's answer. An instance that does not carry the key may be
-/// someone else's, so it is never removed; any other refused one carries
-/// the key, so it is the caller's.
-fn made(created: &Created, request: &MachineRequest) -> Made {
+/// `instance` as every cloud reports one; `None` once it is deleted.
+fn seen(instance: Instance) -> Option<Seen> {
+    let state = match instance.status {
+        Status::Running => MachineState::Running,
+        Status::Stopping => MachineState::Stopping,
+        Status::Stopped | Status::Sleeping => MachineState::Stopped,
+        Status::Failed => MachineState::Failed,
+        Status::Deleting => MachineState::Removing,
+        Status::Deleted => return None,
+        Status::Provisioning
+        | Status::Starting
+        | Status::Restarting
+        | Status::Updating
+        | Status::Waking
+        | Status::Unknown => MachineState::Starting,
+    };
+    Some(Seen {
+        key: instance
+            .tag(KEY_LABEL)
+            .and_then(|key| MachineKey::new(key).ok()),
+        labels: Labels::reported(instance.labels()),
+        state,
+        hold: None,
+        id: instance.id,
+    })
+}
+
+/// A creation's answer.
+///
+/// # Errors
+/// [`MachineError::Provider`] when what the instance says it runs makes no
+/// sense: that says nothing about the instance, unless it failed.
+fn made(
+    created: &Created,
+    request: &MachineRequest,
+    key: &MachineKey,
+) -> Result<Made, MachineError> {
     let observed = created.observed();
-    let mut refusal = created.refusal();
-    // What it reported, as a proof; one Agent37 named in a form no proof
-    // can hold is refused as unproven, under the template asked for.
     let reported = proof(
         &observed.template,
         observed.revision,
         observed.digest.clone(),
     );
-    let proven = match reported {
-        Ok(proven) => proven,
-        Err(_) => {
-            if refusal.is_none() {
-                refusal = Some(AdmissionRefusal::MissingDigest);
-            }
-            proof(request.template(), None, None)
-                .expect("a request's template is always a proof's identity")
-        }
+    let proven = match (reported, created.refusal()) {
+        (Ok(proven), _) if sensible(&observed.template) => proven,
+        (_, Some(AdmissionRefusal::Failed)) => proof(request.template(), None, None)?,
+        _ => return Err(MachineError::Provider),
     };
-    Made::new(
-        created.instance().to_owned(),
+    Ok(Made::new(
+        key.clone(),
+        created.instance(),
         proven,
-        refusal.map(refused),
-        match refusal {
-            Some(AdmissionRefusal::WrongOwner) => Disposition::Retain,
-            _ => Disposition::Remove,
-        },
-    )
+        created.refusal().map(refused),
+    ))
 }
 
 fn proof(
@@ -191,6 +308,16 @@ fn refused(cause: AdmissionRefusal) -> Refused {
         AdmissionRefusal::Failed => (RefusalCause::Failed, "failed"),
     };
     Refused { cause, detail }
+}
+
+/// A failure of an operation on an instance Agent37 named. Agent37 refusing a
+/// request as malformed says nothing about the requests before it, so it is
+/// not the caller's invalid input.
+fn asked(failure: Agent37Failure) -> MachineError {
+    match failure {
+        Agent37Failure::InvalidInput => MachineError::Provider,
+        failure => error(failure),
+    }
 }
 
 fn error(failure: Agent37Failure) -> MachineError {

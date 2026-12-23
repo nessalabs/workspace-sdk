@@ -63,6 +63,13 @@ pub(super) struct Instance {
     pub metadata: Option<BTreeMap<String, serde_json::Value>>,
 }
 impl Instance {
+    /// Its metadata, except values that are not strings.
+    pub fn labels(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.metadata
+            .iter()
+            .flatten()
+            .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+    }
     /// A metadata value this SDK wrote, if it is a string.
     pub fn tag(&self, name: &str) -> Option<&str> {
         self.metadata.as_ref()?.get(name)?.as_str()
@@ -72,6 +79,10 @@ impl Instance {
 #[derive(Deserialize)]
 struct List<T> {
     data: Vec<T>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<serde_json::Value>,
 }
 
 /// What `POST /v1/instances` is sent.
@@ -230,10 +241,15 @@ impl Api {
         })
     }
 
+    /// Every instance. Agent37 documents no pages; an answer that says there
+    /// is more is refused, because a short list would lose instances.
     pub async fn instances(&self) -> Result<Vec<Instance>, Refusal> {
         let list: List<Instance> = self
             .send(self.request(reqwest::Method::GET, "instances"))
             .await?;
+        if list.has_more || list.next_cursor.is_some() {
+            return Err(Refusal::Unknown);
+        }
         Ok(list.data)
     }
     pub async fn instance(&self, id: &str) -> Result<Instance, Refusal> {

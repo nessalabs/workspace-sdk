@@ -2,12 +2,12 @@
 mod backend_capabilities;
 mod i_backend;
 mod i_connection;
+mod i_machine_cloud;
 mod i_machines;
-#[cfg(test)]
-pub(crate) mod i_machines_contract;
 mod i_provider;
 #[cfg(feature = "portability")]
 mod i_recovery_repository;
+mod i_retired_keys;
 #[cfg(feature = "portability")]
 mod i_workflow_lease;
 #[cfg(feature = "portability")]
@@ -26,10 +26,12 @@ pub use i_connection::{
     IConnectionProcess, ProcessEnd, ProcessExit, RunOutput, SocketForward, MAX_RUN_OUTPUT,
     MAX_SOCKET_PATH, MAX_STDERR,
 };
-pub use i_machines::{ICreationSite, IMachines, Idempotency, Submitted};
+pub use i_machine_cloud::{IMachineCloud, Seen};
+pub use i_machines::{ICreationSite, IMachines, Submitted};
 pub use i_provider::IProvider;
 #[cfg(feature = "portability")]
 pub use i_recovery_repository::IRecoveryRepository;
+pub use i_retired_keys::IRetiredKeys;
 #[cfg(feature = "portability")]
 pub use i_workflow_lease::IWorkflowLease;
 #[cfg(feature = "portability")]

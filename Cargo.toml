@@ -22,7 +22,8 @@ container = []
 # backend operations. Shipped supervisors are built with it so they serve
 # clients built with or without it.
 portability = ["dep:ignore", "dep:flate2"]
-# In-memory state repository for tests; never for production callers.
+# In-memory state, a stand-in cloud, and the tests every machine cloud's
+# adapter passes; never for production callers.
 testing = []
 
 [dependencies]

@@ -55,6 +55,118 @@ const cases = [
     'phase = "Captured" /\\ source = "Stopped"',
     'phase = "Captured"',
   ],
+  [
+    "machine-key",
+    "label-after-creation",
+    "AlwaysFindable",
+    "labelled' = labelled \\cup {made + 1}",
+    "labelled' = labelled",
+  ],
+  [
+    "machine-key",
+    "ask-without-looking",
+    "NoSecondOverAKnownOne",
+    'phase = "Finding" /\\ Keyed = {}',
+    'phase = "Finding"',
+  ],
+  [
+    "machine-key",
+    "choose-among-several",
+    "NeverChosen",
+    'phase = "Finding" /\\ Cardinality(Keyed) = 1',
+    'phase = "Finding" /\\ Cardinality(Keyed) >= 1',
+  ],
+  [
+    "machine-key",
+    "delete-before-retiring",
+    "RemovedStaysRemoved",
+    "/\\ retired /\\ Keyed # {}",
+    "/\\ Keyed # {}",
+  ],
+  [
+    "machine-key",
+    "use-without-reading-again",
+    "RemovedStaysRemoved",
+    'phase = "Named" /\\ ~retired /\\ using',
+    'phase = "Named" /\\ using',
+  ],
+  [
+    "machine-key",
+    "delete-what-is-not-keyed",
+    "OthersUntouched",
+    "live' = live \\ Keyed",
+    "live' = {}",
+  ],
+  [
+    "machine-key",
+    "sweep-only-once",
+    "RetiredIsSwept",
+    "/\\ retired /\\ Keyed # {}",
+    "/\\ retired /\\ ~removed /\\ Keyed # {}",
+  ],
+  [
+    "machine-move",
+    "wake-a-held-source",
+    "NeverBoth",
+    'IF source = "Stopped" /\\ ~held THEN',
+    'IF source = "Stopped" THEN',
+  ],
+  [
+    "machine-move",
+    "wake-a-destination-that-was-not-released",
+    "NewWorkIsKept",
+    'IF destination = "Stopped" /\\ ~kept THEN',
+    'IF destination = "Stopped" THEN',
+  ],
+  [
+    "machine-move",
+    "wake-the-destination-before-deciding",
+    "NeverBoth",
+    '/\\ request = "WakeDestination" => settled = "Moved"\n',
+    "/\\ TRUE\n",
+  ],
+  [
+    "machine-move",
+    "capture-while-running",
+    "NothingLeftBehind",
+    "/\\ source' = \"Stopped\" /\\ held' = TRUE\n",
+    "/\\ source' = source /\\ held' = TRUE\n",
+  ],
+  [
+    "machine-move",
+    "forget-an-ended-arrival",
+    "NewWorkIsKept",
+    '/\\ "Destination" \\notin ended',
+    "",
+  ],
+  [
+    "machine-move",
+    "forget-an-ended-departure",
+    "NeverStuck",
+    '/\\ "Source" \\notin ended',
+    "",
+  ],
+  [
+    "machine-move",
+    "decide-twice",
+    "NeverBoth",
+    "/\\ settled = \"Open\" /\\ settled' = \"Returned\"",
+    "/\\ settled' = \"Returned\"",
+  ],
+  [
+    "machine-move",
+    "remove-an-unsettled-source",
+    "SomewhereToGo",
+    "/\\ settled = \"Moved\" /\\ source' = \"Removed\"",
+    "/\\ source' = \"Removed\"",
+  ],
+  [
+    "machine-move",
+    "remove-an-unsettled-destination",
+    "SomewhereToGo",
+    "/\\ settled = \"Returned\" /\\ destination' = \"Removed\"",
+    "/\\ destination' = \"Removed\"",
+  ],
 ];
 export const probes = cases.map(([document, name, rule, before, after]) => ({
   document,
@@ -63,6 +175,7 @@ export const probes = cases.map(([document, name, rule, before, after]) => ({
   mutate(spec) {
     if (spec.split(before).length !== 2)
       throw new Error("Mutation target must match exactly once");
-    return spec.replace(before, after);
+    // As a function, so a `$` in a replacement is never read as a pattern.
+    return spec.replace(before, () => after);
   },
 }));

@@ -74,7 +74,8 @@ terminals, read and write files, and open ports. Everything else is opt-in.
 | `portability` | no | Checkpoints, file sync, handoff between machines, and recovery. |
 | `container` | no | Docker and Podman containers. |
 | `space` | no | Attaching to an existing SPACE sandbox. |
-| `testing` | no | An in-memory store for tests. |
+| `agent37` | no | Agent37 Cloud instances. |
+| `testing` | no | In-memory stores, a stand-in cloud, and the tests every machine cloud passes. |
 
 Build the supervisor you deploy with `portability`, so it works with apps built
 with or without it.

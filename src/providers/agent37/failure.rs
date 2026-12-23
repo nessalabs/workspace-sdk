@@ -24,8 +24,8 @@ pub enum Agent37Failure {
     #[error("provisioning uncertain")]
     ProvisioningUncertain,
     /// More than one instance carries the creation key, so which is meant
-    /// cannot be told. Asking again does not settle it: the owner deletes
-    /// the extra one.
+    /// cannot be told. Asking again does not settle it. Either may hold
+    /// work: what to do is said at [`crate::ports::IMachines`].
     #[error("ambiguous: more than one instance carries the key")]
     Ambiguous,
     /// The instance did not become ready within the budget.

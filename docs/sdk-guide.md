@@ -77,6 +77,38 @@ Build a `CreateRequest` with `CreateRequest::new` or `with_options` and then set
 
 `MemoryStateRepository` is only built with the `testing` feature: it forgets every record on drop, so a restarted caller would create a second target.
 
+### Machines on any cloud
+
+`IMachines` gets a machine from any cloud and gives it back. It is not the `Machines` above: that one keeps workspaces' machines awake while they are used, and this one works before there is a workspace, on nothing but a key.
+
+Make a `MachineKey`, save it, then call `create`; after a lost answer, call `create` again with the same key and request. Save the `MachineRef` and `Proven` it answers and pass them to `ready` before each use. To give a machine up, call `remove` until it answers anything but `Pending`: the key is retired first, so a retry that is still running cannot bring the machine back.
+
+```rust,ignore
+let cloud = BoatCloud::new(boat_machines, "agents", "small")?;
+let machines = CloudMachines::builder(cloud, retired_keys).build()?;
+let request = MachineRequest::builder("bsh_base", Lifetime::Unlimited)
+    .labels(labels)
+    .build()?;
+let key = MachineKey::new("box-17-a")?; // saved before the next line
+let made = machines.create(&request, &key).await?;
+match made.refusal().map(|refused| refused.cause) {
+    // Save the machine and its proof; from now on call `ready`, not `create`.
+    None => machines.ready(&request, made.machine(), made.proven()).await?,
+    // It passes after a stop: call `create` again.
+    Some(RefusalCause::Pending) => machines.stop(made.machine(), StopReason::NotAdmitted).await?,
+    // Every answer for this key was a refusal, so nothing was done on it yet.
+    Some(_) => while machines.remove(made.machine()).await? == Removal::Pending {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    },
+}
+```
+
+Never use a refused machine, and never remove a key you saved a machine for that was not refused, without asking a person, whatever error or refusal you got. `create` judges a machine by the account as it is now, so one that was used for weeks can be refused after someone edited its environment, and its disk still holds the work.
+
+Read `limits()` to choose a cloud: a request it cannot meet is refused with `NotOffered` before the cloud is asked. When an operation fails, `MachineError::applied()` answers `No` only when nothing changed. `ProvisioningUncertain`, `Timeout`, `Provider` and `Records` are worth asking again after; `Ambiguous` and `KeyRetired` are not (the documentation of `IMachines` says when a machine may be removed); the others need something fixed first, such as the credential, the balance or the request. Boat answers a refused credential as `Provider`, so stop asking after a few of those. The application supplies `IRetiredKeys`, a durable record of the keys it gave up. It also decides when a machine starts, stops and is given up, and removes the machines `list` reports as retired. The rules and their checks are in [Get a machine once and find it again](state/machine-key.md).
+
+A new cloud implements `IMachineCloud` and runs `machines_contract!` against a stand-in for its service. `testing::StandInCloud` is a whole cloud in memory for an application's own tests.
+
 Use `CommandSpec::new(program).args(...)`. A shell is used only if you explicitly choose `sh`, `bash`, or another shell as the program. Working directories and file API paths are workspace-relative and validated; arbitrary program execution remains as powerful as the chosen target's permissions.
 
 `exec` waits for a bounded managed command and returns exit code, timeout and truncation flags. Use `start` for detached work. For retries after a lost response, call `start_with` using the same `RunId` and exactly the same request. Reusing an ID with different command, credentials or output retention settings is a conflict.

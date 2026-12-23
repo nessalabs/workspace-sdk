@@ -23,16 +23,14 @@ use super::{
     spec::MachineSpec,
 };
 use crate::{
-    domain::machines::Rest,
-    ports::{ICreationSite, Idempotency, Submitted},
+    domain::machines::{Idempotency, Labels, Proven, Rest, KEY_LABEL},
+    ports::{ICreationSite, Submitted},
     providers::{find_or_create, CreationFailure, CreationOrigin},
 };
 use async_trait::async_trait;
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 use tokio::time::Instant;
 
-/// The metadata name an instance's creation key is kept under.
-pub(super) const KEY_TAG: &str = "workspace_sdk_key";
 /// How often a wait reads the instance again.
 const POLL: Duration = Duration::from_secs(2);
 /// How long making a machine ready may take by default.
@@ -119,7 +117,8 @@ impl Created {
         &self.observed
     }
     /// Why it is not admitted, if it is not. A refused instance is never
-    /// used; it is named so the caller can record it and delete it.
+    /// used; it is named so the caller can record it. Whether it may be deleted
+    /// is said at [`crate::ports::IMachines`].
     pub fn refusal(&self) -> Option<AdmissionRefusal> {
         self.refusal
     }
@@ -188,8 +187,9 @@ impl Agent37Machines {
     /// every attempt for one machine and never reused for another.
     ///
     /// An instance found or made that is not what `spec` asks for is
-    /// answered with [`Created::refusal`] set, so the caller can record it
-    /// and delete it: it carries the key, so it is the caller's.
+    /// answered with [`Created::refusal`] set, so the caller can record it.
+    /// One found may hold work: whether it may be deleted is said at
+    /// [`crate::ports::IMachines`].
     ///
     /// # Errors
     /// [`Agent37Failure::ProvisioningUncertain`] when an instance may have
@@ -202,6 +202,7 @@ impl Agent37Machines {
         let site = Creation {
             api: &self.api,
             spec,
+            labels: &Labels::default(),
         };
         let (instance, origin) =
             find_or_create(&site, key)
@@ -221,7 +222,8 @@ impl Agent37Machines {
     ///
     /// # Errors
     /// [`Agent37Failure::AdmissionRejected`] when it no longer runs the
-    /// admitted image; [`Agent37Failure::Timeout`] past the budget;
+    /// admitted image, or does not say which it runs;
+    /// [`Agent37Failure::Provider`] when what it says makes no sense; [`Agent37Failure::Timeout`] past the budget;
     /// [`Agent37Failure::Missing`] for an instance that is gone.
     pub async fn ready(&self, instance: &str, admitted: &Admission) -> Result<(), Agent37Failure> {
         valid_instance(instance)?;
@@ -243,13 +245,7 @@ impl Agent37Machines {
             // A read that fails is tried again until the deadline: it
             // changes nothing.
             if let Some(found) = self.read(instance).await? {
-                if found.template != admitted.template
-                    || found.image_digest.as_deref() != Some(admitted.digest.as_str())
-                {
-                    return Err(Agent37Failure::AdmissionRejected(
-                        AdmissionRefusal::ImageChanged,
-                    ));
-                }
+                still_runs(&found, admitted)?;
                 match found.status {
                     Status::Running => return Ok(()),
                     status if status.gone() => {
@@ -366,10 +362,68 @@ impl Agent37Machines {
     }
 }
 
+/// What [`super::Agent37Cloud`] does for the SDK's own rules about keys:
+/// single requests, with nothing looked for first.
+impl Agent37Machines {
+    pub(super) fn api(&self) -> &Api {
+        &self.api
+    }
+    /// Ask for one instance carrying `key` and `labels`.
+    pub(super) async fn submit(
+        &self,
+        spec: &MachineSpec,
+        key: &str,
+        labels: &Labels,
+    ) -> Result<Submitted<Created>, Agent37Failure> {
+        valid_key(key)?;
+        let site = Creation {
+            api: &self.api,
+            spec,
+            labels,
+        };
+        let Submitted::Named(instance) = site.submit(key).await? else {
+            return Ok(Submitted::Unknown);
+        };
+        match judged(instance, spec, key, true) {
+            Ok(created) => Ok(Submitted::Named(created)),
+            // Named, and still being made: looked for again by its key.
+            Err(Agent37Failure::ProvisioningUncertain) => Ok(Submitted::Unknown),
+            Err(failure) => Err(failure),
+        }
+    }
+    /// Judge `instance`, found carrying `key`, as [`Self::create`] does.
+    pub(super) async fn adopt(
+        &self,
+        spec: &MachineSpec,
+        key: &str,
+        instance: &str,
+    ) -> Result<Created, Agent37Failure> {
+        valid_instance(instance)?;
+        judged(self.api.instance(instance).await?, spec, key, false)
+    }
+    /// Every instance of the workspace.
+    pub(super) async fn instances(&self) -> Result<Vec<Instance>, Agent37Failure> {
+        Ok(self.api.instances().await?)
+    }
+    /// `instance`, or `None` when it is not one of the workspace's.
+    pub(super) async fn instance(
+        &self,
+        instance: &str,
+    ) -> Result<Option<Instance>, Agent37Failure> {
+        valid_instance(instance)?;
+        match self.api.instance(instance).await {
+            Ok(found) => Ok(Some(found)),
+            Err(refusal) if refusal.status() == Some(404) => Ok(None),
+            Err(refusal) => Err(refusal.into()),
+        }
+    }
+}
+
 /// Making one instance from a spec, for the SDK's creation algorithm.
 struct Creation<'a> {
     api: &'a Api,
     spec: &'a MachineSpec,
+    labels: &'a Labels,
 }
 #[async_trait]
 impl ICreationSite for Creation<'_> {
@@ -385,7 +439,7 @@ impl ICreationSite for Creation<'_> {
             .instances()
             .await?
             .into_iter()
-            .filter(|instance| instance.tag(KEY_TAG) == Some(key))
+            .filter(|instance| instance.tag(KEY_LABEL) == Some(key))
             .filter(|instance| !matches!(instance.status, Status::Deleting | Status::Deleted))
             .collect())
     }
@@ -401,7 +455,7 @@ impl ICreationSite for Creation<'_> {
             name: &name,
             region: spec.region,
             resources: spec.size,
-            metadata: BTreeMap::from([(KEY_TAG, key)]),
+            metadata: self.labels.iter().chain([(KEY_LABEL, key)]).collect(),
             env: &spec.variables,
             auto_sleep: true,
             idle_timeout_seconds: spec.idle.as_secs(),
@@ -415,6 +469,35 @@ impl ICreationSite for Creation<'_> {
     }
 }
 
+/// Whether a template or digest Agent37 named has the form a [`Proven`] holds.
+pub(super) fn sensible(named: &str) -> bool {
+    Proven::new(named.into(), None).is_ok()
+}
+
+/// `found` still runs what it was admitted under.
+///
+/// # Errors
+/// [`Agent37Failure::AdmissionRejected`] when it runs something else or does
+/// not say, unless it failed; [`Agent37Failure::Provider`] for a template or
+/// digest that makes no sense.
+fn still_runs(found: &Instance, admitted: &Admission) -> Result<(), Agent37Failure> {
+    if found.status.gone() {
+        return Ok(());
+    }
+    let refused = |cause| Err(Agent37Failure::AdmissionRejected(cause));
+    if found.template != admitted.template {
+        return match sensible(&found.template) {
+            true => refused(AdmissionRefusal::ImageChanged),
+            false => Err(Agent37Failure::Provider),
+        };
+    }
+    match found.image_digest.as_deref() {
+        Some(digest) if digest == admitted.digest => Ok(()),
+        None | Some("") => refused(AdmissionRefusal::MissingDigest),
+        Some(digest) if !sensible(digest) => Err(Agent37Failure::Provider),
+        Some(_) => refused(AdmissionRefusal::ImageChanged),
+    }
+}
 /// `instance` as a creation's answer: admitted, or refused with why.
 fn judged(
     instance: Instance,
@@ -443,7 +526,7 @@ fn judged(
 /// asks for.
 fn admit(instance: &Instance, spec: &MachineSpec, key: &str) -> Result<Admission, Agent37Failure> {
     let refused = |cause| Err(Agent37Failure::AdmissionRejected(cause));
-    if instance.tag(KEY_TAG) != Some(key) {
+    if instance.tag(KEY_LABEL) != Some(key) {
         return refused(AdmissionRefusal::WrongOwner);
     }
     if instance.status.gone() {

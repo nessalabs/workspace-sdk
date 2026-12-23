@@ -1,14 +1,21 @@
 use super::*;
-use crate::providers::agent37::{ApiKey, Size};
+use crate::{
+    providers::agent37::{ApiKey, Size},
+    testing::http_trouble::{layer, HttpTrouble},
+};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
+    middleware::from_fn_with_state,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 pub(in crate::providers::agent37) const TEMPLATE: &str = "nessa-runtime@3";
 pub(in crate::providers::agent37) const DIGEST: &str = "sha256:abc";
@@ -35,13 +42,19 @@ pub(in crate::providers::agent37) struct Fake {
     calls: Vec<String>,
     on_create: Option<OnCreate>,
     next: u32,
+    /// The body each instance was made from.
+    pub(in crate::providers::agent37) made_from: BTreeMap<String, Value>,
+    pub(in crate::providers::agent37) dialed: Vec<String>,
+    pub(in crate::providers::agent37) refuses_deletion: bool,
+    /// What a list answers beside the instances.
+    pub(in crate::providers::agent37) more: Value,
 }
 pub(in crate::providers::agent37) type Shared = Arc<Mutex<Fake>>;
 
-fn instance(id: &str, status: &str, key: Option<&str>) -> Value {
+pub(in crate::providers::agent37) fn instance(id: &str, status: &str, key: Option<&str>) -> Value {
     json!({
         "id": id, "status": status, "template": TEMPLATE, "template_revision": 3,
-        "image_digest": DIGEST, "metadata": key.map(|key| json!({ KEY_TAG: key })),
+        "image_digest": DIGEST, "metadata": key.map(|key| json!({ KEY_LABEL: key })),
     })
 }
 
@@ -56,7 +69,11 @@ fn not_found() -> Response {
 async fn list(State(fake): State<Shared>) -> Json<Value> {
     let mut fake = fake.lock().unwrap();
     fake.calls.push("list".into());
-    Json(json!({ "data": fake.instances }))
+    let mut answer = json!({ "data": fake.instances });
+    if let Value::Object(more) = fake.more.clone() {
+        answer.as_object_mut().unwrap().extend(more);
+    }
+    Json(answer)
 }
 async fn create(State(fake): State<Shared>, Json(body): Json<Value>) -> Response {
     let mut fake = fake.lock().unwrap();
@@ -67,13 +84,15 @@ async fn create(State(fake): State<Shared>, Json(body): Json<Value>) -> Response
     }
     fake.next += 1;
     let id = format!("inst{:06}", fake.next);
-    let mut made = instance(&id, "running", body["metadata"][KEY_TAG].as_str());
+    let mut made = instance(&id, "running", None);
+    made["metadata"] = body["metadata"].clone();
     if on == OnCreate::OtherTemplate {
         made["template"] = json!("agent37-base");
     }
     assert_eq!(body["template"], TEMPLATE);
     assert_eq!(body["auto_sleep"], true);
     fake.instances.push(made.clone());
+    fake.made_from.insert(id, body);
     if on == OnCreate::LoseAnswer {
         return (StatusCode::GATEWAY_TIMEOUT, "").into_response();
     }
@@ -90,6 +109,10 @@ async fn one(State(fake): State<Shared>, Path(id): Path<String>) -> Response {
 async fn delete(State(fake): State<Shared>, Path(id): Path<String>) -> Response {
     let mut fake = fake.lock().unwrap();
     fake.calls.push(format!("delete {id}"));
+    if fake.refuses_deletion {
+        let error = json!({"error": {"code": "invalid_request", "message": "no"}});
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
     let before = fake.instances.len();
     fake.instances.retain(|i| i["id"] != id.as_str());
     if fake.instances.len() == before {
@@ -121,9 +144,17 @@ async fn template(Path(name): Path<String>) -> Response {
     }
 }
 
+/// A tunnel with no SSH server behind it: the connection fails after this.
+async fn tunnel(State(fake): State<Shared>, Path(id): Path<String>) -> StatusCode {
+    fake.lock().unwrap().dialed.push(id);
+    StatusCode::BAD_GATEWAY
+}
+
 pub(in crate::providers::agent37) struct Server {
     pub(in crate::providers::agent37) fake: Shared,
     pub(in crate::providers::agent37) machines: Agent37Machines,
+    pub(in crate::providers::agent37) trouble: Arc<HttpTrouble>,
+    pub(in crate::providers::agent37) identity: Arc<Agent37Identity>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Server {
@@ -134,17 +165,22 @@ impl Drop for Server {
 impl Server {
     pub(in crate::providers::agent37) async fn start() -> Self {
         let fake = Shared::default();
+        let trouble = Arc::new(HttpTrouble::default());
         let router = Router::new()
             .route("/v1/instances", get(list).post(create))
             .route("/v1/instances/{id}", get(one).delete(delete))
             .route("/v1/instances/{id}/{action}", post(action))
             .route("/v1/templates/{name}", get(template))
+            .route("/tunnel/{id}", get(tunnel))
+            .layer(from_fn_with_state(trouble.clone(), layer))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let config = Agent37Config::new(ApiKey::new("sk_live_fixture").unwrap())
-            .with_api_base(&base)
+            .with_api_base(&format!("http://{address}/v1"))
+            .unwrap()
+            .with_tunnel(&format!("ws://{address}/tunnel/{{id}}"))
             .unwrap();
         let machines = Agent37Machines::new(config)
             .unwrap()
@@ -152,6 +188,8 @@ impl Server {
         Self {
             fake,
             machines,
+            trouble,
+            identity: Arc::new(Agent37Identity::generate("fixture").await.unwrap()),
             task,
         }
     }
@@ -161,12 +199,12 @@ impl Server {
     fn calls(&self) -> Vec<String> {
         std::mem::take(&mut self.fake.lock().unwrap().calls)
     }
-    fn set(&self, id: &str, field: &str, value: Value) {
+    pub(in crate::providers::agent37) fn set(&self, id: &str, field: &str, value: Value) {
         let mut fake = self.fake.lock().unwrap();
         let found = fake.instances.iter_mut().find(|i| i["id"] == id).unwrap();
         found[field] = value;
     }
-    fn add(&self, value: Value) {
+    pub(in crate::providers::agent37) fn add(&self, value: Value) {
         self.fake.lock().unwrap().instances.push(value);
     }
 }

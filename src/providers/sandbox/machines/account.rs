@@ -8,7 +8,8 @@ use super::{
 use crate::domain::machines::Rest;
 use sandbox_client::{
     wait_until_ready_with, Api, CreateSandboxEnvironmentRequest, HostPortRequest, ResumeRequest,
-    SandboxInfoResponse, SandboxState, UpdateSandboxEnvironmentRequest, WaitOptions,
+    Sandbox, SandboxInfoResponse, SandboxState, SandboxesQuery, UpdateSandboxEnvironmentRequest,
+    WaitOptions,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -16,6 +17,10 @@ use tokio::time::Instant;
 /// The only billing scope the admission checks accept: a VM in any other
 /// scope has a team and shared access, so its receipt is always refused.
 const PERSONAL: &str = "personal";
+
+/// VMs read per page, and the most pages: 20,000 VMs.
+const PAGE: u32 = 200;
+const MAX_PAGES: usize = 100;
 
 /// Whether a refused new VM may be deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +211,10 @@ impl BoatMachines {
         if !spec.image().starts_with("bsh_") {
             api.get_named_snapshot(spec.image())
                 .await
-                .map_err(|_| MachineFailure::Missing)?;
+                .map_err(|error| match error {
+                    sandbox_client::Error::Api { status: 404, .. } => MachineFailure::Missing,
+                    _ => MachineFailure::Provider,
+                })?;
         }
         let mut environments = api
             .environments()
@@ -539,6 +547,85 @@ impl BoatMachines {
         });
         removed.map_err(|_| MachineFailure::Provider)?;
         Err(MachineFailure::CleanupUncertain)
+    }
+}
+
+/// What [`super::BoatCloud`] does for the SDK's own rules about keys: single
+/// steps, with nothing looked for first.
+impl BoatMachines {
+    /// Judge `vm`, which an earlier creation made from `spec`.
+    pub(super) async fn adopt(
+        &self,
+        spec: &MachineSpec,
+        vm: &str,
+    ) -> Result<Created, MachineFailure> {
+        tokio::time::timeout_at(self.deadline()?, admission::adopt(&self.boat, spec, vm))
+            .await
+            .map_err(|_| MachineFailure::Provider)?
+    }
+    /// `vm`, or `None` when Boat does not know it.
+    pub(super) async fn vm(&self, vm: &str) -> Result<Option<Sandbox>, MachineFailure> {
+        if !admission::vm_id(vm) {
+            return Err(MachineFailure::InvalidInput);
+        }
+        match self.boat.api.get(vm).await {
+            Ok(found) if found.sandbox.id == vm => Ok(Some(found.sandbox)),
+            Err(sandbox_client::Error::Api { status: 404, .. }) => Ok(None),
+            Err(sandbox_client::Error::InvalidSandboxId(_)) => Err(MachineFailure::InvalidInput),
+            Ok(_) | Err(_) => Err(MachineFailure::Provider),
+        }
+    }
+    /// Every VM of the account, or only those carrying `label`, given as
+    /// `name=value`. A list longer than [`MAX_PAGES`] is an error, never cut
+    /// short.
+    pub(super) async fn vms(&self, label: Option<String>) -> Result<Vec<Sandbox>, MachineFailure> {
+        let mut query = SandboxesQuery {
+            limit: Some(PAGE),
+            label,
+            ..Default::default()
+        };
+        let mut all = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let page = self
+                .boat
+                .api
+                .sandboxes(Some(&query))
+                .await
+                .map_err(|_| MachineFailure::Provider)?;
+            let read = page.sandboxes.len();
+            all.extend(page.sandboxes);
+            query.cursor = match page.page_info {
+                Some(info) if info.has_more => {
+                    Some(info.next_cursor.ok_or(MachineFailure::Provider)?)
+                }
+                Some(_) => return Ok(all),
+                // An answer that does not say whether there is more is the
+                // whole list only when it did not fill its page.
+                None if read < PAGE as usize => return Ok(all),
+                None => return Err(MachineFailure::Provider),
+            };
+        }
+        Err(MachineFailure::Provider)
+    }
+    /// Ask Boat to delete `vm`. Its acceptance is not the end of it:
+    /// [`Self::vm`] tells.
+    pub(super) async fn delete(&self, vm: &str) -> Result<(), MachineFailure> {
+        if !admission::vm_id(vm) {
+            return Err(MachineFailure::InvalidInput);
+        }
+        self.boat
+            .record(MachineEvent::DeletionRequested { vm: vm.into() });
+        let deleted = match self.boat.api.delete_sandbox(vm).await {
+            Ok(_) => Ok(false),
+            Err(sandbox_client::Error::Api { status: 404, .. }) => Ok(true),
+            Err(_) => Err(MachineFailure::Provider),
+        };
+        self.boat.record(MachineEvent::DeletionAnswered {
+            vm: vm.into(),
+            gone: deleted == Ok(true),
+            failure: deleted.as_ref().err().map(MachineFailure::kind),
+        });
+        deleted.map(drop)
     }
 }
 

@@ -14,7 +14,8 @@ preparation and `Machines`. Optional features add the rest:
 | `portability` | no | Workspace portability: checkpoints (`checkpoint` engine), `SyncService` sync and handoff, `RecoveryService`, Git worktree helpers (`git`), `DirectoryObserver` and the `FileBrowsing` (`list_directory`, `read_versioned_file`, `publish_file`) and `TreeTransfers` (`export_tree`, `import_tree`, `remove_transfer`) backend capabilities with their supervisor operations. |
 | `container` | no | The Docker/Podman-compatible `ContainerProvider`. |
 | `space` | no | The SPACE attachment provider (`SpaceProvider`). |
-| `testing` | no | `MemoryStateRepository`, for tests only. |
+| `agent37` | no | Agent37 Cloud (`Agent37Machines`, `Agent37Cloud`, `Agent37Provider`). |
+| `testing` | no | For tests only: `MemoryStateRepository`, and `testing` with `StandInCloud`, `MemoryRetiredKeys` and the `machines_contract!` tests. |
 
 Two things do not depend on features. The state file: the synchronization
 records and the checkpoint values they refer to (`src/domain/synchronization/`,
@@ -32,18 +33,33 @@ supervisor with `portability`.
 | --- | --- | --- |
 | Workspace domain | `src/domain/workspace/` | Identity, descriptors, resources, paths, file/port commands, and deletion observations. |
 | Execution domain | `src/domain/execution/` | Run identity, commands, transient input, state, and output values. |
+| Machines domain | `src/domain/machines.rs`, `src/domain/machines/` | A caller's machines on any cloud: keys, requests, limits, proofs and states. |
 | Synchronization domain | `src/domain/synchronization/` | Typed session and handoff progress records. |
 | Application | `src/application/` | Open/reconnect, managed-run handles, sync, and handoff use cases. |
 | Core interfaces | `src/ports/` | `IProvider`, `IBackend` with its capability traits (`ManagedRuns`, `Terminals`, `PrivateState`, `Ports`, `Lifecycle`, `Deletion`, `Connections`, `FileBrowsing`, `TreeTransfers`), and persistence/lease contracts. |
 | Checkpoint context | `src/checkpoint/{domain,ports,infrastructure}/` | Immutable file artifacts, reconciliation, apply recovery, and native tree transport. |
 | Runtime preparation context | `src/runtime/` | Typed requirements, recipes, auth progress, services, and injected host/credential/store interfaces. |
 | Provider infrastructure | `src/providers/` | Native HTTP, SSH, local process, and container-engine adapters. |
+| Machine rules | `src/providers/cloud_machines.rs`, `src/providers/creation.rs` | `CloudMachines`: the one implementation of `IMachines`, over any cloud's `IMachineCloud`. |
 | Target supervisor | `src/supervisor/`, `src/bin/workspace-supervisor.rs` | Native process/file operations behind a typed versioned protocol. |
 | Persistence infrastructure | `src/infrastructure/` | Atomic file and in-memory implementations of repository interfaces. |
 
 The [domain model guide](domain-model.md) explains which objects carry identity, which are values, and which are observations. Related concepts share a file within a context; `RunId`, `RunRef`, and `RunState` belong together rather than becoming unrelated files in a flat folder.
 
 Application services depend on interfaces and domain values. Concrete providers implement the interfaces. `IBackend` holds only what every backend does; each optional operation group is a capability trait it hands out through an accessor returning `Option`, and the `Capabilities` flags are derived from those accessors, so a flag cannot disagree with what the backend does. A plain `Workspace` keeps its backend private, so only `OwnedWorkspace` reaches `Lifecycle` and `Deletion`, and providers never offer them for an attached target. Provider-specific options and reconnect locators are encoded from named structs only at the adapter registry boundary. Known supervisor operations and workflow records remain typed structs/enums throughout the implementation; JSON is their transport or persistence encoding.
+
+`IMachines` is separate from workspaces. An application asks it for a machine and may then attach a workspace to it, or connect to it directly. Two ports keep the rules in one place: a cloud adapter implements `IMachineCloud`, which reports and changes one machine by its id, and `CloudMachines` turns any of them into `IMachines`, which works by the caller's key. An adapter therefore cannot get a key rule wrong, and `limits()` is the one place that says what a cloud can do.
+
+```mermaid
+flowchart LR
+    App[Application: when, budget, network rules] --> Port[IMachines]
+    Port --> Rules[CloudMachines: key rules]
+    Rules --> Retired[IRetiredKeys: the application's store]
+    Rules --> Cloud[IMachineCloud]
+    Cloud --> Boat[BoatCloud]
+    Cloud --> Agent37[Agent37Cloud]
+    Cloud --> StandIn[StandInCloud, tests only]
+```
 
 ## Why there is a supervisor
 
