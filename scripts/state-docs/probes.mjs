@@ -207,7 +207,7 @@ const cases = [
     "wake-at-every-look",
     "OneWake",
     'seen.standing = "Stopped" /\\ ~woke',
-    'seen.standing = "Stopped" /\\ (~woke \\/ asked = 1)',
+    'seen.standing = "Stopped" /\\ wakes < 2',
   ],
 ];
 export const probes = cases.map(([document, name, rule, before, after]) => ({

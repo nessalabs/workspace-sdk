@@ -26,6 +26,8 @@ const NO_INSTANCE: &str = "InvalidInstanceID.NotFound";
 /// An instance as EC2 describes it.
 #[derive(Clone)]
 pub(super) struct Instance {
+    /// Why EC2 last changed its state, such as `Client.InternalError`.
+    pub reason: Option<String>,
     pub id: String,
     pub state: String,
     /// The id of the image it was made from.
@@ -104,9 +106,7 @@ pub(super) struct Api {
 }
 impl Api {
     pub fn new(config: Ec2Config) -> Result<Self, MachineError> {
-        let mut endpoint = Url::parse(&config.endpoint).map_err(|_| MachineError::InvalidInput)?;
-        endpoint.set_path("/");
-        endpoint.set_query(None);
+        let endpoint = Url::parse(&config.endpoint).map_err(|_| MachineError::InvalidInput)?;
         let host = endpoint.host_str().ok_or(MachineError::InvalidInput)?;
         let host = match endpoint.port() {
             Some(port) => format!("{host}:{port}"),
@@ -327,6 +327,7 @@ fn instance(node: Node<'_, '_>) -> Option<Instance> {
         id: text(node, "instanceId")?,
         state: text(child(node, "instanceState")?, "name")?,
         image: text(node, "imageId")?,
+        reason: child(node, "stateReason").and_then(|reason| text(reason, "code")),
         tags: tags(node),
     })
 }

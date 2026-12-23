@@ -42,7 +42,7 @@ use crate::{
     providers::{
         exports::exports,
         named_size::name_of,
-        waking::{self, IWakes},
+        waking::{self, IWakes, Standing},
     },
 };
 use async_trait::async_trait;
@@ -147,27 +147,28 @@ impl Ec2Cloud {
         }
         Ok(None)
     }
-    /// Instance `id`, unless it is deleted or being deleted.
-    async fn kept(&self, id: &str) -> Result<Instance, MachineError> {
-        self.instance(id)
-            .await?
-            .filter(|instance| state(&instance.state) != Some(MachineState::Removing))
-            .ok_or(MachineError::Missing)
-    }
-    /// Whether EC2 shows the new instance `id`, by its key and by its id.
-    async fn appeared(&self, key: &MachineKey, id: &str) -> bool {
+    /// Wait until EC2 shows the new instance `id`, by its key and by its id.
+    /// `false` when it did not in time.
+    ///
+    /// # Errors
+    /// [`MachineError::Funds`] or [`MachineError::Provider`] when EC2 gave the
+    /// launch up after it had accepted it.
+    async fn appeared(&self, key: &MachineKey, id: &str) -> Result<bool, MachineError> {
         let appears = self.0.config().appears;
         let looked = tokio::time::timeout(appears.limit, async {
             loop {
                 let found = self.0.list(Some(key.as_str())).await.unwrap_or_default();
                 let named = found.iter().any(|instance| instance.id == id);
-                if named && matches!(self.0.read(id).await, Ok(Some(_))) {
-                    return;
+                match self.0.read(id).await {
+                    Ok(Some(instance)) if state(&instance.state).is_none() => {
+                        return Err(given_up(instance.reason.as_deref()));
+                    }
+                    Ok(Some(_)) if named => return Ok(true),
+                    _ => tokio::time::sleep(appears.pause).await,
                 }
-                tokio::time::sleep(appears.pause).await;
             }
         });
-        looked.await.is_ok()
+        looked.await.unwrap_or(Ok(false))
     }
 }
 
@@ -226,13 +227,10 @@ impl IMachineCloud for Ec2Cloud {
             })
             .await;
         match created {
-            Ok(made) if self.appeared(key, &made.id).await => Ok(Submitted::Named(Made::new(
-                key.clone(),
-                made.id,
-                proven,
-                None,
-            ))),
-            Ok(_) => Ok(Submitted::Unknown),
+            Ok(made) => Ok(match self.appeared(key, &made.id).await? {
+                true => Submitted::Named(Made::new(key.clone(), made.id, proven, None)),
+                false => Submitted::Unknown,
+            }),
             Err(refusal) => ruled_out(refusal).map_or(Ok(Submitted::Unknown), Err),
         }
     }
@@ -242,12 +240,9 @@ impl IMachineCloud for Ec2Cloud {
         key: &MachineKey,
         id: &str,
     ) -> Result<Made, MachineError> {
-        let instance = self.kept(id).await?;
+        let instance = self.instance(id).await?.ok_or(MachineError::Missing)?;
         let made_from = instance.tags.get(TEMPLATE_LABEL).map(String::as_str);
-        let refused = (made_from != Some(request.template())).then_some(Refused {
-            cause: RefusalCause::WrongImage,
-            detail: "wrong_image",
-        });
+        let refused = (made_from != Some(request.template())).then_some(WRONG_IMAGE);
         let proven = proven(&instance.image).map_err(|_| MachineError::Provider)?;
         Ok(Made::new(key.clone(), id, proven, refused))
     }
@@ -273,6 +268,10 @@ impl IMachineCloud for Ec2Cloud {
     }
 }
 
+const WRONG_IMAGE: Refused = Refused {
+    cause: RefusalCause::WrongImage,
+    detail: "wrong_image",
+};
 /// One instance and the image it has to run.
 struct Proved<'a> {
     cloud: &'a Ec2Cloud,
@@ -281,15 +280,13 @@ struct Proved<'a> {
 }
 #[async_trait]
 impl IWakes for Proved<'_> {
-    async fn standing(&self) -> Result<MachineState, MachineError> {
-        let instance = self.cloud.kept(self.id).await?;
-        if instance.image != self.image {
-            return Err(MachineError::AdmissionRejected(Refused {
-                cause: RefusalCause::Changed,
-                detail: "image_changed",
-            }));
-        }
-        state(&instance.state).ok_or(MachineError::Missing)
+    async fn standing(&self) -> Result<Standing, MachineError> {
+        let instance = self.cloud.instance(self.id).await?;
+        let instance = instance.ok_or(MachineError::Missing)?;
+        Ok(Standing {
+            state: state(&instance.state).ok_or(MachineError::Missing)?,
+            refused: (instance.image != self.image).then_some(WRONG_IMAGE),
+        })
     }
     async fn wake(&self) -> Result<(), MachineError> {
         Ok(self.cloud.0.start(self.id).await?)
@@ -352,15 +349,26 @@ fn ruled_out(refusal: Refusal) -> Option<MachineError> {
     }
 }
 
+/// Why there is no instance although EC2 accepted its creation, from the
+/// reason it gives, such as `Client.VolumeLimitExceeded`.
+/// <https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/troubleshooting-launch.html>
+fn given_up(reason: Option<&str>) -> MachineError {
+    let code = reason.and_then(|reason| reason.split_once('.'));
+    match code.is_some_and(|(_, code)| FUNDS.contains(&code)) {
+        true => MachineError::Funds,
+        false => MachineError::Provider,
+    }
+}
+
 /// An id EC2 could have given an instance.
 fn instance_id(id: &str) -> bool {
     numbered(id, "i-")
 }
-/// Whether `id` is `prefix` with 8 to 17 hex digits, as EC2 names things.
+/// Whether `id` is `prefix` with 8 or 17 hex digits, as EC2 names things.
 fn numbered(id: &str, prefix: &str) -> bool {
     let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     id.strip_prefix(prefix)
-        .is_some_and(|digits| (8..=17).contains(&digits.len()) && digits.bytes().all(hex))
+        .is_some_and(|digits| matches!(digits.len(), 8 | 17) && digits.bytes().all(hex))
 }
 
 /// The proof of an instance that runs the image with this id: an image never

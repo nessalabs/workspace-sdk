@@ -20,7 +20,7 @@ impl IMachineEvents for Events {
     }
 }
 impl Events {
-    fn text(&self) -> String {
+    pub(in crate::providers::sandbox::machines) fn text(&self) -> String {
         format!("{:?}", self.0.lock().unwrap())
     }
 }

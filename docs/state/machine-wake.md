@@ -19,9 +19,9 @@ model: { "spec": "tla/machine-wake.tla", "config": "tla/machine-wake.cfg" }
 modelCheck:
   sourceRevision: "8b2345efc39acd7e439fbb485b77becc208fe6a1"
   checker: tlc-1.7.4
-  date: 2026-12-23T11:13:23.743Z
+  date: 2026-12-23T11:30:58.811Z
   config: tla/machine-wake.cfg
-  modelDigest: f6625d7d1bb815243a09bea5d677df50e961cd74b451c5385b6b0bde1eee3d9c
+  modelDigest: aa84795bd904fee87ece71554e67618e6eaa47b9862ed8cee59dc6e51944278c
   states: 482
   held:
     - ReadyWasRead
@@ -62,7 +62,7 @@ stateDiagram-v2
 
 | Rule | What it promises | Checked by |
 | --- | --- | --- |
-| WAKE-001 | Ready is answered only from one read that shows the machine running what was proven. A check made before the wake is not enough, nor is the cloud's word that it took the wake. | `ReadyWasRead`; `ready_is_read_and_not_assumed` |
+| WAKE-001 | Ready is answered only from one read that shows the machine running what was proven. A check made before the wake is not enough, nor is the cloud's word that it took the wake. | `ReadyWasRead`; `ready_is_read_and_not_assumed`, `one_that_cannot_become_ready_is_not_waited_for` |
 | WAKE-002 | A machine this call woke is asked to stop again when the call fails. | `AFailedWakeIsPutBack`; `a_wake_that_fails_is_put_back` |
 | WAKE-003 | A machine this call did not ask to wake is never stopped by it. Of two calls that both read it as stopped, both asked. | `OnlyItsOwnWakeIsPutBack`; `one_found_running_is_left_alone` |
 | WAKE-004 | A wake is asked at most once in a call, and only of a machine read as stopped. One still stopping is waited for. | `WakesOnlyTheStopped`, `OneWake`; `one_still_stopping_is_woken_once_it_stopped` |

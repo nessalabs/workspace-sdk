@@ -25,7 +25,7 @@ use crate::{
         MachineState, Made, NetworkControl, Proven, RefusalCause, Refused, StopReason, KEY_LABEL,
     },
     ports::{IMachineCloud, Seen, Submitted},
-    providers::waking::{self, IWakes},
+    providers::waking::{self, IWakes, Standing},
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -47,15 +47,6 @@ impl FlyCloud {
     pub fn new(config: FlyConfig) -> Result<Self, MachineError> {
         Api::new(config).map(Self)
     }
-    /// Machine `id`, unless it is deleted or being deleted.
-    async fn kept(&self, id: &str) -> Result<Machine, MachineError> {
-        let gone = [None, Some(MachineState::Removing)];
-        self.0
-            .read(id)
-            .await?
-            .filter(|machine| !gone.contains(&state(&machine.state)))
-            .ok_or(MachineError::Missing)
-    }
 }
 
 #[async_trait]
@@ -76,14 +67,14 @@ impl IMachineCloud for FlyCloud {
     }
     async fn find(&self, key: &MachineKey) -> Result<Vec<Seen>, MachineError> {
         let found = self.0.list(Some(key.as_str())).await?;
-        Ok(found.into_iter().filter_map(seen).collect())
+        found.into_iter().filter_map(seen).collect()
     }
     async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
-        Ok(self.0.read(id).await?.and_then(seen))
+        self.0.read(id).await?.and_then(seen).transpose()
     }
     async fn list(&self) -> Result<Vec<Seen>, MachineError> {
         let all = self.0.list(None).await?;
-        Ok(all.into_iter().filter_map(seen).collect())
+        all.into_iter().filter_map(seen).collect()
     }
     async fn submit(
         &self,
@@ -118,7 +109,7 @@ impl IMachineCloud for FlyCloud {
         key: &MachineKey,
         id: &str,
     ) -> Result<Made, MachineError> {
-        let machine = self.kept(id).await?;
+        let machine = self.0.read(id).await?.ok_or(MachineError::Missing)?;
         let refused = judged(&machine, request.template())?;
         let proven = proven(request.template())?;
         Ok(Made::new(key.clone(), id, proven, refused))
@@ -155,19 +146,13 @@ struct Proved<'a> {
 }
 #[async_trait]
 impl IWakes for Proved<'_> {
-    async fn standing(&self) -> Result<MachineState, MachineError> {
-        let machine = self.cloud.kept(self.id).await?;
-        match judged(&machine, self.image)? {
-            Some(refused) if refused.cause == RefusalCause::WrongImage => {
-                // It ran the proven image when it was admitted.
-                Err(MachineError::AdmissionRejected(Refused {
-                    cause: RefusalCause::Changed,
-                    detail: "image_changed",
-                }))
-            }
-            Some(refused) => Err(MachineError::AdmissionRejected(refused)),
-            None => state(&machine.state).ok_or(MachineError::Missing),
-        }
+    async fn standing(&self) -> Result<Standing, MachineError> {
+        let machine = self.cloud.0.read(self.id).await?;
+        let machine = machine.ok_or(MachineError::Missing)?;
+        Ok(Standing {
+            state: state(&machine.state).ok_or(MachineError::Missing)?,
+            refused: judged(&machine, self.image)?,
+        })
     }
     async fn wake(&self) -> Result<(), MachineError> {
         Ok(self.cloud.0.start(self.id).await?)
@@ -184,8 +169,7 @@ impl IWakes for Proved<'_> {
 /// [`MachineError::Provider`] when Fly did not say what it runs, which is no
 /// verdict.
 fn judged(machine: &Machine, image: &str) -> Result<Option<Refused>, MachineError> {
-    let runs = machine.config.image.as_deref();
-    let runs = runs.ok_or(MachineError::Provider)?;
+    let runs = machine.image().ok_or(MachineError::Provider)?;
     let refused = |cause, detail| Some(Refused { cause, detail });
     Ok(if runs != image {
         refused(RefusalCause::WrongImage, "wrong_image")
@@ -198,16 +182,23 @@ fn judged(machine: &Machine, image: &str) -> Result<Option<Refused>, MachineErro
 
 /// `machine` as every cloud reports one, or `None` once it is deleted: Fly
 /// still answers for a while after that.
-fn seen(machine: Machine) -> Option<Seen> {
-    let labels = &machine.config.metadata;
+///
+/// # Errors
+/// [`MachineError::Provider`] when Fly does not know its labels: it may be any
+/// key's machine.
+fn seen(machine: Machine) -> Option<Result<Seen, MachineError>> {
+    let state = state(&machine.state)?;
+    let Some(labels) = machine.metadata() else {
+        return Some(Err(MachineError::Provider));
+    };
     let key = labels.get(KEY_LABEL);
-    Some(Seen {
-        state: state(&machine.state)?,
+    Some(Ok(Seen {
+        state,
         key: key.and_then(|key| MachineKey::new(key).ok()),
         labels: Labels::reported(labels.iter().map(|(n, v)| (n.as_str(), v.as_str()))),
         hold: None,
         id: machine.id,
-    })
+    }))
 }
 fn state(state: &str) -> Option<MachineState> {
     Some(match state {

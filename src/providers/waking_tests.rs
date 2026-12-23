@@ -30,11 +30,21 @@ impl Script {
 }
 #[async_trait]
 impl IWakes for Script {
-    async fn standing(&self) -> Result<MachineState, MachineError> {
+    async fn standing(&self) -> Result<Standing, MachineError> {
         let mut reads = self.reads.lock().unwrap();
-        match reads.len() {
+        let read = match reads.len() {
             1 => reads[0].clone(),
             _ => reads.pop().unwrap(),
+        };
+        match read {
+            Err(MachineError::AdmissionRejected(refused)) => Ok(Standing {
+                state: Running,
+                refused: Some(refused),
+            }),
+            read => read.map(|state| Standing {
+                state,
+                refused: None,
+            }),
         }
     }
     async fn wake(&self) -> Result<(), MachineError> {
@@ -88,6 +98,31 @@ async fn one_found_running_is_left_alone() {
     assert_eq!(never.ready().await, (Err(MachineError::Timeout), vec![]));
     let changed = Script::new([Err(CHANGED)]);
     assert_eq!(changed.ready().await, (Err(CHANGED), vec![]));
+}
+
+/// WAKE-001: what a read says against the machine is never waited out.
+#[tokio::test(start_paused = true)]
+async fn one_that_cannot_become_ready_is_not_waited_for() {
+    let refused = |cause| MachineError::AdmissionRejected(Refused { cause, detail: "d" });
+    let failed = MachineError::AdmissionRejected(Refused {
+        cause: RefusalCause::Failed,
+        detail: "failed",
+    });
+    for (read, expected) in [
+        (Ok(MachineState::Removing), MachineError::Missing),
+        (Ok(MachineState::Failed), failed),
+        (
+            Err(refused(RefusalCause::WrongImage)),
+            refused(RefusalCause::Changed),
+        ),
+        (
+            Err(refused(RefusalCause::Pending)),
+            refused(RefusalCause::Pending),
+        ),
+    ] {
+        let machine = Script::new([read]);
+        assert_eq!(machine.ready().await, (Err(expected), vec![]));
+    }
 }
 
 /// WAKE-004.

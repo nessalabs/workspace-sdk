@@ -5,18 +5,15 @@ use super::{
 };
 use crate::{
     domain::machines::{MachineSize, Need, TEMPLATE_LABEL},
-    ports::{AccessKey, IAccessKey},
+    ports::AccessKey,
     providers::{
         sandbox::machines::account::tests::{sandbox, Events},
         NamedSize,
     },
-    testing::{http_trouble::saying, Step, Trouble},
+    testing::{held::Held, http_trouble::saying, Step, Trouble},
 };
 use serde_json::json;
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 const TOKEN: &str = "fixture-token";
 fn token(token: &str) -> AccessKey {
@@ -27,17 +24,6 @@ async fn start() -> FakeBoat {
 }
 
 crate::machines_contract!(start().await);
-
-/// What the application holds now, or nothing.
-#[derive(Clone, Default)]
-struct Held(Arc<Mutex<Option<AccessKey>>>);
-#[async_trait]
-impl IAccessKey for Held {
-    async fn key(&self) -> Result<AccessKey, MachineError> {
-        let held = self.0.lock().unwrap().clone();
-        held.ok_or(MachineError::Unauthorized)
-    }
-}
 
 #[tokio::test]
 async fn a_replaced_key_is_used_at_once_and_one_taken_away_is_not_used_again() {
@@ -51,36 +37,42 @@ async fn a_replaced_key_is_used_at_once_and_one_taken_away_is_not_used_again() {
     assert_eq!(none, Err(MachineError::Unauthorized));
     assert_eq!(boat.asked(), asked, "Boat was asked without a key");
 
-    *held.0.lock().unwrap() = Some(token(TOKEN));
+    held.set(Some(token(TOKEN)));
     let made = create().await.unwrap();
     boat.take_only(&["another-token"]);
     let refused = machines.prepare(&request).await;
     assert_eq!(refused, Err(MachineError::Unauthorized));
     assert!(create().await.is_err());
-    *held.0.lock().unwrap() = Some(token("another-token"));
+    held.set(Some(token("another-token")));
     assert_eq!(create().await.as_ref(), Ok(&made));
-    *held.0.lock().unwrap() = None;
+    held.set(None);
     assert_eq!(create().await, Err(MachineError::Unauthorized));
 }
 
 #[tokio::test]
 async fn a_key_replaced_during_a_wait_is_used_for_the_rest_of_it() {
-    let held = Held(Arc::new(Mutex::new(Some(token(TOKEN)))));
+    let held = Held::default();
+    held.set(Some(token(TOKEN)));
     let boat = FakeBoat::start_team(held.clone()).await;
     let (machines, request) = (application(&boat), boat.request());
     let made = machines.create(&request, &key()).await.unwrap();
     let id = made.machine().id().unwrap();
     boat.set(id, "state", json!("provisioning"));
     let ready = machines.ready(&request, made.machine(), made.proven());
+    // The second request from now is sent once the first is answered.
+    let two_more = || async {
+        let asked = boat.asked();
+        while boat.asked() < asked + 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
     let replaced = async {
-        let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
-        pause().await;
+        two_more().await;
         boat.take_only(&[TOKEN, "another-token"]);
-        *held.0.lock().unwrap() = Some(token("another-token"));
-        // What was sent with the old one is answered by now.
-        pause().await;
+        held.set(Some(token("another-token")));
+        two_more().await;
         boat.take_only(&["another-token"]);
-        pause().await;
+        two_more().await;
         boat.set(id, "state", json!("ready"));
     };
     assert_eq!(tokio::join!(ready, replaced).0, Ok(()));
@@ -117,6 +109,48 @@ async fn a_vm_is_asked_for_as_the_team_says() {
     let made = machines.create(&sized.build().unwrap(), &another).await;
     let made = made.unwrap();
     assert_eq!(boat.made_from(made.machine().id().unwrap())["type"], "huge");
+}
+
+#[tokio::test]
+async fn a_snapshot_has_to_be_ready_before_a_vm_is_asked_for() {
+    let boat = start().await;
+    let machines = application(&boat);
+    for (status, expected) in [
+        ("saving", Err(MachineError::Provider)),
+        ("failed", Err(MachineError::Missing)),
+        ("ready", Ok(())),
+    ] {
+        boat.snapshot_is(status);
+        let prepared = machines.prepare(&boat.request()).await;
+        assert_eq!(prepared, expected, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn stops_and_deletions_are_recorded() {
+    let events = Arc::new(Events::default());
+    let kept = events.clone();
+    let boat = FakeBoat::start_team_as(token(TOKEN), |mut team| {
+        team.events = kept;
+        team
+    })
+    .await;
+    let machines = application(&boat);
+    let made = machines.create(&boat.request(), &key()).await.unwrap();
+    machines
+        .stop(made.machine(), StopReason::Idle)
+        .await
+        .unwrap();
+    machines.remove(made.machine()).await.unwrap();
+    let recorded = events.text();
+    for event in [
+        "StopRequested",
+        "StopAnswered",
+        "DeletionRequested",
+        "DeletionAnswered",
+    ] {
+        assert!(recorded.contains(event), "{recorded}");
+    }
 }
 
 /// WAKE-002 through the whole adapter.

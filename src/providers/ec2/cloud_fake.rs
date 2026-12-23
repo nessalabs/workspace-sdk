@@ -89,6 +89,7 @@ pub(super) struct Made {
     pub(super) state: String,
     pub(super) image: String,
     pub(super) tags: Form,
+    pub(super) reason: Option<&'static str>,
     /// The request it was made from.
     pub(super) form: Form,
 }
@@ -99,9 +100,12 @@ impl Made {
             let (name, value) = (escape(name), escape(value));
             format!("<item><key>{name}</key><value>{value}</value></item>")
         });
+        let reason = self.reason.map_or(String::new(), |code| {
+            format!("<stateReason><code>{code}</code><message>no</message></stateReason>")
+        });
         format!(
             "<item><instanceId>{}</instanceId><imageId>{}</imageId><instanceState>\
-             <code>16</code><name>{}</name></instanceState><tagSet>{}</tagSet></item>",
+             <code>16</code><name>{}</name></instanceState>{reason}<tagSet>{}</tagSet></item>",
             self.id,
             self.image,
             self.state,
@@ -127,6 +131,8 @@ struct Account {
     refuse_next: Option<(u16, &'static str)>,
     /// Reads that do not show the newest instance yet.
     hidden_for: usize,
+    /// Accept the next creation and then end it for this reason.
+    give_up_next: Option<&'static str>,
     /// The filter images were last looked for with.
     images_by: String,
     credentials: Option<AwsCredentials>,
@@ -139,6 +145,7 @@ impl Account {
             state: "running".into(),
             image: form.get("ImageId").map_or(IMAGE, String::as_str).into(),
             tags,
+            reason: None,
             form,
         };
         self.instances.push(made.clone());
@@ -202,6 +209,10 @@ impl Account {
         self.tokens.insert(token, (form, made.id.clone()));
         let mut answer = made;
         answer.state = "pending".into();
+        if let Some(reason) = self.give_up_next.take() {
+            let made = self.one(&answer.id).unwrap();
+            (made.state, made.reason) = ("terminated".into(), Some(reason));
+        }
         let set = format!("<instancesSet>{}</instancesSet>", answer.xml());
         answered("RunInstances", &set)
     }
@@ -434,6 +445,14 @@ impl FakeEc2 {
     /// Refuse the next creation, start, stop or deletion.
     pub(super) fn refuse_next(&self, status: u16, code: &'static str) {
         self.account.lock().unwrap().refuse_next = Some((status, code));
+    }
+    /// Accept the next creation and then end it for this reason.
+    pub(super) fn give_up_next(&self, reason: &'static str) {
+        self.account.lock().unwrap().give_up_next = Some(reason);
+    }
+    /// Take only `credentials` from now on.
+    pub(super) fn take_only(&self, credentials: AwsCredentials) {
+        self.account.lock().unwrap().credentials = Some(credentials);
     }
     /// The filter images were last looked for with.
     pub(super) fn asked_images_by(&self) -> String {

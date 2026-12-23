@@ -8,6 +8,7 @@ use crate::{
         waking::Patience,
     },
 };
+use reqwest::Url;
 use std::{sync::Arc, time::Duration};
 
 /// The tag that holds an image's name, which a request names as its
@@ -89,9 +90,11 @@ impl Ec2Config {
     ///
     /// # Errors
     /// [`MachineError::InvalidInput`] unless it is an `https` URL, or an
-    /// `http` one on this machine's loopback.
+    /// `http` one on this machine's loopback, without a path.
     pub fn with_endpoint(mut self, endpoint: &str) -> Result<Self, MachineError> {
-        if !private(endpoint, "https://", "http://") {
+        let whole =
+            Url::parse(endpoint).is_ok_and(|url| url.path() == "/" && url.query().is_none());
+        if !whole || !private(endpoint, "https://", "http://") {
             return Err(MachineError::InvalidInput);
         }
         self.endpoint = endpoint.into();

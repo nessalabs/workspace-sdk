@@ -19,16 +19,33 @@ const MAX_LIST: usize = 64 * 1024 * 1024;
 pub(super) struct Machine {
     pub id: String,
     pub state: String,
-    #[serde(default)]
-    pub config: Config,
+    /// What it was made with. Fly leaves it out while it cannot reach the
+    /// host, as its own client has it:
+    /// <https://github.com/superfly/fly-go/blob/main/machine_types.go>
+    config: Option<Config>,
+    /// What Fly still knows of it then.
+    incomplete_config: Option<Config>,
 }
-#[derive(Default, Deserialize)]
-pub(super) struct Config {
+#[derive(Deserialize)]
+struct Config {
     /// The image as it was asked for.
-    #[serde(default)]
-    pub image: Option<String>,
-    #[serde(default)]
-    pub metadata: BTreeMap<String, String>,
+    image: Option<String>,
+    metadata: Option<BTreeMap<String, String>>,
+}
+impl Machine {
+    /// The image it was made from, unless Fly does not say.
+    pub fn image(&self) -> Option<&str> {
+        self.config.as_ref()?.image.as_deref()
+    }
+    /// What it is labelled with, or `None` when Fly does not know: that is
+    /// not the same as a machine without labels.
+    pub fn metadata(&self) -> Option<BTreeMap<String, String>> {
+        match (&self.config, &self.incomplete_config) {
+            (Some(config), _) => Some(config.metadata.clone().unwrap_or_default()),
+            (None, Some(config)) => config.metadata.clone(),
+            (None, None) => None,
+        }
+    }
 }
 
 /// What a machine is made of.

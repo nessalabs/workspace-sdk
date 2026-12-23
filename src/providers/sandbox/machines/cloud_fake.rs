@@ -53,6 +53,8 @@ struct Account {
     tokens: Vec<String>,
     /// The organization every request has to name, if any.
     org: Option<String>,
+    /// How far the organization's snapshot is.
+    snapshot: String,
     /// What the next creation is refused with.
     refuse_next: Option<(u16, &'static str)>,
     /// The limit each VM was last woken with.
@@ -132,10 +134,11 @@ async fn admit(State(account): State<Shared>, request: Request, next: Next) -> R
     next.run(request).await
 }
 async fn snapshot(State(account): State<Shared>, Path(name): Path<String>) -> Response {
-    if !account.lock().unwrap().team || name != SNAPSHOT {
+    let account = account.lock().unwrap();
+    if !account.team || name != SNAPSHOT {
         return missing();
     }
-    let snapshot = json!({"name": name, "status": "ready", "sourceSandboxId": "bx_23456789",
+    let snapshot = json!({"name": name, "status": account.snapshot, "sourceSandboxId": "bx_23456789",
         "createdAt": "2026-12-23T08:00:00Z"});
     Json(json!({"ok": true, "type": "named_snapshot.info", "snapshot": snapshot})).into_response()
 }
@@ -316,6 +319,7 @@ impl FakeBoat {
             account.environment = environment();
             account.tokens = vec![TOKEN.into()];
             account.team = team;
+            account.snapshot = "ready".into();
         }
         let router = Router::new()
             .route(
@@ -357,6 +361,9 @@ impl FakeBoat {
     /// Take only requests that name the organization `org`.
     pub(super) fn be(&self, org: &str) {
         self.account.lock().unwrap().org = Some(org.into());
+    }
+    pub(super) fn snapshot_is(&self, status: &str) {
+        self.account.lock().unwrap().snapshot = status.into();
     }
     /// Where the VM `id` stands.
     pub(super) fn state(&self, id: &str) -> Value {

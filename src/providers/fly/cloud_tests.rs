@@ -3,9 +3,9 @@ use crate::{
     domain::machines::{MachineRef, MachineSize, Removal},
     ports::{AccessKey, IMachines},
     providers::CloudMachines,
-    testing::{http_trouble::saying, IContractCloud, MemoryRetiredKeys, Step, Trouble},
+    testing::{held::Held, http_trouble::saying, IContractCloud, MemoryRetiredKeys, Step, Trouble},
 };
-use cloud_fake::{image as made_from, FakeFly, DIGEST};
+use cloud_fake::{image as made_from, FakeFly, DIGEST, TOKEN};
 use serde_json::json;
 
 #[path = "cloud_fake.rs"]
@@ -74,18 +74,64 @@ async fn an_answer_that_makes_no_sense_is_no_answer() {
     assert_eq!(fly.asked(), asked, "Fly was asked about no machine");
 }
 
+/// Fly leaves out what a machine was made with while it cannot reach its host.
+#[tokio::test]
+async fn a_machine_on_a_lost_host_is_neither_gone_nor_someone_elses() {
+    for labelled in [true, false] {
+        let fly = FakeFly::start().await;
+        let (machines, request) = (application(fly.cloud()), fly.request());
+        let made = machines.create(&request, &key()).await.unwrap();
+        fly.lose_host(made.machine().id().unwrap(), labelled);
+        let unknown = || MachineError::Provider;
+        let again = machines.create(&request, &key()).await;
+        assert_eq!(again, Err(unknown()));
+        let ready = machines.ready(&request, made.machine(), made.proven());
+        assert_eq!(ready.await, Err(unknown()));
+        let state = machines.state(made.machine()).await;
+        let by_key = MachineRef::new(key());
+        if labelled {
+            assert_eq!(state.unwrap().unwrap().state, MachineState::Running);
+            assert_eq!(machines.remove(&by_key).await, Ok(Removal::Removed));
+            assert_eq!(fly.billed(), []);
+        } else {
+            assert_eq!(state, Err(unknown()));
+            assert!(fly.cloud().list().await.is_err());
+            for machine in [made.machine(), &by_key] {
+                assert_eq!(machines.remove(machine).await, Err(unknown()));
+            }
+            assert_eq!(fly.billed().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_key_is_used_at_once_and_one_taken_away_is_not_used_again() {
+    let fly = FakeFly::start().await;
+    let held = Held::default();
+    let config = fly.config_with("team-machines", held.clone());
+    let cloud = FlyCloud::new(config).unwrap();
+    assert_eq!(cloud.list().await, Err(MachineError::Unauthorized));
+    assert_eq!(fly.asked(), 0, "Fly was asked without a key");
+    for token in [TOKEN, "another-token"] {
+        fly.take_only(token);
+        assert_eq!(cloud.list().await, Err(MachineError::Unauthorized));
+        held.set(Some(AccessKey::new(token).unwrap()));
+        assert_eq!(cloud.list().await, Ok(vec![]));
+    }
+    held.set(None);
+    assert_eq!(cloud.list().await, Err(MachineError::Unauthorized));
+}
+
 /// One being deleted is not there to be used, and one that is gone needs no
 /// second deletion.
 #[tokio::test]
-async fn a_machine_being_deleted_is_missing_to_who_wants_to_use_it() {
+async fn a_machine_being_deleted_is_never_ready() {
     let fly = FakeFly::start().await;
     let (cloud, request) = (fly.cloud(), fly.request());
     let id = fly.plant(Some(&key()));
     let proof = proven(request.template()).unwrap();
     for state in ["destroying", "destroyed"] {
         fly.set(&id, "/state", json!(state));
-        let adopted = cloud.adopt(&request, &key(), &id).await;
-        assert_eq!(adopted, Err(MachineError::Missing), "{state}");
         let ready = cloud.ready(&request, &id, &proof).await;
         assert_eq!(ready, Err(MachineError::Missing), "{state}");
     }

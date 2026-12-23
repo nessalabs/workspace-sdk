@@ -3,5 +3,7 @@ mod agent;
 mod connection;
 mod directories;
 mod keys;
-pub(in crate::providers) use connection::{Dial, Route, SshConnection, HOST_ALIAS};
+#[cfg(feature = "boat")]
+pub(in crate::providers) use connection::HOST_ALIAS;
+pub(in crate::providers) use connection::{Dial, Route, SshConnection};
 pub(in crate::providers) use keys::{ed25519_key, KeyPair};

@@ -156,7 +156,8 @@ pub(in crate::providers) struct Route {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::providers) enum Dial {
     /// A TCP endpoint whose host key is pinned: an ed25519 key, as
-    /// [`super::ed25519_key`] accepts it.
+    /// [`super::ed25519_key`] accepts it. Only Boat's machines have one.
+    #[cfg_attr(not(any(test, feature = "boat")), allow(dead_code))]
     Direct {
         /// The machine's SSH endpoint.
         endpoint: SocketAddr,

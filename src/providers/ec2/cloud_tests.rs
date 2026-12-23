@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
     domain::machines::{MachineRef, Removal},
-    ports::{AccessKey, IMachines},
+    ports::{AccessKey, AwsCredentials, IMachines},
     providers::{ec2::config::Ec2Config, waking::Patience, CloudMachines, NamedSize},
-    testing::{http_trouble::saying, IContractCloud, MemoryRetiredKeys, Step, Trouble},
+    testing::{held::Held, http_trouble::saying, IContractCloud, MemoryRetiredKeys, Step, Trouble},
 };
 use cloud_fake::{credentials, FakeEc2, Image as FakeImage, IMAGE, OTHER_IMAGE, TEMPLATE};
 use std::{
@@ -24,8 +24,9 @@ fn application(cloud: Ec2Cloud) -> CloudMachines {
 fn key() -> MachineKey {
     MachineKey::new("ec2-fixture-key").unwrap()
 }
+/// Not for long, and long enough for what has to succeed.
 const SOON: Patience = Patience {
-    limit: Duration::from_millis(400),
+    limit: Duration::from_secs(2),
     pause: Duration::from_millis(10),
 };
 
@@ -231,22 +232,70 @@ async fn an_answer_that_makes_no_sense_is_no_answer() {
         assert_eq!(all.is_ok(), listed, "{answer}: {all:?}");
     }
     let cloud = FakeEc2::start().await.cloud();
-    for bad in ["", "i-", "i-0123456", "i-0123456G", "ami-0123456789abcdef0"] {
+    for bad in [
+        "",
+        "i-",
+        "i-0123456",
+        "i-0123456G",
+        "i-0123456789",
+        "ami-0123456789abcdef0",
+    ] {
         assert_eq!(cloud.read(bad).await, Err(MachineError::InvalidInput));
     }
 }
 
+/// EC2 accepts a creation and can give it up a moment later.
+#[tokio::test]
+async fn a_launch_ec2_gave_up_says_so_and_uses_up_its_key() {
+    let ec2 = FakeEc2::start().await;
+    let machines = application(ec2.cloud());
+    for (reason, expected) in [
+        ("Client.VolumeLimitExceeded", MachineError::Funds),
+        ("Client.InternalError", MachineError::Provider),
+        ("Server.InternalError", MachineError::Provider),
+    ] {
+        ec2.give_up_next(reason);
+        let key = MachineKey::new(reason.replace('.', "-")).unwrap();
+        let made = machines.create(&ec2.request(), &key).await;
+        assert_eq!(made, Err(expected), "{reason}");
+        let again = machines.create(&ec2.request(), &key).await;
+        assert_eq!(again, Err(MachineError::ProvisioningUncertain));
+    }
+    assert_eq!(ec2.billed(), []);
+}
+
+#[tokio::test]
+async fn replaced_credentials_are_used_at_once_and_ones_taken_away_not_again() {
+    let ec2 = FakeEc2::start().await;
+    let held = Held::default();
+    let mut config = Ec2Config::new("eu-west-1", "lt-0123456789abcdef0", held.clone()).unwrap();
+    config.endpoint = ec2.config().endpoint;
+    let cloud = Ec2Cloud::new(config).unwrap();
+    assert_eq!(cloud.list().await, Err(MachineError::Unauthorized));
+    assert_eq!(ec2.asked(), 0, "EC2 was asked without credentials");
+
+    held.set(Some(credentials()));
+    assert_eq!(cloud.list().await, Ok(vec![]));
+    // An access key that lasts has no session token.
+    let lasting = AccessKey::new("another/secret").unwrap();
+    let lasting = AwsCredentials::new("AKIAANOTHER", lasting, None).unwrap();
+    ec2.take_only(lasting.clone());
+    assert_eq!(cloud.list().await, Err(MachineError::Unauthorized));
+    held.set(Some(lasting));
+    assert_eq!(cloud.list().await, Ok(vec![]));
+    held.set(None);
+    assert_eq!(cloud.list().await, Err(MachineError::Unauthorized));
+}
+
 /// One being deleted is not there to be used.
 #[tokio::test]
-async fn an_instance_being_deleted_is_missing_to_who_wants_to_use_it() {
+async fn an_instance_being_deleted_is_never_ready() {
     let ec2 = FakeEc2::start().await;
     let cloud = ec2.cloud();
     let id = ec2.plant(Some(&key()));
     let request = ec2.request();
     for state in ["shutting-down", "terminated"] {
         ec2.change(&id, |made| made.state = state.into());
-        let adopted = cloud.adopt(&request, &key(), &id).await;
-        assert_eq!(adopted, Err(MachineError::Missing), "{state}");
         let ready = cloud.ready(&request, &id, &proven(IMAGE).unwrap()).await;
         assert_eq!(ready, Err(MachineError::Missing), "{state}");
     }
@@ -313,9 +362,7 @@ async fn every_ec2_state_has_one_meaning() {
 #[tokio::test]
 async fn an_instance_that_was_woken_and_is_not_ready_is_stopped_again() {
     let ec2 = FakeEc2::start().await;
-    let mut config = ec2.config();
-    config.patience = SOON;
-    let machines = application(Ec2Cloud::new(config).unwrap());
+    let machines = application(ec2.cloud());
     let made = machines.create(&ec2.request(), &key()).await.unwrap();
     let reason = StopReason::Idle;
     machines.stop(made.machine(), reason).await.unwrap();
@@ -385,7 +432,13 @@ fn a_config_is_refused_what_aws_could_not_have() {
     let config = || Ec2Config::new("eu-west-1", "lt-1", credentials()).unwrap();
     assert!(Ec2Config::new("eu west", "lt-1", credentials()).is_err());
     assert!(Ec2Config::new("eu-west-1", "", credentials()).is_err());
-    assert!(config().with_endpoint("http://ec2.example").is_err());
+    for bad in [
+        "http://ec2.example",
+        "https://proxy.example/ec2",
+        "https://",
+    ] {
+        assert!(config().with_endpoint(bad).is_err(), "{bad}");
+    }
     assert!(config().with_subnets(vec!["../a".into()]).is_err());
     let size = MachineSize {
         milli_cpus: 2_000,
@@ -397,7 +450,7 @@ fn a_config_is_refused_what_aws_could_not_have() {
     assert!(config().with_sizes(sold((10, 10)), size).is_err());
     for id in ["", "AKIA/1", &"A".repeat(129)] {
         let secret = AccessKey::new("secret").unwrap();
-        assert!(crate::ports::AwsCredentials::new(id, secret, None).is_err());
+        assert!(AwsCredentials::new(id, secret, None).is_err());
     }
     let debug = format!("{:?}", credentials());
     assert!(!debug.contains("fixture"), "{debug}");

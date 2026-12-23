@@ -19,6 +19,8 @@ pub use trouble::{Step, Trouble};
 
 #[cfg(test)]
 mod contract_catches_tests;
+#[cfg(all(test, any(feature = "boat", feature = "fly", feature = "ec2")))]
+pub(crate) mod held;
 #[cfg(all(
     test,
     any(

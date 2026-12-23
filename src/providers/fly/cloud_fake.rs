@@ -8,7 +8,7 @@ use crate::testing::{
 };
 use crate::{
     domain::machines::{Lifetime, MachineSize},
-    ports::AccessKey,
+    ports::{AccessKey, IAccessKey},
     providers::waking::Patience,
 };
 use axum::{
@@ -27,7 +27,7 @@ use std::{
 };
 
 /// As `fly tokens create deploy` prints one.
-const TOKEN: &str = "FlyV1 fm2_fixture,fm2_other";
+pub(super) const TOKEN: &str = "FlyV1 fm2_fixture,fm2_other";
 const APP: &str = "team-machines";
 pub(super) const DIGEST: &str =
     "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -41,6 +41,10 @@ struct App {
     machines: Vec<Value>,
     next: usize,
     refuse_next: Option<u16>,
+    /// Machines on a host Fly cannot reach, and whether it still knows their
+    /// labels.
+    unreachable: BTreeMap<String, bool>,
+    token: String,
 }
 impl App {
     fn add(&mut self, name: Option<&Value>, region: Option<&Value>, config: Value) -> Value {
@@ -62,15 +66,30 @@ impl App {
         self.machines.iter_mut().find(|machine| machine["id"] == id)
     }
 }
+impl App {
+    /// `machine` as Fly tells it, in the shape of its own client's types.
+    fn shown(&self, machine: &Value) -> Value {
+        let mut shown = machine.clone();
+        let id = machine["id"].as_str().unwrap();
+        if let Some(labelled) = self.unreachable.get(id) {
+            let config = shown.as_object_mut().unwrap().remove("config").unwrap();
+            shown["host_status"] = json!("unreachable");
+            if *labelled {
+                shown["incomplete_config"] = json!({"metadata": config["metadata"]});
+            }
+        }
+        shown
+    }
+}
 type Shared = Arc<Mutex<App>>;
 
 fn refused(status: u16) -> Response {
     let status = StatusCode::from_u16(status).unwrap();
     (status, Json(json!({"error": "no"}))).into_response()
 }
-async fn admit(request: Request, next: Next) -> Response {
+async fn admit(State(app): State<Shared>, request: Request, next: Next) -> Response {
     let sent = request.headers().get("authorization").cloned();
-    let expected = format!("Bearer {TOKEN}");
+    let expected = format!("Bearer {}", app.lock().unwrap().token);
     match sent.is_some_and(|sent| sent == expected.as_str()) {
         true => next.run(request).await,
         false => refused(401),
@@ -122,11 +141,13 @@ async fn list(
             machine["config"]["metadata"][name] == value.as_str()
         })
     };
-    Json(app.machines.iter().filter(matches).cloned().collect())
+    let shown = app.machines.iter().filter(matches);
+    Json(shown.map(|machine| app.shown(machine)).collect())
 }
 async fn one(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    match app.lock().unwrap().machine(&id) {
-        Some(machine) => Json(machine.clone()).into_response(),
+    let mut app = app.lock().unwrap();
+    match app.machine(&id).cloned() {
+        Some(machine) => Json(app.shown(&machine)).into_response(),
         None => refused(404),
     }
 }
@@ -175,6 +196,7 @@ impl Drop for FakeFly {
 impl FakeFly {
     pub(super) async fn start() -> Self {
         let app = Shared::default();
+        app.lock().unwrap().token = TOKEN.into();
         let trouble = Arc::new(HttpTrouble::default());
         let machines = format!("/v1/apps/{APP}/machines");
         let router = Router::new()
@@ -185,7 +207,7 @@ impl FakeFly {
             .route(&machines, post(create).get(list))
             .route(&format!("{machines}/{{id}}"), get(one).delete(delete))
             .route(&format!("{machines}/{{id}}/{{action}}"), post(change))
-            .layer(axum::middleware::from_fn(admit))
+            .layer(from_fn_with_state(app.clone(), admit))
             .layer(from_fn_with_state(trouble.clone(), layer))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -200,7 +222,10 @@ impl FakeFly {
     }
     /// How the app called `app` here is reached.
     pub(super) fn config(&self, app: &str) -> FlyConfig {
-        let key = AccessKey::new(TOKEN).unwrap();
+        self.config_with(app, AccessKey::new(TOKEN).unwrap())
+    }
+    /// The same, opened with `key`.
+    pub(super) fn config_with(&self, app: &str, key: impl IAccessKey + 'static) -> FlyConfig {
         let config = FlyConfig::new(app, key).unwrap();
         let mut config = config.with_api_base(&self.base).unwrap();
         config.patience = Patience {
@@ -216,6 +241,15 @@ impl FakeFly {
     }
     pub(super) fn machine(&self, id: &str) -> Value {
         self.app.lock().unwrap().machine(id).unwrap().clone()
+    }
+    /// Lose the host of machine `id`, and its labels too unless `labelled`.
+    pub(super) fn lose_host(&self, id: &str, labelled: bool) {
+        let mut app = self.app.lock().unwrap();
+        app.unreachable.insert(id.into(), labelled);
+    }
+    /// Take only `token` from now on.
+    pub(super) fn take_only(&self, token: &str) {
+        self.app.lock().unwrap().token = token.into();
     }
     /// Refuse the next creation.
     pub(super) fn refuse_next(&self, status: u16) {

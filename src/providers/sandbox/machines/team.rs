@@ -26,7 +26,7 @@ use crate::{
     providers::{
         exports::exports,
         named_size::{name_of, NamedSize},
-        waking::{self, IWakes, Patience},
+        waking::{self, IWakes, Patience, Standing},
     },
 };
 use async_trait::async_trait;
@@ -89,7 +89,7 @@ fn sizes() -> Vec<NamedSize> {
 #[derive(Clone)]
 pub struct BoatTeam {
     key: Arc<dyn IAccessKey>,
-    events: Arc<dyn IMachineEvents>,
+    pub(super) events: Arc<dyn IMachineEvents>,
     config: Result<ClientConfig, MachineError>,
     sizes: Vec<NamedSize>,
     machine_type: String,
@@ -101,8 +101,9 @@ pub struct BoatTeam {
 }
 impl BoatTeam {
     /// The organization that `key` belongs to: Boat always bills an
-    /// organization's key to that organization. What is asked of its VMs is
-    /// recorded in `events`.
+    /// organization's key to that organization. Each stop and deletion is
+    /// recorded in `events`, and so is a receipt that cannot be read;
+    /// creations and wakes are not.
     pub fn new(key: impl IAccessKey + 'static, events: Arc<dyn IMachineEvents>) -> Self {
         // The key is put in when it is read.
         let config = ClientConfig::new("unset")
@@ -152,7 +153,8 @@ impl BoatTeam {
     /// program that reads the file at its start, protects it, and sets them.
     /// Boat does not show the file with the VM. Whoever may run commands or
     /// read files in the VM can read it for as long as that program leaves it
-    /// there. Without this a secret variable is refused. Boat writes files
+    /// there, and unless the organization's settings say otherwise that is
+    /// every member: a new VM of an organization is shared with all of them. Without this a secret variable is refused. Boat writes files
     /// only below `/home/user` and `/tmp`.
     pub fn with_secret_file(mut self, path: impl Into<String>) -> Self {
         self.secret_file = Some(path.into());
@@ -202,10 +204,15 @@ impl BoatTeam {
         self.body(request, None)?;
         let machines = self.machines().await?;
         match machines.api().get_named_snapshot(request.template()).await {
-            Ok(_) => Ok(()),
+            Ok(found) => match found.snapshot.status.as_str() {
+                "ready" => Ok(()),
+                // There will be no snapshot of this name.
+                "failed" => Err(MachineError::Missing),
+                // It is still being saved.
+                _ => Err(MachineError::Provider),
+            },
             Err(sandbox_client::Error::Api { status: 404, .. }) => Err(MachineError::Missing),
-            Err(sandbox_client::Error::Api { status: 401, .. }) => Err(MachineError::Unauthorized),
-            Err(_) => Err(MachineError::Provider),
+            Err(failure) => Err(refusal(&failure).unwrap_or(MachineError::Provider)),
         }
     }
 
@@ -338,7 +345,7 @@ fn proven(template: &str) -> Result<Proven, MachineError> {
     Proven::new(format!("{PROVEN_PREFIX}{template}"), None)
 }
 
-/// The refusal of a creation, or `None` when a VM may have been made.
+/// Why Boat refused, or `None` when what was asked may have been done.
 fn refusal(failure: &sandbox_client::Error) -> Option<MachineError> {
     use sandbox_client::Error;
     let (status, code) = match failure {
@@ -439,18 +446,9 @@ impl<'a> Vm<'a> {
 }
 #[async_trait]
 impl IWakes for Vm<'_> {
-    async fn standing(&self) -> Result<MachineState, MachineError> {
-        match self.judged().await? {
-            (state, None) => Ok(state),
-            (_, Some(refused)) if refused.cause == RefusalCause::WrongImage => {
-                // It carried the proven snapshot's name when it was admitted.
-                Err(MachineError::AdmissionRejected(Refused {
-                    cause: RefusalCause::Changed,
-                    detail: "snapshot_changed",
-                }))
-            }
-            (_, Some(refused)) => Err(MachineError::AdmissionRejected(refused)),
-        }
+    async fn standing(&self) -> Result<Standing, MachineError> {
+        let (state, refused) = self.judged().await?;
+        Ok(Standing { state, refused })
     }
     async fn wake(&self) -> Result<(), MachineError> {
         let resume = ResumeRequest {

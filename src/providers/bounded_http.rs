@@ -60,3 +60,7 @@ fn loopback(url: &str, scheme: &str) -> bool {
                 })
         })
 }
+
+#[cfg(test)]
+#[path = "bounded_http_tests.rs"]
+mod tests;
