@@ -25,6 +25,14 @@ use std::sync::Arc;
 /// whether the key was given up. The caller sends the operations on one key one
 /// after another. Operations on different keys are independent.
 ///
+/// Any of them can also answer [`MachineError::Unauthorized`], when the cloud
+/// refuses the credential, and [`MachineError::Funds`], when the account's
+/// plan, limits or balance do not allow it. The request that was refused
+/// changed nothing: a machine that was to stop still runs. An earlier step of
+/// the same operation may have: a machine may have been woken and still run,
+/// or been deleted. A creation may be [`MachineError::ProvisioningUncertain`]
+/// instead, and a connection [`MachineError::Provider`].
+///
 /// # When a machine may be removed
 ///
 /// No answer is by itself a reason to remove a machine: it may hold work, and

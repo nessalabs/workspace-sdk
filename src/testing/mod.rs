@@ -19,7 +19,17 @@ pub use trouble::{Step, Trouble};
 
 #[cfg(test)]
 mod contract_catches_tests;
-#[cfg(all(test, any(feature = "boat", feature = "agent37")))]
+#[cfg(all(test, any(feature = "boat", feature = "fly", feature = "ec2")))]
+pub(crate) mod held;
+#[cfg(all(
+    test,
+    any(
+        feature = "boat",
+        feature = "agent37",
+        feature = "fly",
+        feature = "ec2"
+    )
+))]
 pub(crate) mod http_trouble;
 #[cfg(test)]
 mod stand_in_cloud_tests;

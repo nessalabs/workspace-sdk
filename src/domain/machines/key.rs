@@ -7,6 +7,10 @@ use std::fmt;
 /// the caller's exactly when it carries it.
 pub const KEY_LABEL: &str = "workspace_sdk_key";
 
+/// The label that holds the [`super::MachineRequest::template`] a machine was
+/// made from, on a cloud that does not say it itself.
+pub const TEMPLATE_LABEL: &str = "workspace_sdk_template";
+
 macro_rules! key {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*

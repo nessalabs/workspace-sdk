@@ -1,5 +1,6 @@
 //! Where an Agent37 workspace is reached, and the key that reaches it.
 use super::failure::Agent37Failure;
+use crate::providers::bounded_http::private;
 
 /// The Sandbox API every workspace is served from.
 pub const DEFAULT_API: &str = "https://api.agent37.com/v1";
@@ -36,7 +37,7 @@ impl std::fmt::Debug for ApiKey {
 #[derive(Clone, Debug)]
 pub struct Agent37Config {
     key: ApiKey,
-    api: String,
+    pub(super) api: String,
     tunnel: String,
 }
 impl Agent37Config {
@@ -52,10 +53,10 @@ impl Agent37Config {
     ///
     /// # Errors
     /// [`Agent37Failure::InvalidInput`] unless it is an `https` URL, or an
-    /// `http` one on this machine's loopback: the key is never sent in
-    /// clear text across a network.
+    /// `http` one on this machine's loopback, with no user, query or fragment:
+    /// the key is never sent in clear text across a network.
     pub fn with_api_base(mut self, base: &str) -> Result<Self, Agent37Failure> {
-        if !(base.starts_with("https://") || loopback(base, "http://")) {
+        if !private(base, "https://", "http://") {
             return Err(Agent37Failure::InvalidInput);
         }
         self.api = base.trim_end_matches('/').into();
@@ -66,11 +67,10 @@ impl Agent37Config {
     ///
     /// # Errors
     /// [`Agent37Failure::InvalidInput`] unless it is a `wss` URL, or a `ws`
-    /// one on this machine's loopback, holding `{id}` once.
+    /// one on this machine's loopback, with no user, query or fragment,
+    /// holding `{id}` once.
     pub fn with_tunnel(mut self, tunnel: &str) -> Result<Self, Agent37Failure> {
-        if !(tunnel.starts_with("wss://") || loopback(tunnel, "ws://"))
-            || tunnel.matches("{id}").count() != 1
-        {
+        if !private(tunnel, "wss://", "ws://") || tunnel.matches("{id}").count() != 1 {
             return Err(Agent37Failure::InvalidInput);
         }
         self.tunnel = tunnel.into();
@@ -86,21 +86,4 @@ impl Agent37Config {
     pub(super) fn tunnel_to(&self, instance: &str) -> String {
         self.tunnel.replace("{id}", instance)
     }
-}
-
-/// Whether `url` has `scheme` and names a loopback address as its host.
-fn loopback(url: &str, scheme: &str) -> bool {
-    url.starts_with(scheme)
-        && reqwest::Url::parse(url).is_ok_and(|url| {
-            url.username().is_empty()
-                && url.password().is_none()
-                && url.host_str().is_some_and(|host| {
-                    host == "localhost"
-                        || host
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|address| address.is_loopback())
-                })
-        })
 }

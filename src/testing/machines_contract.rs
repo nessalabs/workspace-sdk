@@ -10,7 +10,8 @@ use crate::{
     domain::machines::{
         Applied, Idempotency, Inventory, Labels, Lifetime, MachineCheckpoint, MachineError,
         MachineKey, MachineRef, MachineRequest, MachineSize, MachineState, MachineView, Made,
-        MoveKey, Need, Network, NetworkControl, Proven, Removal, Snapshot, SnapshotKey, StopReason,
+        MoveKey, Need, Network, NetworkControl, Proven, RefusalCause, Removal, Snapshot,
+        SnapshotKey, StopReason,
     },
     ports::{IMachineCloud, IMachines, IRetiredKeys},
     providers::CloudMachines,
@@ -74,8 +75,9 @@ pub trait IContractCloud: Send + Sync {
     /// The same, of a machine that runs something else than
     /// [`Self::request`] asks for.
     fn plant_other(&self, key: &MachineKey) -> String;
-    /// A template the service can say it does not know.
-    fn unknown_template(&self) -> String;
+    /// A template the service can say it does not know, or `None` where it
+    /// only finds out while it makes a machine.
+    fn unknown_template(&self) -> Option<String>;
     /// What the service was told to give machine `id`.
     fn given(&self, id: &str) -> Option<Given>;
     /// The machines a connection was opened towards, in order.
@@ -108,6 +110,7 @@ macro_rules! machines_contract {
             a_machine_that_is_not_what_was_asked_for_is_refused,
             an_error_that_says_nothing_happened_is_true,
             a_key_names_one_machine,
+            the_longest_key_is_kept_whole,
             lost_answers_make_one_machine,
             several_machines_are_never_chosen_between,
             a_removed_machine_stays_removed,
@@ -115,6 +118,7 @@ macro_rules! machines_contract {
             a_late_machine_is_swept,
             other_machines_are_never_touched,
             a_failed_read_is_never_an_empty_answer,
+            a_refused_credential_is_told_as_one,
             nothing_happens_without_the_record_of_retired_keys,
             a_machine_is_held_to_its_proof,
             every_step_can_be_repeated,
@@ -303,9 +307,11 @@ pub async fn what_a_cloud_cannot_do_is_told_first(subject: &impl IContractCloud)
     assert_eq!(subject.asked(), before, "the cloud was asked");
 
     machines.prepare(&plain).await.unwrap();
-    let unknown = MachineRequest::builder(subject.unknown_template(), plain.lifetime());
-    let unknown = machines.prepare(&unknown.build().unwrap()).await;
-    assert_eq!(unknown, Err(MachineError::Missing));
+    if let Some(unknown) = subject.unknown_template() {
+        let unknown = MachineRequest::builder(unknown, plain.lifetime());
+        let unknown = machines.prepare(&unknown.build().unwrap()).await;
+        assert_eq!(unknown, Err(MachineError::Missing));
+    }
 }
 /// The name of a variable `request` holds.
 fn variable(request: &MachineRequest) -> String {
@@ -567,6 +573,19 @@ pub async fn a_key_names_one_machine(subject: &impl IContractCloud) {
         assert_eq!(under(subject, &other).len(), 1);
     }
 }
+/// MACHINE-001 for a key longer than what some clouds take as a name.
+pub async fn the_longest_key_is_kept_whole(subject: &impl IContractCloud) {
+    let application = Application::new(subject);
+    let long = |end: &str| MachineKey::new("k".repeat(127) + end).expect("a valid key");
+    let (one, other) = (long("1"), long("2"));
+    let made = application.make(subject, &one).await;
+    let request = subject.request();
+    let again = again(|| application.machines.create(&request, &one)).await;
+    assert_eq!(id(&again), id(&made));
+    let another = application.make(subject, &other).await;
+    assert_ne!(id(&another), id(&made), "two keys share a machine");
+    assert_eq!(subject.billed().len(), 2);
+}
 
 /// MACHINE-001, MACHINE-002: whatever goes wrong while a machine is asked
 /// for, asking again answers the one machine there is.
@@ -774,6 +793,39 @@ pub async fn a_failed_read_is_never_an_empty_answer(subject: &impl IContractClou
     }
 }
 
+/// A step refused for the credential alone is told as that and nothing else:
+/// asking again does not help until the application has another credential. A
+/// creation is left out, since a cloud may answer it as uncertain.
+pub async fn a_refused_credential_is_told_as_one(subject: &impl IContractCloud) {
+    let app = Application::new(subject);
+    let made = app.make(subject, &key("refused")).await;
+    let machine = made.machine();
+    let refuse = |step| subject.trouble(step, Trouble::Refuse);
+
+    refuse(Step::List);
+    let listed = app.machines.list(&Labels::default()).await;
+    assert_eq!(listed.err(), Some(MachineError::Unauthorized), "list");
+    refuse(Step::Read);
+    let read = app.machines.state(machine).await;
+    assert_eq!(read.err(), Some(MachineError::Unauthorized), "read");
+    refuse(Step::Stop);
+    let stopped = app.machines.stop(machine, StopReason::Idle).await;
+    assert_eq!(stopped, Err(MachineError::Unauthorized), "stop");
+
+    let stopped = app.machines.stop(machine, StopReason::Idle).await;
+    assert_eq!(stopped, Ok(()));
+    refuse(Step::Start);
+    let request = subject.request();
+    let woken = app.machines.ready(&request, machine, made.proven()).await;
+    assert_eq!(woken, Err(MachineError::Unauthorized), "start");
+    refuse(Step::Delete);
+    let removed = app.machines.remove(machine).await;
+    assert_eq!(removed, Err(MachineError::Unauthorized), "delete");
+    assert_eq!(subject.billed().len(), 1);
+    app.remove(machine).await;
+    assert_eq!(subject.billed(), []);
+}
+
 /// MACHINE-004: with the application's own record down, no machine is made,
 /// used or deleted, and none is shown as if it were not retired.
 pub async fn nothing_happens_without_the_record_of_retired_keys(subject: &impl IContractCloud) {
@@ -817,10 +869,10 @@ pub async fn a_machine_is_held_to_its_proof(subject: &impl IContractCloud) {
         .machines
         .ready(&request, &machine, &subject.other_proof())
         .await;
-    assert!(
-        matches!(other, Err(MachineError::AdmissionRejected(_))),
-        "{other:?}"
-    );
+    let Err(MachineError::AdmissionRejected(refused)) = other else {
+        panic!("it was held to nothing: {other:?}");
+    };
+    assert_eq!(refused.cause, RefusalCause::Changed);
 }
 
 /// MACHINE-009: stopping and waking can be asked again after anything, and

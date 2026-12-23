@@ -10,11 +10,15 @@ publish = false
 
 [features]
 default = ["boat"]
-boat = ["dep:sandbox_client", "dep:reqwest", "dep:serde_path_to_error"]
+boat = ["dep:ed25519-dalek", "dep:sandbox_client", "dep:reqwest", "dep:serde_path_to_error"]
 space = ["dep:reqwest"]
 # Agent37 Cloud instances: machines made, woken and stopped through its
 # Sandbox API, and connections over its authenticated SSH tunnel.
-agent37 = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:webpki-roots"]
+agent37 = ["dep:reqwest", "dep:ed25519-dalek", "dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:webpki-roots"]
+# Fly Machines of one app, made, woken and stopped through the Machines API.
+fly = ["dep:reqwest", "dep:rustls"]
+# EC2 instances, made, woken and stopped through the EC2 Query API.
+ec2 = ["dep:reqwest", "dep:rustls", "dep:hmac", "dep:roxmltree"]
 # Docker/Podman-compatible container provider.
 container = []
 # Workspace portability: checkpoints, sync, handoff, recovery, Git worktree
@@ -41,6 +45,8 @@ serde_json = "1"
 serde_path_to_error = { version = "0.1", optional = true }
 socket2 = "0.6"
 sha2 = "0.10"
+hmac = { version = "0.12", optional = true }
+roxmltree = { version = "0.21", optional = true }
 flate2 = { version = "1", optional = true }
 tempfile = "3"
 thiserror = "2"
@@ -52,7 +58,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = { version = "1", optional = true }
 zeroize = "1"
 # Signs for the in-process SSH agent, so a private key is never on disk.
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"], optional = true }
 getrandom = "0.2"
 
 [[bin]]
@@ -60,7 +66,7 @@ name = "workspace-supervisor"
 path = "src/bin/workspace-supervisor.rs"
 
 [dev-dependencies]
-workspace_sdk = { path = ".", features = ["testing"] }
+workspace_sdk = { path = ".", default-features = false, features = ["testing"] }
 axum = "0.8"
 tokio = { version = "1", features = ["test-util"] }
 

@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    super::{
+        environment::EnvironmentIdentity,
+        person::{identity, proven, Person, FAILED},
+    },
+    *,
+};
 use crate::{
     domain::machines::MachineRef,
     ports::IMachines,
@@ -10,9 +16,11 @@ use std::{collections::BTreeMap, time::Duration};
 
 #[path = "cloud_fake.rs"]
 mod cloud_fake;
+#[path = "team_tests.rs"]
+mod team;
 
-fn request(lifetime: Lifetime) -> MachineRequest {
-    MachineRequest::builder("bsh_fixture", lifetime)
+fn request(template: &str, lifetime: Lifetime) -> MachineRequest {
+    MachineRequest::builder(template, lifetime)
         .variables(BTreeMap::from([(
             "WORKSPACE".into(),
             "fixture-workspace".into(),
@@ -199,8 +207,8 @@ fn a_boat_proof_names_its_environment_exactly_and_nothing_else_is_boats() {
 
 #[test]
 fn a_lifetime_is_carried_in_whole_seconds_rounded_up() {
-    let cloud = futures_free_cloud();
-    let spec = |lifetime| cloud.spec(&request(lifetime));
+    let person = person();
+    let spec = |lifetime| person.spec(&request("bsh_fixture", lifetime));
     assert_eq!(spec(Lifetime::Unlimited).unwrap().lifetime(), None);
     assert_eq!(
         spec(Lifetime::Hard(Duration::from_millis(1500)))
@@ -220,14 +228,14 @@ fn a_lifetime_is_carried_in_whole_seconds_rounded_up() {
     );
 }
 
-fn futures_free_cloud() -> BoatCloud {
+fn person() -> Person {
     let config = sandbox_client::ClientConfig::new("fixture-token").unwrap();
     let machines = BoatMachines::for_account(
         sandbox_client::Api::new(config).unwrap(),
         std::sync::Arc::new(NoEvents),
     )
     .unwrap();
-    BoatCloud::new(machines, "agents", "small").unwrap()
+    Person::new(machines, "agents".into(), "small".into()).unwrap()
 }
 struct NoEvents;
 impl super::super::IMachineEvents for NoEvents {
@@ -236,7 +244,7 @@ impl super::super::IMachineEvents for NoEvents {
 
 #[test]
 fn a_cloud_is_refused_an_environment_or_size_boat_could_not_take() {
-    let cloud = futures_free_cloud();
-    assert!(BoatCloud::new(cloud.machines.clone(), "two words", "small").is_err());
-    assert!(BoatCloud::new(cloud.machines, "agents", "").is_err());
+    let person = person();
+    assert!(BoatCloud::new(person.machines().clone(), "two words", "small").is_err());
+    assert!(BoatCloud::new(person.machines().clone(), "agents", "").is_err());
 }

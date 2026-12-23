@@ -167,6 +167,48 @@ const cases = [
     "/\\ settled = \"Returned\" /\\ destination' = \"Removed\"",
     "/\\ destination' = \"Removed\"",
   ],
+  [
+    "machine-wake",
+    "judge-only-before-the-wake",
+    "ReadyWasRead",
+    'phase = "Judging" /\\ Fits /\\ seen.standing = "Running"',
+    'phase = "Judging" /\\ (Fits \\/ woke) /\\ seen.standing = "Running"',
+  ],
+  [
+    "machine-wake",
+    "answer-once-the-wake-is-taken",
+    "ReadyWasRead",
+    'Fits /\\ seen.standing = "Running"',
+    'Fits /\\ (seen.standing = "Running" \\/ woke)',
+  ],
+  [
+    "machine-wake",
+    "stop-what-was-found-running",
+    "OnlyItsOwnWakeIsPutBack",
+    'phase = "Failing" /\\ woke /\\ phase\' = "Failed"',
+    'phase = "Failing" /\\ phase\' = "Failed"',
+  ],
+  [
+    "machine-wake",
+    "leave-a-failed-wake-running",
+    "AFailedWakeIsPutBack",
+    'phase = "Failing" /\\ ~woke /\\ phase\' = "Failed"',
+    'phase = "Failing" /\\ phase\' = "Failed"',
+  ],
+  [
+    "machine-wake",
+    "wake-one-still-stopping",
+    "WakesOnlyTheStopped",
+    'seen.standing = "Stopped" /\\ ~woke',
+    'seen.standing \\in {"Stopping", "Stopped"} /\\ ~woke',
+  ],
+  [
+    "machine-wake",
+    "wake-at-every-look",
+    "OneWake",
+    'seen.standing = "Stopped" /\\ ~woke',
+    'seen.standing = "Stopped" /\\ wakes < 2',
+  ],
 ];
 export const probes = cases.map(([document, name, rule, before, after]) => ({
   document,
