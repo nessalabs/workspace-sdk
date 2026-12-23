@@ -1,7 +1,10 @@
 //! How a repository can be kept on the disk, what is refused of it, and what
 //! happens to one that someone uses meanwhile.
 use super::lab::*;
-use crate::moving::{infrastructure::disk::Fault, IFolder, MoveError, Refusal, Why};
+use crate::moving::{
+    infrastructure::{disk::Fault, layout::holds_repository},
+    IFolder, MoveError, Refusal, Why,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -55,7 +58,9 @@ async fn what_could_not_come_back_does_not_leave() {
     type Make = fn(&Lab);
     let layouts: [(&str, Make); 11] = [
         (
-            ".: refs/heads/old only stands for another branch, and other worktrees share it, or it is kept elsewhere",
+            ".: the refs/heads/old only stands for refs/heads/main, and worktrees share the repository, \
+             or it is kept elsewhere. Check out refs/heads/main wherever refs/heads/old is, then \
+             remove the name with `git symbolic-ref -d refs/heads/old`",
             |lab| {
                 first(&lab.a);
                 worktree(lab, &lab.a);
@@ -484,7 +489,7 @@ async fn a_second_name_for_a_branch_does_not_arrive_where_worktrees_share_branch
     commit(&lab.b, "from the box");
     rename_and_keep_the_name(&lab.b);
     let why = refusal(lab.carry("two", &lab.b, &lab.a).await);
-    assert!(why.contains("refs/heads/main"), "{why}");
+    assert!(why.contains("the arriving refs/heads/main"), "{why}");
     lab.give_up("two", &lab.b, &lab.a).await.unwrap();
     assert_eq!(git(&lab.a, &["for-each-ref"]), refs);
     git(&lab.b, &["symbolic-ref", "-d", "refs/heads/main"]);
@@ -519,6 +524,33 @@ async fn a_second_name_for_a_branch_goes_there_and_comes_back_without_worktrees(
         assert_eq!(now(&lab.a), now(&lab.b));
         assert_eq!(git(&lab.a, &["status", "--short"]), "");
     }
+}
+
+#[tokio::test]
+async fn what_the_refusal_of_a_second_name_says_helps() {
+    let lab = Lab::new();
+    first(&lab.a);
+    worktree(&lab, &lab.a);
+    git(
+        &lab.a,
+        &["symbolic-ref", "refs/heads/old", "refs/heads/main"],
+    );
+    git(&lab.a, &["checkout", "-q", "old"]);
+    refusal(lab.carry("one", &lab.a, &lab.b).await);
+    lab.give_up("one", &lab.a, &lab.b).await.unwrap();
+    git(&lab.a, &["checkout", "-q", "main"]);
+    git(&lab.a, &["symbolic-ref", "-d", "refs/heads/old"]);
+    lab.carry("two", &lab.a, &lab.b).await.unwrap();
+    git(&lab.b, &["rev-parse", "--verify", "HEAD"]);
+}
+
+#[test]
+fn a_repository_is_found_as_a_disk_that_ignores_case_would() {
+    let lab = Lab::new();
+    write(&lab.a, "cache/.gitignore", "");
+    assert!(!holds_repository(&lab.a).unwrap());
+    write(&lab.a, "cache/tool/.GIT/HEAD", "");
+    assert!(holds_repository(&lab.a).unwrap());
 }
 
 #[tokio::test]

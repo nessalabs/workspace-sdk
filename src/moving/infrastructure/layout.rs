@@ -44,7 +44,7 @@ pub(crate) fn own_git_stays(
     for path in repositories {
         if path.is_empty() && stays_in_place(git, root)? {
             stays = true;
-            can_stay(&git.refs(root)?)?;
+            can_stay("the", &git.refs(root)?)?;
         }
         let at = root.join(path);
         let own = at.join(".git");
@@ -83,19 +83,21 @@ pub(crate) fn stays_in_place(git: &Git, root: &Path) -> Result<bool> {
 /// Make sure that a repository with `refs` can be changed where it is. While a
 /// branch only stands for another one, git says of `HEAD` and of each worktree
 /// where that ends. A move can change that, and then nobody can tell what
-/// someone had checked out.
-pub(crate) fn can_stay(refs: &BTreeMap<String, String>) -> Result<()> {
-    let stands_for = |(name, value): &(&String, &String)| {
-        name.starts_with("refs/heads/") && value.starts_with("ref: ")
-    };
-    match refs.iter().find(stands_for) {
-        Some((name, _)) => {
-            let why = "other worktrees share it, or it is kept elsewhere";
-            Err(refused(
-                "",
-                &format!("{name} only stands for another branch, and {why}"),
-            ))
-        }
+/// someone had checked out. `whose` says where the refs are from.
+pub(crate) fn can_stay(whose: &str, refs: &BTreeMap<String, String>) -> Result<()> {
+    let mut branches = refs
+        .iter()
+        .filter(|(name, _)| name.starts_with("refs/heads/"));
+    match branches.find_map(|(name, value)| Some((name, value.strip_prefix("ref: ")?))) {
+        // Removed while it is checked out, it would leave no commit there.
+        Some((name, other)) => Err(refused(
+            "",
+            &format!(
+                "{whose} {name} only stands for {other}, and worktrees share the repository, \
+                 or it is kept elsewhere. Check out {other} wherever {name} is, then remove \
+                 the name with `git symbolic-ref -d {name}`"
+            ),
+        )),
         None => Ok(()),
     }
 }

@@ -58,7 +58,7 @@ impl Plan {
         let there = before.repository_paths();
         all_come_back(root, git_stays, &there, &incoming.repository_paths())?;
         if let Some(arriving) = incoming.repository("").filter(|_| git_stays) {
-            can_stay(&arriving.refs)?;
+            can_stay("the arriving", &arriving.refs)?;
         }
         let mut repositories = BTreeMap::new();
         for wanted in &incoming.repositories {

@@ -12,6 +12,7 @@ An independent code-quality reviewer (Q) and a separate adversarial reviewer (A)
 | --- | --- | --- | --- | --- | --- |
 | 1 | `e8de2e5` | not counted | not counted | Neither accepted | What the disk and git can do was assumed instead of asked: crashes between two steps, rules from the other machine, files only staged |
 | 2 | `3bf2c41` | 8 | 9 | Neither accepted | The repository that was there was changed where it is, so undoing it could go wrong in many ways |
+| 9 | `075e037`, all fixes since the merge | 0 | 1 | One fresh reviewer: nothing is lost or stuck; wrong advice in a text. Corrected, and not read again | The advice forgot that the name may be checked out |
 | 3 | `d54ad04` | 5 | 9 | A did not accept; Q accepted with two fixes | Each unusual way of keeping a repository was handled where it was met, and some were not |
 | 4 | `a292787` | 4 | 8 | The new structure held; A and Q accepted once the findings were fixed | Repositories that other worktrees share: undoing asked fewer questions than doing |
 | 5 | `b640405` | 0 | 4 | A and Q accepted once the findings were fixed | Which branches stay was decided twice when undoing, and one name stood for two ways of comparing |
@@ -65,6 +66,8 @@ All on Linux with git 2.43 and Rust 1.97, debug builds, without network. The ver
 | Every command of `scripts/quality-gate.sh`, one by one | Passed, except `terminal_path_search_skips_a_non_executable_shadow_before_a_valid_program`, which fails as root, because root passes over file permissions. It passes as root without that right (`setpriv --bounding-set=-dac_override,-dac_read_search`). It is not part of this change |
 
 Tests that call `ssh` need its client installed.
+
+After the fixes of rounds 6 to 9, on the version that the state page names now: 120 tests under `moving::` as a user without special rights and the one on a small disk; seeds 6000 to 6500 on the version of round 9 and 7000 to 7100 on this one; the library's tests with all features; the test that kills the processes at both ends; `clippy` for three feature sets; the documentation build; and the model. Removing each new check made a test fail.
 
 ## Limits
 
