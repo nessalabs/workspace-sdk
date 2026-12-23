@@ -356,11 +356,16 @@ async fn killed_supervisor_is_lost_and_same_id_never_relaunches() {
     unsafe {
         libc::kill(values.supervisor_pid, libc::SIGKILL);
     }
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(matches!(
-        backend.runs().unwrap().inspect_run(&run).await.unwrap(),
-        RunState::Lost { .. }
-    ));
+    // It counts as alive until the system has closed its files.
+    let mut state = backend.runs().unwrap().inspect_run(&run).await.unwrap();
+    for _ in 0..150 {
+        if !state.is_active() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = backend.runs().unwrap().inspect_run(&run).await.unwrap();
+    }
+    assert!(matches!(state, RunState::Lost { .. }), "{state:?}");
     backend
         .runs()
         .unwrap()
