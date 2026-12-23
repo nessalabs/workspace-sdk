@@ -609,7 +609,11 @@ impl IMachineCloud for StandInCloud {
             if account.has(Flaw::HidesSnapshots) {
                 return Ok(Vec::new());
             }
-            Ok(account.snapshots.iter().map(|(s, _)| s.clone()).collect())
+            let mut kept: Vec<_> = account.snapshots.iter().map(|(s, _)| s.clone()).collect();
+            if account.has(Flaw::FindsLoosely) {
+                kept.extend(kept.clone());
+            }
+            Ok(kept)
         })
         .await
         .known()
@@ -659,11 +663,12 @@ impl IMachineCloud for StandInCloud {
             let forgetful = account.has(Flaw::ForgetsEnded);
             let careless = account.has(Flaw::ArrivesBeforeRefusing);
             let machine = account.known(&id)?;
-            machine.hold(&checkpoint.moving, forgetful)?;
-            machine.files = files;
             if careless {
+                machine.files = files;
                 return Err(MachineError::NotRunning);
             }
+            machine.hold(&checkpoint.moving, forgetful)?;
+            machine.files = files;
             Ok(())
         })
         .await

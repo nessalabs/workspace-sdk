@@ -16,6 +16,14 @@ use std::future::Future;
 async fn fails(test: impl Future<Output = ()> + Send + 'static) -> bool {
     tokio::spawn(test).await.is_err()
 }
+/// What a contract test says when it panics.
+async fn complaint(test: impl Future<Output = ()> + Send + 'static) -> String {
+    let panicked = tokio::spawn(test)
+        .await
+        .expect_err("it passes")
+        .into_panic();
+    *panicked.downcast::<String>().expect("a formatted message")
+}
 
 macro_rules! caught {
     ($($name:ident: $flaw:ident by $case:ident;)*) => {
@@ -52,8 +60,6 @@ caught! {
     a_lifetime_that_is_not_passed_on: IgnoresLifetime by a_machine_is_given_what_was_asked_for;
     a_machine_of_another_template_that_is_admitted: AdmitsAnything by a_machine_that_is_not_what_was_asked_for_is_refused;
     an_unknown_template_that_is_called_known: KnowsEverything by what_a_cloud_cannot_do_is_told_first;
-    a_change_reported_as_none: HoldsBeforeRefusing by an_error_that_says_nothing_happened_is_true;
-    an_arrival_reported_as_none: ArrivesBeforeRefusing by an_error_that_says_nothing_happened_is_true;
 }
 
 #[tokio::test(start_paused = true)]
@@ -66,6 +72,23 @@ async fn a_search_that_answers_too_much_reaches_no_other_machine() {
 async fn a_list_that_names_a_machine_twice_shows_it_once() {
     let loose = StandInCloud::new().with_flaw(Flaw::FindsLoosely);
     contract::every_machine_is_listed(&loose).await;
+    let loose = StandInCloud::new().with_flaw(Flaw::FindsLoosely);
+    contract::a_snapshot_is_taken_once(&loose).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_reported_as_none() {
+    for flaw in [Flaw::HoldsBeforeRefusing, Flaw::ArrivesBeforeRefusing] {
+        let flawed = StandInCloud::new().with_flaw(flaw);
+        let test = async move {
+            contract::an_error_that_says_nothing_happened_is_true(&flawed).await;
+        };
+        let complaint = complaint(test).await;
+        assert!(
+            complaint.contains("says that nothing happened"),
+            "{complaint}"
+        );
+    }
 }
 
 /// An application's machines on a cloud with `flaw` that already has one of

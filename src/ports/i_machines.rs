@@ -25,6 +25,22 @@ use std::sync::Arc;
 /// whether the key was given up. The caller sends the operations on one key one
 /// after another. Operations on different keys are independent.
 ///
+/// # When a machine may be removed
+///
+/// No answer is by itself a reason to remove a machine: it may hold work, and
+/// only the caller knows whether it ever saved an answer for the key.
+///
+/// - It never did: nothing was done on the machine. After a refusal, or
+///   [`MachineError::Ambiguous`], [`Self::remove`] the key and use a new one.
+/// - It did: the disk may hold work. Go on with the saved [`MachineRef`],
+///   whose id is found even when other machines carry the key too. Stop a
+///   machine that is refused, and let a person decide: [`Self::remove`]
+///   deletes everything the key names, never only the extra one.
+///
+/// So save the answer of [`Self::create`] before the first [`Self::ready`].
+///
+/// # Which machine an operation acts on
+///
 /// An operation acts on a machine only if it carries the key it was asked
 /// by. The id in a [`MachineRef`] only saves a search: when it names nothing,
 /// or a machine without the key, the key alone decides. No
@@ -48,16 +64,15 @@ pub trait IMachines: Send + Sync {
 
     /// The machine made from `request` under `key`: one an earlier attempt
     /// with `key` made, or a new one. A machine found or made that is not
-    /// what `request` asks for, as far as its cloud reports what it runs, is answered with [`Made::refusal`] set, not as
-    /// an error, and is never used as it is.
+    /// what `request` asks for, as far as its cloud reports what it
+    /// runs, is answered with [`Made::refusal`] set, not as an error. Never use
+    /// it as it is; whether it may be removed is said above.
     ///
     /// This is for getting a machine, not for using one again: once an answer
     /// without a refusal was saved, pass it to [`Self::ready`]. A machine is
     /// judged by the account as it stands now, so one that was admitted and
     /// used can be refused later, for example after its environment was
-    /// edited. Only the caller knows which it is. Remove a refused machine
-    /// if no answer for its key was ever saved; otherwise its disk may hold
-    /// work, so stop it and let a person decide. One refused as
+    /// edited. One refused as
     /// [`crate::domain::machines::RefusalCause::Pending`] passes: stop it and
     /// ask again.
     ///
@@ -66,8 +81,8 @@ pub trait IMachines: Send + Sync {
     ///
     /// # Errors
     /// [`MachineError::ProvisioningUncertain`] when a machine may have been
-    /// made, or is still being made: ask again with the same key and request,
-    /// or remove the key. [`MachineError::Ambiguous`] when more than one
+    /// made, or is still being made: ask again with the same key and request.
+    /// [`MachineError::Ambiguous`] when more than one
     /// carries the key. [`MachineError::KeyRetired`] once the key was given
     /// up, also while this was being asked.
     async fn create(
@@ -150,7 +165,7 @@ pub trait IMachines: Send + Sync {
     /// [`MachineError::KeyTaken`] when `key` names a snapshot of another
     /// machine; [`MachineError::Ambiguous`] when it names several, because an
     /// attempt that got no answer landed later. The one already answered is
-    /// still good.
+    /// still good; [`Self::delete_snapshot`] deletes them all.
     /// [`MachineError::ProvisioningUncertain`] when one may have been taken:
     /// ask again with the same key. [`MachineError::TooLarge`] past the
     /// limit; [`MachineError::NotRunning`] when the cloud needs it running.
@@ -184,7 +199,8 @@ pub trait IMachines: Send + Sync {
     /// # Errors
     /// [`MachineError::Held`] when it is held for another move;
     /// [`MachineError::MoveEnded`] once it was released from this one. After
-    /// any other error it may be stopped and held: ask again, or release it.
+    /// any other error it may be stopped and held: ask again, or save the
+    /// decision to give the move up and release it.
     async fn leave(
         &self,
         machine: &MachineRef,
@@ -198,7 +214,9 @@ pub trait IMachines: Send + Sync {
     /// [`MachineError::Held`] when it is held for another move;
     /// [`MachineError::MoveEnded`] once it was released from this one: its new
     /// work is never replaced; [`MachineError::InvalidInput`] for the machine
-    /// the checkpoint came from. After any other error, ask again or remove it.
+    /// the checkpoint came from. After any other error, ask again. To give the
+    /// move up instead, save that decision first, and only then remove this
+    /// machine and release the other.
     async fn arrive(
         &self,
         machine: &MachineRef,

@@ -99,8 +99,9 @@ pub trait IMachineCloud: Send + Sync {
     ) -> Result<Submitted<Made>, MachineError>;
 
     /// Judge machine `id`, found carrying `key`, as [`Self::submit`] judges
-    /// one it made from `request`. Someone may be working on it, so what
-    /// could not be read is an error and never a refusal. One refused as
+    /// one it made from `request`. Someone may be working on it, so an
+    /// answer that made no sense is an error and never a refusal, here and in
+    /// [`Self::ready`]. One refused as
     /// [`crate::domain::machines::RefusalCause::Pending`] is admitted once it
     /// was stopped, and [`Self::ready`] then settles it.
     ///

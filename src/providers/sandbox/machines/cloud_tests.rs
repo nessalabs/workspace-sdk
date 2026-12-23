@@ -99,6 +99,18 @@ async fn a_vm_with_a_wipe_pending_passes_once_it_was_stopped() {
         .await
         .unwrap();
 
+    // A receipt that makes no sense never reads as a changed machine.
+    boat.set(&id, "access", "shared".into());
+    let ready = machines.ready(&request, made.machine(), made.proven());
+    assert_eq!(ready.await, Err(MachineError::Provider));
+    boat.set(&id, "access", "owner".into());
+
+    // A wipe never ends on a VM that failed.
+    boat.set(&id, "state", "error".into());
+    boat.set(&id, "wipePendingUntilRestart", true.into());
+    let failed = machines.create(&request, &key()).await.unwrap();
+    assert_eq!(failed.refusal().unwrap().cause, RefusalCause::Failed);
+
     // The restart makes the checks the wipe came before.
     boat.set(&id, "state", "archived".into());
     boat.set(&id, "wipePendingUntilRestart", true.into());

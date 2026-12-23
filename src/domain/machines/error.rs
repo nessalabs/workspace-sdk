@@ -73,8 +73,9 @@ pub enum MachineError {
     #[error("provisioning uncertain")]
     ProvisioningUncertain,
     /// More than one machine carries the key, or more than one snapshot, and
-    /// none is chosen. Asking again does not settle it: remove what the key
-    /// names and use a new key.
+    /// none is chosen. Asking again does not settle it. What to do is said at
+    /// [`crate::ports::IMachines`] for machines, and at
+    /// [`crate::ports::IMachines::take_snapshot`] for snapshots.
     #[error("ambiguous: the key names more than one")]
     Ambiguous,
     /// The machine did not become ready, or stop, within the budget.

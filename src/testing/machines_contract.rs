@@ -384,105 +384,112 @@ pub async fn a_machine_that_is_not_what_was_asked_for_is_refused(subject: &impl 
 async fn standing(app: &Application, subject: &impl IContractCloud, key: &MachineKey) -> String {
     let retired = app.retired.retired(std::slice::from_ref(key)).await;
     let view = app.view(&MachineRef::new(key.clone())).await;
-    let snapshots = match app.machines.limits().snapshots {
+    let limits = app.machines.limits();
+    let snapshots = match limits.snapshots {
         Some(_) => app.machines.snapshots().await.expect("a working list"),
         None => Vec::new(),
     };
     let billed = under(subject, key);
-    format!("{retired:?} {view:?} {snapshots:?} {billed:?}")
+    let files: Vec<_> = match limits.snapshots.is_some() || limits.moves {
+        true => billed.iter().map(|id| subject.files(id)).collect(),
+        false => Vec::new(),
+    };
+    format!("{retired:?} {view:?} {snapshots:?} {billed:?} {files:?}")
 }
-/// `failed` says that nothing happened only if nothing did.
-async fn truthful<T: std::fmt::Debug>(
-    app: &Application,
-    subject: &impl IContractCloud,
-    key: &MachineKey,
-    before: String,
-    failed: &Result<T, MachineError>,
-) {
-    if let Err(error) = failed {
-        if error.applied() == Applied::No {
-            let after = standing(app, subject, key).await;
-            assert_eq!(after, before, "{error:?} says that nothing happened");
+/// An application whose errors about one machine are checked.
+struct Honest<'a, S> {
+    app: &'a Application,
+    subject: &'a S,
+    key: &'a MachineKey,
+}
+impl<S: IContractCloud> Honest<'_, S> {
+    /// Ask until it is answered, the first time with `troubles`. An error
+    /// that says that nothing happened is checked every time.
+    async fn asks<T, F: Future<Output = Result<T, MachineError>>>(
+        &self,
+        troubles: &[(Step, Trouble)],
+        ask: impl Fn() -> F,
+    ) -> T {
+        let mut troubles = troubles;
+        let mut last = None;
+        for _ in 0..ATTEMPTS {
+            let before = standing(self.app, self.subject, self.key).await;
+            for (step, trouble) in std::mem::take(&mut troubles) {
+                self.subject.trouble(*step, *trouble);
+            }
+            let error = match ask().await {
+                Ok(answer) => return answer,
+                Err(error) => error,
+            };
+            if error.applied() == Applied::No {
+                let after = standing(self.app, self.subject, self.key).await;
+                assert_eq!(after, before, "{error:?} says that nothing happened");
+            }
+            last = Some(error);
+            tokio::time::sleep(PAUSE).await;
         }
+        panic!("asking again never helped: {last:?}");
     }
 }
-/// Whatever goes wrong with one request of an operation, after others of it
-/// took effect: [`MachineError::applied`] never says `No` when something
-/// changed.
+/// MACHINE-012: whatever goes wrong with one request of an operation, after
+/// others of it took effect, [`MachineError::applied`] never says `No` when
+/// something changed.
 pub async fn an_error_that_says_nothing_happened_is_true(subject: &impl IContractCloud) {
-    let app = Application::new(subject);
+    let app = &Application::new(subject);
     let machines = &app.machines;
-    let request = subject.request();
+    let request = &subject.request();
     for (index, trouble) in Trouble::PASSING.into_iter().enumerate() {
         let key = |name: &str| key(&format!("truth-{name}-{index}"));
         // The machine was made without an answer, and is read after that.
         for (name, first) in [("lost", Trouble::LoseAnswer), ("made", Trouble::Nothing)] {
-            let key = key(name);
-            let before = standing(&app, subject, &key).await;
-            subject.trouble(Step::Create, first);
-            subject.trouble(Step::Read, trouble);
-            let created = machines.create(&request, &key).await;
-            truthful(&app, subject, &key, before, &created).await;
-            app.make(subject, &key).await;
+            let key = &key(name);
+            let honest = Honest { app, subject, key };
+            let troubles = [(Step::Create, first), (Step::Read, trouble)];
+            let create = || machines.create(request, key);
+            honest.asks(&troubles, create).await;
         }
 
         let made = app.make(subject, &key("lost")).await;
         let (machine, key) = (made.machine(), made.machine().key());
+        let honest = Honest { app, subject, key };
         for step in [Step::Read, Step::Stop] {
-            let before = standing(&app, subject, key).await;
-            subject.trouble(step, trouble);
-            let stopped = machines.stop(machine, StopReason::Idle).await;
-            truthful(&app, subject, key, before, &stopped).await;
+            let stop = || machines.stop(machine, StopReason::Idle);
+            honest.asks(&[(step, trouble)], stop).await;
         }
-        again(|| machines.stop(machine, StopReason::Idle)).await;
         app.reaches(machine, MachineState::Stopped).await;
         for step in [Step::Read, Step::Start] {
-            let before = standing(&app, subject, key).await;
-            subject.trouble(step, trouble);
-            let ready = machines.ready(&request, machine, made.proven()).await;
-            truthful(&app, subject, key, before, &ready).await;
+            let ready = || machines.ready(request, machine, made.proven());
+            honest.asks(&[(step, trouble)], ready).await;
         }
-        again(|| machines.ready(&request, machine, made.proven())).await;
         if machines.limits().snapshots.is_some() {
-            let name = SnapshotKey::new(format!("contract-truth-{index}")).unwrap();
-            let before = standing(&app, subject, key).await;
-            subject.trouble(Step::TakeSnapshot, trouble);
-            let taken = machines.take_snapshot(machine, &name).await;
-            truthful(&app, subject, key, before, &taken).await;
-            again(|| machines.take_snapshot(machine, &name)).await;
-            let before = standing(&app, subject, key).await;
-            subject.trouble(Step::DeleteSnapshot, trouble);
-            let deleted = machines.delete_snapshot(&name).await;
-            truthful(&app, subject, key, before, &deleted).await;
+            let name = &SnapshotKey::new(format!("contract-truth-{index}")).unwrap();
+            let take = || machines.take_snapshot(machine, name);
+            honest.asks(&[(Step::TakeSnapshot, trouble)], take).await;
+            let delete = || machines.delete_snapshot(name);
+            honest
+                .asks(&[(Step::DeleteSnapshot, trouble)], delete)
+                .await;
         }
         if machines.limits().moves {
-            let moving = MoveKey::new(format!("contract-truth-{index}")).unwrap();
-            let before = standing(&app, subject, key).await;
-            subject.trouble(Step::Leave, trouble);
-            let left = machines.leave(machine, &moving).await;
-            truthful(&app, subject, key, before, &left).await;
-            let checkpoint = again(|| machines.leave(machine, &moving)).await;
+            let moving = &MoveKey::new(format!("contract-truth-{index}")).unwrap();
+            assert!(subject.work(id(&made), "all the work"));
+            let leave = || machines.leave(machine, moving);
+            let checkpoint = &honest.asks(&[(Step::Leave, trouble)], leave).await;
 
             let target = self::key(&format!("truth-target-{index}"));
             let target = app.make(subject, &target).await;
-            let (target, key) = (target.machine(), target.machine().key());
-            let before = standing(&app, subject, key).await;
-            subject.trouble(Step::Arrive, trouble);
-            let arrived = machines.arrive(target, &checkpoint).await;
-            truthful(&app, subject, key, before, &arrived).await;
-            again(|| machines.arrive(target, &checkpoint)).await;
-            let before = standing(&app, subject, key).await;
-            subject.trouble(Step::Release, trouble);
-            let released = machines.release(target, &moving).await;
-            truthful(&app, subject, key, before, &released).await;
+            let target = target.machine();
+            let key = target.key();
+            let honest = Honest { app, subject, key };
+            let arrive = || machines.arrive(target, checkpoint);
+            honest.asks(&[(Step::Arrive, trouble)], arrive).await;
+            let release = || machines.release(target, moving);
+            honest.asks(&[(Step::Release, trouble)], release).await;
         }
 
         // The deletion is taken, and the read that would confirm it fails.
-        let before = standing(&app, subject, key).await;
-        subject.trouble(Step::Read, Trouble::Nothing);
-        subject.trouble(Step::Read, trouble);
-        let removed = machines.remove(machine).await;
-        truthful(&app, subject, key, before, &removed).await;
+        let troubles = [(Step::Read, Trouble::Nothing), (Step::Read, trouble)];
+        honest.asks(&troubles, || machines.remove(machine)).await;
         app.remove(machine).await;
     }
 }

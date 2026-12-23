@@ -64,7 +64,7 @@ impl TryFrom<ProvenRecord> for Proven {
 }
 
 /// Why a machine is refused. A refused machine is never used as it is.
-/// Whether it may be removed is said at [`crate::ports::IMachines::create`].
+/// Whether it may be removed is said at [`crate::ports::IMachines`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalCause {
     /// It does not carry the caller's key: it may be someone else's. An
@@ -75,8 +75,9 @@ pub enum RefusalCause {
     WrongImage,
     /// What it runs changed since it was admitted.
     Changed,
-    /// Its cloud did not prove what it runs: a missing digest or an
-    /// unreadable or late receipt.
+    /// Its cloud did not prove what it runs: it names no digest, or its
+    /// environment cannot be checked. An answer that made no sense is an
+    /// error instead.
     Unproven,
     /// Its cloud does not enforce the lifetime asked for.
     LifetimeNotEnforced,
@@ -99,7 +100,8 @@ pub struct Refused {
 
 /// What a creation answered: the machine, what it was proven to run, and
 /// whether it was refused. A refused machine is still named, so the caller
-/// can record it and remove it.
+/// can record it; whether it may be removed is said at
+/// [`crate::ports::IMachines`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Made {
     machine: MachineRef,

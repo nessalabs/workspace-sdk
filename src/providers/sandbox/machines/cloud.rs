@@ -136,9 +136,8 @@ impl IMachineCloud for BoatCloud {
             .collect();
         let spec = self.spec(request)?.with_labels(labels);
         match self.machines.create(&spec, key.as_str()).await {
-            // Made, and not read back: found and judged again by its key,
-            // rather than refused for good.
-            Ok(created) if unread(&created) => Ok(Submitted::Unknown),
+            // `adopt` is the one judge of a machine: it is found by its key.
+            Ok(created) if created.refusal().is_some() => Ok(Submitted::Unknown),
             Ok(created) => Ok(Submitted::Named(made(&created, key)?)),
             Err(MachineFailure::ProvisioningUncertain) => Ok(Submitted::Unknown),
             Err(failure) => Err(error(failure)),
@@ -163,18 +162,23 @@ impl IMachineCloud for BoatCloud {
         let mut created = self.machines.adopt(&spec, id).await.map_err(error)?;
         // A receipt that makes no sense says nothing about the machine, which
         // someone may be working on: that is a failure, never a refusal.
-        if unread(&created) {
+        if created.refusal().is_some_and(unread) {
             created = self.machines.adopt(&spec, id).await.map_err(error)?;
         }
-        if unread(&created) {
+        if created.refusal().is_some_and(unread) {
             return Err(MachineError::Provider);
         }
         let made = made(&created, key)?;
         let refusal = match (state, made.refusal()) {
-            (MachineState::Failed, None) => Some(Refused {
-                cause: RefusalCause::Failed,
-                detail: "failed",
-            }),
+            // Its wipe never ends either.
+            (MachineState::Failed, refusal)
+                if refusal.is_none_or(|refused| refused.cause == RefusalCause::Pending) =>
+            {
+                Some(Refused {
+                    cause: RefusalCause::Failed,
+                    detail: "failed",
+                })
+            }
             // Only a restart ends the wipe, and `ready` restarts it and then
             // makes every check.
             (MachineState::Stopping | MachineState::Stopped, Some(refused))
@@ -233,13 +237,11 @@ impl IMachineCloud for BoatCloud {
 
 /// Whether a VM was refused only because its receipt could not be read, which
 /// one bad answer is enough for.
-fn unread(created: &Created) -> bool {
-    created.refusal().is_some_and(|refused| {
-        matches!(
-            refused.cause(),
-            AdmissionRefusal::ReceiptUnavailable | AdmissionRefusal::InvalidReceipt
-        )
-    })
+fn unread(rejection: &AdmissionRejection) -> bool {
+    matches!(
+        rejection.cause(),
+        AdmissionRefusal::ReceiptUnavailable | AdmissionRefusal::InvalidReceipt
+    )
 }
 
 /// `vm` as every cloud reports one.
@@ -344,6 +346,9 @@ fn error(failure: MachineFailure) -> MachineError {
         MachineFailure::Provider | MachineFailure::CleanupUncertain => MachineError::Provider,
         MachineFailure::Missing => MachineError::Missing,
         MachineFailure::EnvironmentUnavailable => MachineError::EnvironmentUnavailable,
+        MachineFailure::AdmissionRejected(rejection) if unread(&rejection) => {
+            MachineError::Provider
+        }
         MachineFailure::AdmissionRejected(rejection) => {
             MachineError::AdmissionRejected(refused(&rejection))
         }

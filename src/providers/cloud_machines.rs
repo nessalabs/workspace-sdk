@@ -126,7 +126,7 @@ impl CloudMachines {
     /// Every machine carrying `key`: an adapter's search is not trusted to
     /// have compared it exactly.
     async fn keyed(&self, key: &MachineKey) -> Result<Vec<Seen>, MachineError> {
-        let mut found = once(self.cloud.find(key).await?);
+        let mut found = once(self.cloud.find(key).await?, |seen| &seen.id);
         found.retain(|seen| seen.key.as_ref() == Some(key));
         Ok(found)
     }
@@ -184,11 +184,15 @@ async fn within<T>(
         .unwrap_or(Err(spent))
 }
 
-/// `found` with each machine once: a list read in pages can repeat one.
-fn once(mut found: Vec<Seen>) -> Vec<Seen> {
+/// `found` with each `id` once: a list read in pages can repeat one.
+fn once<T>(mut found: Vec<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
     let mut ids = BTreeSet::new();
-    found.retain(|seen| ids.insert(seen.id.clone()));
+    found.retain(|one| ids.insert(id(one).to_owned()));
     found
+}
+/// Every snapshot `cloud` keeps for this SDK.
+async fn snapshots(cloud: &dyn IMachineCloud) -> Result<Vec<Snapshot>, MachineError> {
+    Ok(once(cloud.snapshots().await?, |snapshot| &snapshot.id))
 }
 
 /// An error unless `offered`.
@@ -259,7 +263,7 @@ impl ICreationSite for SnapshotSite<'_> {
         Idempotency::Tagged
     }
     async fn find(&self, _key: &str) -> Result<Vec<Snapshot>, MachineError> {
-        let mut found = self.cloud.snapshots().await?;
+        let mut found = snapshots(self.cloud).await?;
         // Several under one key are answered as several, as for machines.
         found.retain(|snapshot| &snapshot.key == self.key);
         if found.iter().any(|kept| &kept.machine != self.machine) {
@@ -445,7 +449,7 @@ impl IMachines for CloudMachines {
         self.within(MachineError::Timeout, async {
             let mut inventory = Inventory::default();
             let mut keyed = Vec::new();
-            for seen in once(self.cloud.list().await?) {
+            for seen in once(self.cloud.list().await?, |seen| &seen.id) {
                 if !seen.labels.contain(labels) {
                     continue;
                 }
@@ -520,7 +524,7 @@ impl IMachines for CloudMachines {
     }
     async fn snapshots(&self) -> Result<Vec<Snapshot>, MachineError> {
         needs(self.limits().snapshots.is_some(), Need::Snapshots)?;
-        self.within(MachineError::Timeout, self.cloud.snapshots())
+        self.within(MachineError::Timeout, snapshots(self.cloud.as_ref()))
             .await
     }
     async fn leave(
