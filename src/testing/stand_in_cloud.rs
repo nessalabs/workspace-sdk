@@ -125,6 +125,12 @@ pub(super) enum Flaw {
     KnowsEverything,
     /// A part of the move is done before it is refused, as if nothing was.
     HoldsBeforeRefusing,
+    /// A creation answers with some other machine's id.
+    NamesAnother,
+    /// A machine found by its key turns out not to carry it.
+    Disowns,
+    /// A refused deletion reads as the caller's mistake.
+    BlamesTheCaller,
     /// A search by key also answers machines with other keys, and each one
     /// twice. The SDK looks again itself, so nothing goes wrong.
     FindsLoosely,
@@ -263,7 +269,16 @@ impl Account {
         key: &MachineKey,
     ) -> Result<Made, MachineError> {
         let any = self.has(Flaw::AdmitsAnything);
+        let disowns = self.has(Flaw::Disowns);
         let machine = self.known(id)?;
+        if disowns {
+            let refusal = Refused {
+                cause: RefusalCause::WrongOwner,
+                detail: "wrong_owner",
+            };
+            let proven = proof(&machine.template)?;
+            return Ok(Made::new(key.clone(), id, proven, Some(refusal)));
+        }
         let refusal = (machine.template != request.template() && !any).then_some(Refused {
             cause: RefusalCause::WrongImage,
             detail: "wrong_template",
@@ -432,6 +447,12 @@ impl IMachineCloud for StandInCloud {
                 }
             })
             .await;
+        if self.account().has(Flaw::NamesAnother) {
+            let another = self.account().machines[0].seen.id.clone();
+            let proven = proof(request.template())?;
+            let made = Made::new(key.clone(), another, proven, None);
+            return Ok(Submitted::Named(made));
+        }
         match asked {
             Asked::Lost if self.account().has(Flaw::LostIsRefused) => Err(MachineError::Funds),
             // An answer can also be well formed and wrong: it names a machine
@@ -498,6 +519,9 @@ impl IMachineCloud for StandInCloud {
     async fn delete(&self, id: &str) -> Result<(), MachineError> {
         let id = id.to_owned();
         self.ask(Step::Delete, move |account| {
+            if account.has(Flaw::BlamesTheCaller) {
+                return Err(MachineError::InvalidInput);
+            }
             if !account.has(Flaw::NeverDeletes) {
                 account.machines.retain(|machine| machine.seen.id != id);
             }

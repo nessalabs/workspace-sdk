@@ -3,6 +3,12 @@
 use super::{
     machines_contract as contract,
     stand_in_cloud::{Flaw, StandInCloud},
+    IContractCloud, MemoryRetiredKeys,
+};
+use crate::{
+    domain::machines::{Applied, MachineError, MachineKey, MachineRef},
+    ports::IMachines,
+    providers::CloudMachines,
 };
 use std::future::Future;
 
@@ -53,4 +59,33 @@ caught! {
 async fn a_search_that_answers_too_much_reaches_no_other_machine() {
     let loose = StandInCloud::new().with_flaw(Flaw::FindsLoosely);
     contract::other_machines_are_never_touched(&loose).await;
+}
+
+/// An application's machines on a cloud with `flaw` that already has one of
+/// someone else's, and one that carries the key when `mine`.
+fn on(flaw: Flaw, mine: bool) -> (StandInCloud, CloudMachines, MachineKey) {
+    let cloud = StandInCloud::new().with_flaw(flaw);
+    let key = MachineKey::new("a-flawed-cloud").unwrap();
+    cloud.plant(None);
+    if mine {
+        cloud.plant(Some(&key));
+    }
+    let machines = CloudMachines::builder(cloud.clone(), MemoryRetiredKeys::default());
+    (cloud, machines.build().unwrap(), key)
+}
+
+#[tokio::test]
+async fn a_machine_that_is_not_the_callers_is_never_handed_out() {
+    for (flaw, mine) in [(Flaw::NamesAnother, false), (Flaw::Disowns, true)] {
+        let (cloud, machines, key) = on(flaw, mine);
+        let made = machines.create(&cloud.request(), &key).await;
+        assert_eq!(made, Err(MachineError::ProvisioningUncertain));
+    }
+}
+
+#[tokio::test]
+async fn a_removal_answers_for_the_retired_key_whatever_the_adapter_says() {
+    let (_, machines, key) = on(Flaw::BlamesTheCaller, true);
+    let refused = machines.remove(&MachineRef::new(key)).await.unwrap_err();
+    assert_eq!(refused.applied(), Applied::Unknown);
 }
