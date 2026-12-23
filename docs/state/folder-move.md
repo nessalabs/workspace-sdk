@@ -119,7 +119,7 @@ That cannot be done where other worktrees need the same `.git` all the time. So 
 - Its settings stay as they are.
 - New stashes are added on top. None is removed, also when the move is given up.
 - Branches change in one step, and never one that another worktree has checked out.
-- What each branch was is kept under `refs/workspace-sdk`. Giving up puts the branches back. When someone changed one meanwhile, or has checked it out, theirs stays, and what it was is kept until `let_go`. So does a new branch that this folder itself was switched to.
+- What each branch was is kept under `refs/workspace-sdk`. Giving up puts the branches back. When someone changed one meanwhile, or has checked it out, theirs stays, and what it was is kept until `let_go`. So does a new branch that this folder itself was switched to, unless it only stands for another branch (`git symbolic-ref`): that one goes, and `HEAD` has to be set again.
 - What someone committed there on no branch, or staged, is not written over: the move stops with `Disturbed`, and giving up keeps it. While git itself holds the index, for example during a `git commit`, the answer is `Busy`.
 
 A linked worktree inside the folder is another piece of work. It stays with everything in it, is named in `left_behind`, and its branch travels with the repository. While something arrives it is out of its place for a moment, like everything else that stays.

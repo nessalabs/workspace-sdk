@@ -10,7 +10,10 @@ use super::{
     disk::{present, read_small, Disk},
     git::Git,
 };
-use crate::moving::{domain::sha256, MoveError, Refusal};
+use crate::moving::{
+    domain::{git_name, sha256},
+    MoveError, Refusal,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -168,7 +171,7 @@ fn names_git(at: &Path) -> io::Result<bool> {
     while let Some(folder) = waiting.pop() {
         for child in fs::read_dir(&folder)? {
             let child = child?;
-            if child.file_name() == ".git" {
+            if child.file_name().to_str().is_some_and(git_name) {
                 return Ok(true);
             }
             if child.file_type()?.is_dir() {
