@@ -3,14 +3,14 @@
 use super::{
     control::{Control, CONTROL},
     disk::{digest_file, open_file, present},
-    git::{Git, RepositoryPlan, Settings},
-    walk::{difference, has_strays, joined},
+    git::{kept_bytes, Git, RepositoryPlan, Settings},
+    walk::{difference, has_strays, joined, Compare},
 };
 use crate::{
     domain::machines::MoveKey,
     moving::{
-        domain::{check_path, git_name, plan, Phase, Stage},
-        Blob, Checkpoint, Entry, Head, MoveError, Packed, Refusal, Repository,
+        domain::{check_path, git_name, plan, Change, Phase, Stage},
+        Blob, Checkpoint, Entry, Head, MoveError, Packed, Refusal, Repository, Why,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -57,15 +57,10 @@ impl Plan {
             let changes = RepositoryPlan {
                 refs: plan(&based.refs, &there.refs, &wanted.refs)?,
                 settings: plan(&based.settings, &there.settings, &wanted.settings)?,
+                stashes: stash_plan(&based.stashes, &there.stashes, &wanted.stashes)?,
             };
-            if there.format != wanted.format
-                || (wanted.shallow.is_some() && wanted.shallow != there.shallow)
-            {
-                return Err(Refusal::Repository(format!(
-                    "{:?} was made again or cut shorter on the other machine",
-                    wanted.path
-                ))
-                .into());
+            if there.format != wanted.format {
+                return Err(Refusal::Repository(wanted.path.clone()).into());
             }
             let elsewhere = git.checked_out_elsewhere(&root.join(&wanted.path))?;
             let head = match &wanted.head {
@@ -104,37 +99,80 @@ impl Plan {
     }
 }
 
-/// What stayed behind on either machine is not replaced: it is this machine's
-/// own. Something in a folder that did not arrive is kept with what was
-/// replaced instead.
+type Stashes = Vec<(String, String)>;
+fn stash_plan(
+    base: &Stashes,
+    current: &Stashes,
+    incoming: &Stashes,
+) -> Result<Option<Change<Stashes>>> {
+    let named = |stashes: &Stashes| BTreeMap::from([("refs/stash".to_owned(), stashes.clone())]);
+    let mut changes = plan(&named(base), &named(current), &named(incoming))?;
+    Ok(changes.remove("refs/stash"))
+}
+
+/// What stayed behind on either machine is this machine's own, and goes back
+/// to where it was. Where a folder of it arrives, that is what is in it.
+/// Something in a folder that did not arrive is kept with what was replaced.
 fn locals(root: &Path, before: &Checkpoint, incoming: &Checkpoint) -> Result<BTreeSet<String>> {
-    let entries: BTreeMap<&str, bool> = incoming
-        .entries
-        .iter()
-        .map(|entry| (entry.path(), matches!(entry, Entry::Folder { .. })))
-        .collect();
+    let entries: BTreeMap<&str, &Entry> = incoming.entries.iter().map(|e| (e.path(), e)).collect();
+    let is_folder = |path: &str| matches!(entries.get(path), Some(Entry::Folder { .. }));
     let own = before
         .left_behind
         .iter()
-        .map(|left| &left.path)
-        .filter(|path| !path.split('/').any(git_name));
+        .filter(|left| !left.path.split('/').any(git_name))
+        .map(|left| (left.path.clone(), left.why));
     let theirs = incoming
         .left_behind
         .iter()
-        .map(|left| &left.path)
-        .filter(|path| check_path(path).is_ok());
+        .filter(|left| check_path(&left.path).is_ok())
+        .map(|left| (left.path.clone(), Why::Ignored));
+    let mut waiting: Vec<(String, Why)> = own.chain(theirs).collect();
     let mut locals = BTreeSet::new();
-    for path in own.chain(theirs) {
+    while let Some((path, why)) = waiting.pop() {
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let has_folder = folder.is_empty() || entries.get(folder) == Some(&true);
-        if has_folder
-            && !entries.contains_key(path.as_str())
-            && present(&root.join(path))?.is_some()
-        {
-            locals.insert(path.clone());
+        if !is_real_folder(root, folder)? || !(folder.is_empty() || is_folder(folder)) {
+            continue;
+        }
+        let at = root.join(&path);
+        let Some(found) = present(&at)? else {
+            continue;
+        };
+        match entries.get(path.as_str()) {
+            None => {
+                locals.insert(path);
+            }
+            // It is made again from what arrives.
+            Some(_) if why == Why::Rebuilt => {}
+            Some(Entry::Folder { .. }) if found.is_dir() => {
+                for child in fs::read_dir(&at)? {
+                    let name = child?
+                        .file_name()
+                        .into_string()
+                        .map_err(|name| Refusal::Name(name.to_string_lossy().into_owned()))?;
+                    let path = joined(&path, &name);
+                    if git_name(&name) {
+                        return Err(Refusal::OwnFile(path).into());
+                    }
+                    waiting.push((path, why));
+                }
+            }
+            Some(Entry::File { blob, .. }) if found.is_file() && digest_file(&at)? == *blob => {}
+            Some(Entry::Link { target, .. })
+                if found.is_symlink() && fs::read_link(&at)?.as_os_str() == target.as_str() => {}
+            Some(_) => return Err(Refusal::OwnFile(path).into()),
         }
     }
     Ok(locals)
+}
+/// Whether `folder` and all it is in are folders and not links to some.
+fn is_real_folder(root: &Path, folder: &str) -> Result<bool> {
+    let ends = folder.match_indices('/').map(|(end, _)| end);
+    for end in ends.chain([folder.len()]) {
+        if !present(&root.join(&folder[..end]))?.is_some_and(|found| found.is_dir()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) struct Arrival<'a> {
@@ -180,7 +218,30 @@ impl Arrival<'_> {
                 fs::set_permissions(new.join(path), Permissions::from_mode(*mode))?;
             }
         }
-        disk.flush(&new)
+        disk.flush(&new)?;
+        self.look_again()
+    }
+    /// What is about to be replaced has to be what was written down. Copying
+    /// took a while, and an editor asks nobody.
+    fn look_again(&self) -> Result<()> {
+        let look = self.fresh("look")?;
+        let found = difference(
+            self.git,
+            self.root,
+            &self.plan.before,
+            &BTreeSet::new(),
+            Compare::CheckedOut,
+            &look,
+            &self.control.disk,
+        )?;
+        self.control.disk.remove(&look)?;
+        found.map_or(Ok(()), |found| Err(MoveError::HasWork(found)))
+    }
+    fn fresh(&self, name: &str) -> Result<PathBuf> {
+        let folder = self.at(name);
+        self.control.disk.remove(&folder)?;
+        fs::create_dir_all(&folder)?;
+        Ok(folder)
     }
     /// A blob that was received, read once more: a power cut may have taken
     /// some of it.
@@ -206,6 +267,10 @@ impl Arrival<'_> {
             if let Entry::File { blob, .. } = entry {
                 *uses.entry(blob).or_default() += 1;
             }
+        }
+        // Git's own files are read again later, so they stay as they are.
+        for blob in self.plan.incoming.git_files() {
+            *uses.entry(blob).or_default() += 1;
         }
         let mut arrived: BTreeMap<&Blob, PathBuf> = BTreeMap::new();
         for entry in &self.plan.incoming.entries {
@@ -255,8 +320,7 @@ impl Arrival<'_> {
         self.check_state(wanted)?;
         self.git.create(at, &wanted.format, disk)?;
         if let Some(shallow) = &wanted.shallow {
-            let bytes = super::git::kept_bytes(&kept, shallow)?;
-            self.git.cut_short(at, &bytes, disk)?;
+            self.git.cut_at(at, &kept_bytes(&kept, shallow)?, disk)?;
         }
         if let Some(pack) = pack {
             self.git.unpack(at, pack, disk)?;
@@ -268,6 +332,11 @@ impl Arrival<'_> {
         let none = BTreeMap::new();
         let settings = plan(&none, &none, &wanted.settings)?;
         self.git.change_settings(at, &settings, None, disk)?;
+        let stashes = Change {
+            from: None,
+            to: Some(wanted.stashes.clone()),
+        };
+        self.git.change_stashes(at, &stashes, false, disk)?;
         self.git.check_out(at, wanted, &kept, disk)
     }
     /// Take the new objects into a repository that is there. Until its refs
@@ -283,7 +352,31 @@ impl Arrival<'_> {
         if let Some(pack) = pack {
             self.git.unpack(&at, pack, disk)?;
         }
+        let cut = match &wanted.shallow {
+            Some(shallow) => kept_bytes(&self.at("incoming"), shallow)?,
+            None => Vec::new(),
+        };
+        self.git.join_cuts(&at, &cut, disk)?;
         self.git.complete(&at, wanted, &self.at("incoming"))
+    }
+
+    /// Undo what [`Self::build`] did to repositories that are there. What it
+    /// built beside the folder is only deleted.
+    pub fn unbuild(&self) -> Result<()> {
+        let disk = &self.control.disk;
+        for path in self.plan.repositories.keys() {
+            let shallow = self
+                .plan
+                .before
+                .repository(path)
+                .and_then(|r| r.shallow.as_ref());
+            let at = self.root.join(path);
+            let cut = shallow
+                .map(|blob| kept_bytes(&self.at("git"), blob))
+                .transpose()?;
+            self.git.cut_at(&at, &cut.unwrap_or_default(), disk)?;
+        }
+        Ok(())
     }
 
     /// Go on from `phase` until everything is in place, and compare it.
@@ -308,26 +401,26 @@ impl Arrival<'_> {
             }
             self.control.disk.flush(self.root)?;
         }
-        let look = self.at("look");
-        fs::create_dir_all(&look)?;
+        let look = self.fresh("look")?;
         let found = difference(
             self.git,
             self.root,
             &self.plan.incoming,
             &self.plan.locals,
+            Compare::CheckedOut,
             &look,
             &self.control.disk,
         )?;
         self.control.disk.remove(&look)?;
         if let Some(found) = found {
-            return Err(MoveError::Damaged(format!(
-                "not in place as it should be: {found}"
-            )));
+            return Err(MoveError::Disturbed(found));
         }
         self.advance(Stage::Arrived)
     }
 
-    /// Undo every phase up to `phase`, the last one first.
+    /// Undo every phase up to `phase`, the last one first. It only moves things
+    /// back and reads what this machine wrote down: whatever arrived, it can be
+    /// undone.
     pub fn put_back(&self, phase: Phase) -> Result<()> {
         for phase in Phase::ALL.into_iter().rev().filter(|next| *next <= phase) {
             self.advance(Stage::Undoing(phase))?;
@@ -335,9 +428,7 @@ impl Arrival<'_> {
                 Phase::Git => self.check_out(&self.plan.before, &self.at("git"))?,
                 Phase::Locals => {
                     let old = self.at("old");
-                    let mut back = self.returning();
-                    back.reverse();
-                    for path in back {
+                    for path in self.returning() {
                         let (from, to) = (self.root.join(&path), old.join(&path));
                         // One that never came back, or that someone deleted,
                         // does not stop the rest.
@@ -348,16 +439,34 @@ impl Arrival<'_> {
                 }
                 Phase::Filling => {
                     let keep = self.at("keep-given-up");
-                    if has_strays(self.git, self.root, &self.plan.incoming)? {
-                        self.control.disk.save(&keep, b"")?;
+                    let look = self.fresh("look")?;
+                    let made: Vec<_> = self
+                        .plan
+                        .incoming
+                        .repositories
+                        .iter()
+                        .filter(|r| !self.plan.repositories.contains_key(&r.path))
+                        .collect();
+                    let disk = &self.control.disk;
+                    if has_strays(self.git, self.root, &self.plan.incoming, &made, &look, disk) {
+                        disk.save(&keep, b"")?;
                     }
+                    disk.remove(&look)?;
                     let new = self.at("new");
+                    fs::create_dir_all(&new)?;
                     for name in names(self.root)? {
                         if present(&new.join(&name))?.is_some() {
                             self.set_aside(&name)?;
                         }
                     }
                     self.shift_all(self.root, &new)?;
+                    if present(&keep)?.is_some() {
+                        // Out of the way of everything that builds anew.
+                        for name in names(&new)? {
+                            self.set_aside_from(&new, &name)?;
+                        }
+                        disk.remove(&keep)?;
+                    }
                 }
                 Phase::Clearing => {
                     let old = self.at("old");
@@ -384,6 +493,9 @@ impl Arrival<'_> {
             let raw = self.plan.raw_settings.get(path).filter(|_| back);
             self.git
                 .change_settings(&at, &changes.settings, raw, disk)?;
+            if let Some(stashes) = &changes.stashes {
+                self.git.change_stashes(&at, stashes, back, disk)?;
+            }
         }
         Ok(())
     }
@@ -396,7 +508,7 @@ impl Arrival<'_> {
         }
         Ok(())
     }
-    /// What goes back to its place, a repository before what is in it.
+    /// What goes back to its place. Nothing in it is in another part of it.
     fn returning(&self) -> Vec<String> {
         let repositories = self
             .plan
@@ -424,13 +536,16 @@ impl Arrival<'_> {
         self.control.disk.shift(from, to)
     }
     fn set_aside(&self, name: &OsString) -> Result<()> {
+        self.set_aside_from(self.root, name)
+    }
+    fn set_aside_from(&self, from: &Path, name: &OsString) -> Result<()> {
         let given_up = self.at("given-up");
         fs::create_dir_all(&given_up)?;
         for n in 0.. {
             let to = given_up.join(format!("{n}")).join(name);
             if present(&to)?.is_none() {
                 fs::create_dir_all(given_up.join(format!("{n}")))?;
-                return self.control.disk.shift(&self.root.join(name), &to);
+                return self.control.disk.shift(&from.join(name), &to);
             }
         }
         Ok(())
@@ -459,15 +574,6 @@ pub(crate) fn tidy(control: &Control, moving: &MoveKey) -> Result<()> {
     let own = control.of(moving);
     if present(&own)?.is_none() {
         return Ok(());
-    }
-    if present(&own.join("keep-given-up"))?.is_some() {
-        let new = own.join("new");
-        let to = own.join("given-up");
-        if present(&new)?.is_some() {
-            fs::create_dir_all(&to)?;
-            control.disk.shift(&new, &to.join("arrived"))?;
-        }
-        control.disk.remove(&own.join("keep-given-up"))?;
     }
     for name in names(&own)? {
         if name == "old" || name == "given-up" {

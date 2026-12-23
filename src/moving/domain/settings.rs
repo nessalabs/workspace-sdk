@@ -37,10 +37,29 @@ pub(crate) fn travels(key: &str) -> bool {
     }
 }
 
+/// Whether git itself writes `key` in every repository it makes, about this
+/// machine's disk. Nobody has to be told that it stays.
+pub(crate) fn every_repository_has(key: &str) -> bool {
+    key.starts_with("extensions.")
+        || matches!(
+            key,
+            "core.repositoryformatversion"
+                | "core.filemode"
+                | "core.bare"
+                | "core.logallrefupdates"
+                | "core.ignorecase"
+                | "core.precomposeunicode"
+                | "core.symlinks"
+                | "core.worktree"
+        )
+}
+
 /// A setting's value without the credential an address in it carries, or
 /// `None` for an address that names a program to run.
 pub(crate) fn without_credentials(key: &str, value: &str) -> Option<String> {
-    if !(key.ends_with(".url") || key.ends_with(".pushurl")) {
+    let last = key.rsplit('.').next().unwrap_or_default();
+    // A branch can name an address where most name a remote.
+    if !matches!(last, "url" | "pushurl" | "remote" | "pushremote") {
         return Some(value.to_owned());
     }
     let Some((scheme, rest)) = value.split_once("://") else {
@@ -90,6 +109,8 @@ mod tests {
     }
     #[test]
     fn an_address_travels_without_what_signs_in() {
+        let branch = without_credentials("branch.x.remote", "https://me:pw@host/x");
+        assert_eq!(branch.as_deref(), Some("https://host/x"));
         let strip = |value| without_credentials("remote.o.url", value);
         for (value, expected) in [
             (

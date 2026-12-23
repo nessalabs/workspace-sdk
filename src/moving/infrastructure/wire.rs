@@ -5,11 +5,14 @@
 //! the highest first, then the text as JSON, then the bytes.
 use crate::{
     domain::machines::MoveKey,
-    moving::{Blob, Checkpoint, MoveError, Need, Packed, Piece, Refusal, Standing, MAX_BATCH},
+    moving::{Blob, Checkpoint, End, MoveError, Need, Packed, Piece, Refusal, Standing, MAX_BATCH},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{borrow::Cow, collections::BTreeMap};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::{borrow::Cow, collections::BTreeMap, io, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::timeout,
+};
 
 type Result<T> = std::result::Result<T, MoveError>;
 
@@ -28,11 +31,11 @@ pub(crate) enum Request<'a> {
     Pack(Cow<'a, MoveKey>, Cow<'a, BTreeMap<String, Vec<String>>>),
     Unchanged(Cow<'a, MoveKey>),
     Need(Cow<'a, MoveKey>, Cow<'a, Checkpoint>),
-    Received(Cow<'a, MoveKey>, Cow<'a, [Blob]>),
+    NeedPacks(Cow<'a, MoveKey>, Cow<'a, Packed>),
     Write(Cow<'a, MoveKey>, Cow<'a, [Piece]>),
     Arrive(Cow<'a, MoveKey>, Cow<'a, Packed>),
-    Release(Cow<'a, MoveKey>),
-    Vacate(Cow<'a, MoveKey>),
+    Release(Cow<'a, MoveKey>, End),
+    Vacate(Cow<'a, MoveKey>, End),
     Kept,
     LetGo(Cow<'a, MoveKey>),
 }
@@ -55,7 +58,7 @@ pub(crate) enum Answer {
     Bytes,
     Packed(Packed),
     Need(Need),
-    Received(Vec<u64>),
+    NeedPacks(Vec<(Blob, u64)>),
     Kept(Vec<MoveKey>),
 }
 
@@ -67,47 +70,64 @@ pub(crate) fn text(value: &impl Serialize) -> Result<Vec<u8>> {
     }
     Ok(text)
 }
+/// How much is read or written before the other side counts as alive again.
+const CHUNK: usize = 16 * 1024;
+
+/// Send one frame. The other side may be slow, but it may not stop taking
+/// bytes for longer than `silence`.
 pub(crate) async fn send(
     to: &mut (impl AsyncWrite + Unpin),
     text: &[u8],
     bytes: &[u8],
-) -> std::io::Result<()> {
-    let length = |part: &[u8]| u32::try_from(part.len()).map_err(std::io::Error::other);
+    silence: Duration,
+) -> io::Result<()> {
+    let length = |part: &[u8]| u32::try_from(part.len()).map_err(io::Error::other);
     let mut head = [0; 8];
     head[..4].copy_from_slice(&length(text)?.to_be_bytes());
     head[4..].copy_from_slice(&length(bytes)?.to_be_bytes());
-    to.write_all(&head).await?;
-    to.write_all(text).await?;
-    to.write_all(bytes).await?;
-    to.flush().await
+    for part in [&head[..], text, bytes] {
+        for chunk in part.chunks(CHUNK) {
+            timeout(silence, to.write_all(chunk)).await??;
+        }
+    }
+    timeout(silence, to.flush()).await?
 }
-/// The next frame, or `None` when the other side has ended.
+/// The next frame, or `None` when the other side has ended. Between two parts
+/// of it, and before it, there may be nothing for as long as `silence`.
 pub(crate) async fn receive<T: DeserializeOwned>(
     from: &mut (impl AsyncRead + Unpin),
-) -> std::io::Result<Option<(T, Vec<u8>)>> {
-    let mut first = [0; 1];
-    if from.read(&mut first).await? == 0 {
+    silence: Duration,
+) -> io::Result<Option<(T, Vec<u8>)>> {
+    let mut head = [0; 8];
+    if timeout(silence, from.read(&mut head[..1])).await?? == 0 {
         return Ok(None);
     }
-    let mut rest = [0; 7];
-    from.read_exact(&mut rest).await?;
-    let text = u32::from_be_bytes([first[0], rest[0], rest[1], rest[2]]) as usize;
-    let bytes = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]) as usize;
+    timeout(silence, from.read_exact(&mut head[1..])).await??;
+    let [a, b, c, d, e, f, g, h] = head;
+    let text = u32::from_be_bytes([a, b, c, d]) as usize;
+    let bytes = u32::from_be_bytes([e, f, g, h]) as usize;
     if text > MAX_TEXT || bytes > MAX_BATCH {
-        return Err(std::io::Error::other("a frame is too long"));
+        return Err(io::Error::other("a frame is too long"));
     }
-    let text = exactly(from, text).await?;
-    let bytes = exactly(from, bytes).await?;
-    let value = serde_json::from_slice(&text).map_err(std::io::Error::other)?;
+    let text = exactly(from, text, silence).await?;
+    let bytes = exactly(from, bytes, silence).await?;
+    let value = serde_json::from_slice(&text).map_err(io::Error::other)?;
     Ok(Some((value, bytes)))
 }
 /// Room is made as bytes come, not for what the other side says will come.
-async fn exactly(from: &mut (impl AsyncRead + Unpin), count: usize) -> std::io::Result<Vec<u8>> {
+async fn exactly(
+    from: &mut (impl AsyncRead + Unpin),
+    count: usize,
+    silence: Duration,
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    from.take(count as u64).read_to_end(&mut bytes).await?;
-    if bytes.len() == count {
-        Ok(bytes)
-    } else {
-        Err(std::io::ErrorKind::UnexpectedEof.into())
+    let mut chunk = vec![0; CHUNK];
+    while bytes.len() < count {
+        let most = CHUNK.min(count - bytes.len());
+        match timeout(silence, from.read(&mut chunk[..most])).await?? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            read => bytes.extend_from_slice(&chunk[..read]),
+        }
     }
+    Ok(bytes)
 }

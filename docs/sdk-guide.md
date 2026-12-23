@@ -466,10 +466,11 @@ let there = RemoteFolder::connect(connection, supervisor, "/home/user/project").
 
 // Save `moving` and both folders before the first call.
 let carried = mover.carry(&moving, &here, &there).await?;
-for left in carried.left_behind { /* tell the person: .env stayed here */ }
+for left in carried.left_behind.unwrap_or_default() { /* tell the person: .env stayed here */ }
 ```
 
 - Start no program in a project without a permit from `Folder::work()`, and keep the permit until that program and all it started have ended. A move waits for it.
-- After any error either call `carry` again with the same key, or `give_up`. Until one of them succeeds both folders can be held.
+- Use a new key for every move, also for the way back. Repeat a key only to go on with the same move in the same direction.
+- After an error either call `carry` again with the same key, or `give_up`. Until one of them succeeds both folders can be held. After `Changed`, `HasWork`, `Disturbed` and `Refused` only `give_up` helps, and then a new move once the reason is gone.
 - Ask programs to stop before `carry`. It refuses new ones, but it stops none.
 - What a move replaced stays on the disk until `let_go`. Offer that to the person, with `kept`.

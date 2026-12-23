@@ -38,6 +38,7 @@ supervisor with `portability`.
 | Application | `src/application/` | Open/reconnect, managed-run handles, sync, and handoff use cases. |
 | Core interfaces | `src/ports/` | `IProvider`, `IBackend` with its capability traits (`ManagedRuns`, `Terminals`, `PrivateState`, `Ports`, `Lifecycle`, `Deletion`, `Connections`, `FileBrowsing`, `TreeTransfers`), and persistence/lease contracts. |
 | Checkpoint context | `src/checkpoint/{domain,ports,infrastructure}/` | Immutable file artifacts, reconciliation, apply recovery, and native tree transport. |
+| Moving context (`portability`, Unix) | `src/moving/{domain,application,ports,infrastructure}/` | Taking a person's project folder to another machine and back: the hold, the checkpoint, the transfer and the decision. |
 | Runtime preparation context | `src/runtime/` | Typed requirements, recipes, auth progress, services, and injected host/credential/store interfaces. |
 | Provider infrastructure | `src/providers/` | Native HTTP, SSH, local process, and container-engine adapters. |
 | Machine rules | `src/providers/cloud_machines.rs`, `src/providers/creation.rs` | `CloudMachines`: the one implementation of `IMachines`, over any cloud's `IMachineCloud`. |
@@ -66,6 +67,8 @@ flowchart LR
 A client connection cannot own a remote process’s entire lifetime. Managed work needs a target-side component to retain run identity, capture bounded output, record completion, enforce deadlines, and stop the process group after the caller disconnects.
 
 `workspace-supervisor` is that component, implemented in Rust. It receives a typed request, validates the workspace ownership/location context, and returns a typed result. A managed run has a detached supervising process and durable receipts. Workload output is read through cursor operations rather than mixed into protocol responses.
+
+`workspace-supervisor --serve-folder PATH` is a second, separate mode: it answers the requests of one `RemoteFolder` about one folder over standard input and output, and ends with them. It uses none of the managed-run protocol. See [Move the files of a piece of work](state/folder-move.md).
 
 The supervisor does not contain an agent loop or model-provider login implementation. Runtime recipes launch native tools; those tools own their supported authentication flows. The private control root is separate from the synchronized project tree.
 

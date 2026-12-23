@@ -25,6 +25,8 @@ pub use container::{ContainerAttachOptions, ContainerConfig, ContainerProvider};
 pub use creation::{find_or_create, CreationFailure, CreationOrigin};
 pub use i_command_runner::ICommandRunner;
 pub use local::{LocalAttachOptions, LocalConfig, LocalProvider};
+#[cfg(all(feature = "portability", unix))]
+pub(crate) use managed::quote;
 pub use native_command::NativeCommand;
 #[cfg(feature = "boat")]
 pub use sandbox::{SandboxAttachOptions, SandboxCreateOptions, SandboxProvider};

@@ -12,9 +12,11 @@ pub const MAX_ENTRIES: usize = 250_000;
 /// The most bytes one batch of pieces holds.
 pub const MAX_BATCH: usize = 4 * 1024 * 1024;
 /// The longest path, in bytes.
-const MAX_PATH: usize = 4096;
+pub(crate) const MAX_PATH: usize = 4096;
 /// The longest name in a path, in bytes.
 const MAX_NAME: usize = 255;
+/// The largest file: sizes of as many as fit in a checkpoint can be added.
+const MAX_SIZE: u64 = 1 << 44;
 /// Repositories nested in one folder.
 const MAX_REPOSITORIES: usize = 1024;
 
@@ -146,9 +148,11 @@ pub enum Why {
     Special,
     /// It is this SDK's own.
     Control,
-    /// A setting whose address signs in, or runs a program. It travels without
-    /// that part, or not at all.
+    /// A setting whose address signs in, which travels without that part, or
+    /// runs a program, which does not travel.
     Credential,
+    /// A setting that is not known to be harmless on another machine.
+    Setting,
     /// A hook, which would run on the other machine.
     Hook,
 }
@@ -247,28 +251,32 @@ impl Checkpoint {
             Entry::File { blob, .. } => Some(blob),
             _ => None,
         });
-        let git = self.repositories.iter().flat_map(|r| {
+        files.chain(self.git_files()).cloned().collect()
+    }
+    /// The blobs of git's own files.
+    pub(crate) fn git_files(&self) -> impl Iterator<Item = &Blob> {
+        self.repositories.iter().flat_map(|r| {
             r.index
                 .iter()
                 .map(|index| &index.file)
                 .chain(r.state.iter().map(|file| &file.blob))
                 .chain(&r.shallow)
-        });
-        files.chain(git).cloned().collect()
+        })
     }
     /// The repository at `path`.
     pub fn repository(&self, path: &str) -> Option<&Repository> {
         self.repositories.iter().find(|r| r.path == path)
     }
 
-    /// Check a checkpoint that another machine sent: nothing in it may name a
-    /// place outside the folder, git's own files, or this SDK's.
+    /// Check a checkpoint, above all one that another machine sent: nothing in
+    /// it may name a place outside the folder, git's own files, or this SDK's.
     ///
     /// O(n log n) in the number of entries.
     ///
     /// # Errors
-    /// [`MoveError::InvalidInput`], or [`Refusal::TooMany`].
-    pub(crate) fn check(&self) -> Result<(), MoveError> {
+    /// [`MoveError::InvalidInput`]; [`Refusal::TooMany`],
+    /// [`Refusal::Unreadable`] or [`Refusal::BareRepository`].
+    pub fn check(&self) -> Result<(), MoveError> {
         if self.entries.len() > MAX_ENTRIES || self.repositories.len() > MAX_REPOSITORIES {
             return Err(Refusal::TooMany.into());
         }
@@ -284,10 +292,10 @@ impl Checkpoint {
             match entry {
                 Entry::Folder { mode, .. } => {
                     folders.insert(path);
-                    check_mode(*mode, path)?;
+                    check_mode(*mode, 0o500, path)?;
                 }
                 Entry::File { mode, blob, .. } => {
-                    check_mode(*mode, path)?;
+                    check_mode(*mode, 0o400, path)?;
                     check_blob(blob)?;
                 }
                 Entry::Link { target, .. } => {
@@ -308,7 +316,29 @@ impl Checkpoint {
         for blob in self.blobs() {
             check_blob(&blob)?;
         }
-        Ok(())
+        match self.bare_repository(&repositories) {
+            Some(path) => Err(Refusal::BareRepository(path).into()),
+            None => Ok(()),
+        }
+    }
+    /// A folder git would take for a repository by the names in it.
+    fn bare_repository(&self, repositories: &BTreeSet<&String>) -> Option<String> {
+        let mut found: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for entry in &self.entries {
+            let (folder, name) = entry.path().rsplit_once('/').unwrap_or(("", entry.path()));
+            let name = name.to_lowercase();
+            if matches!(name.as_str(), "head" | "objects" | "refs" | "commondir") {
+                found.entry(folder).or_default().insert(name);
+            }
+        }
+        let bare = |names: &BTreeSet<String>| {
+            let has = |name: &str| names.contains(name);
+            has("head") && (has("commondir") || (has("objects") && has("refs")))
+        };
+        found
+            .into_iter()
+            .find(|(folder, names)| bare(names) && !repositories.contains(&(*folder).to_owned()))
+            .map(|(folder, _)| folder.to_owned())
     }
     /// Names that a disk which ignores case could not tell apart, if any.
     ///
@@ -397,18 +427,23 @@ pub(crate) const KEPT_REFS: &str = "refs/workspace-sdk/";
 fn invalid(what: &str, name: &str) -> MoveError {
     MoveError::InvalidInput(format!("{what}: {name:?}"))
 }
-fn check_mode(mode: u32, path: &str) -> Result<(), MoveError> {
-    (mode & !0o777 == 0)
-        .then_some(())
-        .ok_or_else(|| invalid("permissions", path))
+/// `needed` is what its owner has to be allowed.
+fn check_mode(mode: u32, needed: u32, path: &str) -> Result<(), MoveError> {
+    if mode & !0o777 != 0 {
+        return Err(invalid("permissions", path));
+    }
+    if mode & needed != needed {
+        return Err(Refusal::Unreadable(path.to_owned()).into());
+    }
+    Ok(())
 }
 fn lowercase_hex(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 pub(crate) fn check_blob(blob: &Blob) -> Result<(), MoveError> {
-    (blob.sha256.len() == 64 && lowercase_hex(&blob.sha256))
+    (blob.sha256.len() == 64 && lowercase_hex(&blob.sha256) && blob.size <= MAX_SIZE)
         .then_some(())
-        .ok_or_else(|| invalid("a digest", &blob.sha256))
+        .ok_or_else(|| invalid("a digest or size", &blob.sha256))
 }
 /// Whether `path` stays in the folder and names nothing of git's or the SDK's.
 pub(crate) fn check_path(path: &str) -> Result<(), MoveError> {
@@ -494,6 +529,26 @@ mod tests {
         assert!(of(vec![link, file("a/passwd")]).check().is_err());
         assert!(of(vec![file("a"), file("a/b")]).check().is_err());
         assert!(of(vec![file("a"), folder("a")]).check().is_err());
+    }
+    #[test]
+    fn plain_files_cannot_form_a_repository() {
+        for names in [["HEAD", "objects", "refs"], ["HEAD", "commondir", "x"]] {
+            let inside = names.map(|name| file(&format!("a/{name}")));
+            let refused = of([vec![folder("a")], inside.to_vec()].concat()).check();
+            assert_eq!(refused, Err(Refusal::BareRepository("a".into()).into()));
+        }
+        assert!(of(vec![file("HEAD"), file("refs")]).check().is_ok());
+    }
+    #[test]
+    fn a_file_its_owner_cannot_read_is_refused() {
+        let mut secret = file("a");
+        if let Entry::File { mode, .. } = &mut secret {
+            *mode = 0o040;
+        }
+        assert_eq!(
+            of(vec![secret]).check(),
+            Err(Refusal::Unreadable("a".into()).into())
+        );
     }
     #[test]
     fn a_repository_from_elsewhere_cannot_bring_a_program() {

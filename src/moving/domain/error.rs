@@ -13,6 +13,18 @@ pub enum Refusal {
     /// `Readme` and `README` on most Macs. This is one of them.
     #[error("another name differs from this one only in case or accents: {0}")]
     NamesCollide(String),
+    /// A file its owner cannot read, or a folder its owner cannot open. It
+    /// could be neither checked nor copied.
+    #[error("its owner cannot read it: {0:?}")]
+    Unreadable(String),
+    /// This machine has a file of its own here, one that never travels, and
+    /// another one arrives with the same name. Move this machine's away first.
+    #[error("this machine keeps a file of its own here: {0:?}")]
+    OwnFile(String),
+    /// A folder that git would take for a repository although it has no
+    /// `.git`. Its settings could run a program on the other machine.
+    #[error("plain files that form a repository: {0:?}")]
+    BareRepository(String),
     /// More entries, or a longer list of them, than one move takes.
     #[error("too many files")]
     TooMany,
@@ -20,7 +32,8 @@ pub enum Refusal {
     /// missing cannot be carried.
     #[error("a partial clone cannot be moved: {0:?}")]
     PartialClone(String),
-    /// `.git` is a link or not a repository git can read.
+    /// `.git` is a link or not a repository git can read, or the repository was
+    /// made again in another format on the other machine.
     #[error("not a readable repository: {0:?}")]
     Repository(String),
     /// The same branch, tag or setting changed on both machines.
@@ -51,8 +64,8 @@ pub enum MoveError {
     /// The move was decided the other way.
     #[error("the move was already decided: {0:?}")]
     Decided(Decision),
-    /// A program still works in the folder, or git is in the middle of
-    /// something there.
+    /// A program still works in the folder, git is in the middle of something
+    /// there, or another step of a move did not end in time.
     #[error("still in use: {0}")]
     Busy(String),
     /// The source changed after its checkpoint was taken. Give the move up and
@@ -74,6 +87,10 @@ pub enum MoveError {
     /// The files cannot be moved as they are.
     #[error("{0}")]
     Refused(Refusal),
+    /// Someone changed the destination while everything was put in place. Give
+    /// the move up: what was there comes back, and the change is kept.
+    #[error("changed while it was put in place: {0}")]
+    Disturbed(String),
     /// Received bytes are not the ones the checkpoint names. They were thrown
     /// away.
     #[error("damaged on the way: {0}")]

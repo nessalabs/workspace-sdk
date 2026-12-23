@@ -1,14 +1,15 @@
 //! The breakages that were asked for by name, and the rules one by one.
 use super::lab::*;
 use crate::moving::{
-    Decision, FileMoveRecords, IFolder, IMoveRecords, LeftBehind, MoveError, Refusal, Standing, Why,
+    Decision, End, FileMoveRecords, Folder, IFolder, IMoveRecords, LeftBehind, MoveError, Piece,
+    Refusal, Standing, Why,
 };
 use std::{
     fs, io,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        mpsc, Arc, Mutex,
     },
     time::Duration,
 };
@@ -17,7 +18,10 @@ use std::{
 async fn left_behind(root: &Path) -> Vec<(String, Why)> {
     let folder = open(root);
     let checkpoint = folder.leave(&key("look-only")).await.unwrap();
-    folder.release(&key("look-only")).await.unwrap();
+    folder
+        .release(&key("look-only"), End::Source)
+        .await
+        .unwrap();
     checkpoint
         .left_behind
         .into_iter()
@@ -71,9 +75,14 @@ async fn a_request_that_comes_after_the_end_changes_nothing() {
     let one = key("one");
     let before = (listing(&lab.a), listing(&lab.b));
     assert_eq!(a.leave(&one).await, Err(MoveError::MoveEnded));
-    assert_eq!(b.leave(&one).await, Err(MoveError::MoveEnded));
-    a.release(&one).await.unwrap();
-    b.vacate(&one).await.unwrap();
+    // It was the destination, and a key is never used the other way round.
+    let other = b.leave(&one).await;
+    assert!(
+        matches!(other, Err(MoveError::InvalidInput(_))),
+        "{other:?}"
+    );
+    a.vacate(&one, End::Source).await.unwrap();
+    b.release(&one, End::Destination).await.unwrap();
     assert_eq!(a.standing().await, Ok(Standing::Away));
     assert_eq!(b.standing().await, Ok(Standing::Free));
     assert_eq!(before, (listing(&lab.a), listing(&lab.b)));
@@ -147,10 +156,11 @@ async fn secrets_hooks_and_sign_ins_stay_and_are_named() {
         ("big", Why::WorkspaceIgnore),
         (".git/hooks", Why::Hook),
         (".git/config:remote.origin.url", Why::Credential),
+        (".git/config:core.fsmonitor", Why::Setting),
     ] {
         assert!(left.contains(&(path.into(), why)), "{path}: {left:?}");
     }
-    assert_eq!(left.len(), 6, "{left:?}");
+    assert_eq!(left.len(), 7, "{left:?}");
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
     for path in [
         ".env",
@@ -291,8 +301,6 @@ fn meddle(root: &Path, at: &'static str, nth: u64) -> Folder {
         })),
     )
 }
-use crate::moving::Folder;
-
 #[tokio::test]
 async fn a_file_that_changes_on_the_way_stops_the_move() {
     // After the checkpoint was saved, and before the files are read.
@@ -321,64 +329,18 @@ async fn a_file_that_changes_on_the_way_stops_the_move() {
     // After everything has arrived, just before the decision.
     let lab = Lab::new();
     write(&lab.a, "x", "original");
-    let (from, to) = (open(&lab.a), open(&lab.b));
-    let late = AtLast(&from, &lab.a);
+    let to = open(&lab.b);
+    let source = lab.a.clone();
+    let late = Hooked::new(&lab.a).before("unchanged", move || {
+        write(&source, "x", "at last!");
+        Ok(())
+    });
     let error = lab.mover.carry(&key("one"), &late, &to).await.unwrap_err();
     assert!(matches!(error, MoveError::Changed(_)), "{error}");
     lab.give_up("one", &lab.a, &lab.b).await.unwrap();
     assert!(listing(&lab.b).is_empty());
-    drop(from.work().unwrap());
+    drop(open(&lab.a).work().unwrap());
 }
-/// Writes to the source right before it is compared.
-struct AtLast<'a>(&'a Folder, &'a Path);
-#[async_trait::async_trait]
-impl IFolder for AtLast<'_> {
-    async fn standing(&self) -> Result<Standing, MoveError> {
-        self.0.standing().await
-    }
-    async fn leave(&self, m: &MoveKey) -> Result<Checkpoint, MoveError> {
-        self.0.leave(m).await
-    }
-    async fn read(&self, m: &MoveKey, pieces: &[Piece]) -> Result<Vec<u8>, MoveError> {
-        self.0.read(m, pieces).await
-    }
-    async fn pack(&self, m: &MoveKey, has: &Has) -> Result<Packed, MoveError> {
-        self.0.pack(m, has).await
-    }
-    async fn unchanged(&self, m: &MoveKey) -> Result<(), MoveError> {
-        write(self.1, "x", "at last!");
-        self.0.unchanged(m).await
-    }
-    async fn need(&self, m: &MoveKey, c: &Checkpoint) -> Result<Need, MoveError> {
-        self.0.need(m, c).await
-    }
-    async fn received(&self, m: &MoveKey, blobs: &[Blob]) -> Result<Vec<u64>, MoveError> {
-        self.0.received(m, blobs).await
-    }
-    async fn write(&self, m: &MoveKey, p: &[Piece], bytes: Vec<u8>) -> Result<(), MoveError> {
-        self.0.write(m, p, bytes).await
-    }
-    async fn arrive(&self, m: &MoveKey, packed: &Packed) -> Result<(), MoveError> {
-        self.0.arrive(m, packed).await
-    }
-    async fn release(&self, m: &MoveKey) -> Result<(), MoveError> {
-        self.0.release(m).await
-    }
-    async fn vacate(&self, m: &MoveKey) -> Result<(), MoveError> {
-        self.0.vacate(m).await
-    }
-    async fn kept(&self) -> Result<Vec<MoveKey>, MoveError> {
-        self.0.kept().await
-    }
-    async fn let_go(&self, m: &MoveKey) -> Result<(), MoveError> {
-        self.0.let_go(m).await
-    }
-}
-type Has = std::collections::BTreeMap<String, Vec<String>>;
-use crate::{
-    domain::machines::MoveKey,
-    moving::{Blob, Checkpoint, Need, Packed, Piece},
-};
 
 #[tokio::test]
 async fn names_that_differ_only_in_case() {
@@ -386,6 +348,10 @@ async fn names_that_differ_only_in_case() {
     write(&lab.a, "Readme", "1");
     write(&lab.a, "README", "2");
     let before = listing(&lab.a);
+    if before.len() == 1 {
+        // This disk cannot hold both, so neither can a source on it.
+        return;
+    }
     // This disk tells them apart, so both arrive.
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
     same(&before, &listing(&lab.b), "there");
@@ -705,22 +671,32 @@ async fn a_history_that_was_cut_short_arrives_as_it_is() {
 async fn steps_wait_for_one_another() {
     let lab = Lab::new();
     write(&lab.a, "x", "1");
+    let (started, has_started) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    let may_go_on = Mutex::new(may_go_on);
     let slow = open_with(
         &lab.a,
-        Some(Arc::new(|step| {
+        Some(Arc::new(move |step| {
             if step == "publish" {
-                std::thread::sleep(Duration::from_millis(60));
+                let _ = started.send(());
+                let _ = may_go_on.lock().unwrap().recv();
             }
             Ok(())
         })),
     );
     let one = key("one");
-    let mut asked = Box::pin(slow.leave(&one));
     // Asked once, and then nobody waits for the answer.
-    assert!(tokio::time::timeout(Duration::from_millis(20), &mut asked)
-        .await
-        .is_err());
-    drop(asked);
-    let checkpoint = open(&lab.a).leave(&one).await.unwrap();
+    let asked = tokio::time::timeout(Duration::from_millis(1), slow.leave(&one)).await;
+    assert!(asked.is_err());
+    has_started.recv().unwrap();
+    let waited = open(&lab.a).leave(&one).await;
+    assert!(matches!(waited, Err(MoveError::Busy(_))), "{waited:?}");
+    drop(go_on);
+    let checkpoint = loop {
+        match open(&lab.a).leave(&one).await {
+            Err(MoveError::Busy(_)) => {}
+            answer => break answer.unwrap(),
+        }
+    };
     assert_eq!(checkpoint, open(&lab.a).leave(&one).await.unwrap());
 }

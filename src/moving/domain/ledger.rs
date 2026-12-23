@@ -3,7 +3,7 @@
 use super::MoveError;
 use crate::domain::machines::MoveKey;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// Which folder goes on with the work. Saved once for each move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +13,17 @@ pub enum Decision {
     Moved,
     /// The source, because the move was given up.
     Returned,
+}
+
+/// Which end of a move a folder is. A folder is one end of one move, and the
+/// same key never stands for the way back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    /// The work comes from here.
+    Source,
+    /// The work goes here.
+    Destination,
 }
 
 /// Where a folder stands.
@@ -92,15 +103,16 @@ enum State {
 pub(crate) struct Ledger {
     version: u32,
     state: State,
-    /// The moves that are over here. One small entry for each move.
-    ended: BTreeSet<MoveKey>,
+    /// The moves that are over here, and which end this was. One small entry
+    /// for each move.
+    ended: BTreeMap<MoveKey, End>,
 }
 impl Default for Ledger {
     fn default() -> Self {
         Self {
             version: 1,
             state: State::Free,
-            ended: BTreeSet::new(),
+            ended: BTreeMap::new(),
         }
     }
 }
@@ -117,7 +129,7 @@ impl Ledger {
         self.version == 1
     }
     pub fn has_ended(&self, moving: &MoveKey) -> bool {
-        self.ended.contains(moving)
+        self.ended.contains_key(moving)
     }
     pub fn may_work(&self) -> Result<(), MoveError> {
         match self.state {
@@ -128,7 +140,7 @@ impl Ledger {
     }
     /// Hold the folder as the source. Repeating it changes nothing.
     pub fn leave(&mut self, asked: &MoveKey) -> Result<(), MoveError> {
-        self.not_ended(asked)?;
+        self.not_ended(asked, End::Source)?;
         match &self.state {
             State::Free => {
                 self.state = State::Leaving {
@@ -143,7 +155,7 @@ impl Ledger {
     }
     /// Hold the folder as the destination for `named`, a checkpoint's digest.
     pub fn arrive(&mut self, asked: &MoveKey, named: &str) -> Result<Stage, MoveError> {
-        self.not_ended(asked)?;
+        self.not_ended(asked, End::Destination)?;
         match &self.state {
             State::Free | State::Away => {
                 self.state = State::Arriving {
@@ -172,7 +184,7 @@ impl Ledger {
     }
     /// How far the arrival of `asked` is.
     pub fn stage(&self, asked: &MoveKey) -> Result<Stage, MoveError> {
-        self.not_ended(asked)?;
+        self.not_ended(asked, End::Destination)?;
         match &self.state {
             State::Arriving { moving, stage, .. } if moving == asked => Ok(*stage),
             State::Arriving { .. } | State::Leaving { .. } => Err(MoveError::Held),
@@ -181,7 +193,7 @@ impl Ledger {
     }
     /// Whether the folder is held as the source of `asked`.
     pub fn leaving(&self, asked: &MoveKey) -> Result<(), MoveError> {
-        self.not_ended(asked)?;
+        self.not_ended(asked, End::Source)?;
         match &self.state {
             State::Leaving { moving } if moving == asked => Ok(()),
             State::Arriving { .. } | State::Leaving { .. } => Err(MoveError::Held),
@@ -195,56 +207,94 @@ impl Ledger {
     }
     /// End `asked` here and let programs work: as its source because it was
     /// given up, or as its destination because everything arrived.
-    pub fn release(&mut self, asked: &MoveKey) -> Result<(), MoveError> {
-        if self.has_ended(asked) {
+    pub fn release(&mut self, asked: &MoveKey, end: End) -> Result<(), MoveError> {
+        if self.is_over(asked, end)? {
             return Ok(());
         }
-        match &self.state {
-            State::Leaving { moving } if moving == asked => self.state = State::Free,
-            State::Arriving { moving, stage, .. } if moving == asked => {
+        match (&self.state, end) {
+            (State::Leaving { moving }, End::Source) if moving == asked => {}
+            (State::Arriving { moving, stage, .. }, End::Destination) if moving == asked => {
                 if *stage != Stage::Arrived {
-                    return Err(MoveError::InvalidInput("not everything has arrived".into()));
+                    return Err(wrong("not everything has arrived"));
                 }
-                self.state = State::Free;
             }
-            State::Arriving { .. } | State::Leaving { .. } => return Err(MoveError::Held),
-            State::Free | State::Away => {}
+            // A move that is given up may never have reached its source, but
+            // one that was decided has arrived.
+            (State::Free | State::Away, End::Source) => {
+                self.ended.insert(asked.clone(), end);
+                return Ok(());
+            }
+            (State::Free | State::Away, End::Destination) => {
+                return Err(wrong("nothing arrived here"))
+            }
+            _ => return Err(self.held_otherwise(asked)),
         }
-        self.ended.insert(asked.clone());
+        self.state = State::Free;
+        self.ended.insert(asked.clone(), end);
         Ok(())
     }
     /// End `asked` here and leave the work to the other folder. A source is
     /// shut; a destination stands as it did, once what it had was put back.
-    pub fn vacate(&mut self, asked: &MoveKey) -> Result<(), MoveError> {
-        if self.has_ended(asked) {
+    pub fn vacate(&mut self, asked: &MoveKey, end: End) -> Result<(), MoveError> {
+        if self.is_over(asked, end)? {
             return Ok(());
         }
-        match &self.state {
-            State::Leaving { moving } if moving == asked => self.state = State::Away,
-            State::Arriving {
-                moving,
-                was_away,
-                stage,
-                ..
-            } if moving == asked => {
+        let after = match (&self.state, end) {
+            (State::Leaving { moving }, End::Source) if moving == asked => State::Away,
+            (
+                State::Arriving {
+                    moving,
+                    was_away,
+                    stage,
+                    ..
+                },
+                End::Destination,
+            ) if moving == asked => {
                 if !matches!(stage, Stage::Held | Stage::Checked) {
-                    return Err(MoveError::InvalidInput("not put back yet".into()));
+                    return Err(wrong("not put back yet"));
                 }
-                self.state = if *was_away { State::Away } else { State::Free };
+                if *was_away {
+                    State::Away
+                } else {
+                    State::Free
+                }
             }
-            State::Arriving { .. } | State::Leaving { .. } => return Err(MoveError::Held),
-            State::Free | State::Away => {}
-        }
-        self.ended.insert(asked.clone());
+            (state @ (State::Free | State::Away), End::Destination) => state.clone(),
+            (State::Free | State::Away, End::Source) => {
+                return Err(wrong("nothing left this folder"))
+            }
+            _ => return Err(self.held_otherwise(asked)),
+        };
+        self.state = after;
+        self.ended.insert(asked.clone(), end);
         Ok(())
     }
-    fn not_ended(&self, asked: &MoveKey) -> Result<(), MoveError> {
-        if self.has_ended(asked) {
+    fn held_otherwise(&self, asked: &MoveKey) -> MoveError {
+        match &self.state {
+            State::Leaving { moving } | State::Arriving { moving, .. } if moving == asked => {
+                wrong(OTHER_END)
+            }
+            _ => MoveError::Held,
+        }
+    }
+    fn is_over(&self, asked: &MoveKey, end: End) -> Result<bool, MoveError> {
+        match self.ended.get(asked) {
+            None => Ok(false),
+            Some(was) if *was == end => Ok(true),
+            Some(_) => Err(wrong(OTHER_END)),
+        }
+    }
+    fn not_ended(&self, asked: &MoveKey, end: End) -> Result<(), MoveError> {
+        if self.is_over(asked, end)? {
             Err(MoveError::MoveEnded)
         } else {
             Ok(())
         }
     }
+}
+const OTHER_END: &str = "this folder is the other end of that move: a key is never used again";
+fn wrong(what: &str) -> MoveError {
+    MoveError::InvalidInput(what.into())
 }
 
 #[cfg(test)]
@@ -257,8 +307,8 @@ mod tests {
         Leave,
         Arrive,
         Advance(Stage),
-        Release,
-        Vacate,
+        Release(End),
+        Vacate(End),
     }
     /// Every state two moves can bring a folder to, whatever order the
     /// requests come in.
@@ -274,8 +324,10 @@ mod tests {
             Ask::Advance(Stage::Checked),
             Ask::Advance(Stage::Placing(Phase::Refs)),
             Ask::Advance(Stage::Arrived),
-            Ask::Release,
-            Ask::Vacate,
+            Ask::Release(End::Source),
+            Ask::Release(End::Destination),
+            Ask::Vacate(End::Source),
+            Ask::Vacate(End::Destination),
         ];
         let mut seen = vec![Ledger::default()];
         let mut waiting = VecDeque::from([Ledger::default()]);
@@ -287,31 +339,43 @@ mod tests {
                         Ask::Leave => next.leave(moving),
                         Ask::Arrive => next.arrive(moving, "digest").map(drop),
                         Ask::Advance(stage) => next.stage(moving).map(|_| next.advance(stage)),
-                        Ask::Release => next.release(moving),
-                        Ask::Vacate => next.vacate(moving),
+                        Ask::Release(end) => next.release(moving, end),
+                        Ask::Vacate(end) => next.vacate(moving, end),
                     };
                     if answer.is_err() {
                         assert_eq!(next, ledger, "a refusal changed something: {ask:?}");
                     }
                     assert!(
-                        ledger.ended.is_subset(&next.ended),
+                        ledger
+                            .ended
+                            .iter()
+                            .all(|(key, end)| next.ended.get(key) == Some(end)),
                         "an ended move came back"
                     );
                     if ledger.has_ended(moving) {
                         assert_eq!(next, ledger, "an ended move changed something: {ask:?}");
                         let late = matches!(ask, Ask::Leave | Ask::Arrive);
-                        assert!(!late || answer == Err(MoveError::MoveEnded));
+                        assert!(!late || answer.is_err());
+                        let end = ledger.ended[moving];
+                        let own = match ask {
+                            Ask::Leave => end == End::Source,
+                            Ask::Arrive => end == End::Destination,
+                            _ => false,
+                        };
+                        assert!(!own || answer == Err(MoveError::MoveEnded));
                     }
                     if let Standing::Leaving(held) | Standing::Arriving(held) = next.standing() {
                         assert!(!next.has_ended(&held), "held for a move that is over");
                     }
                     let opened = next.may_work().is_ok() && ledger.may_work().is_err();
-                    assert!(!opened || matches!(ask, Ask::Release | Ask::Vacate));
+                    assert!(
+                        !opened || matches!(ask, Ask::Release(_) | Ask::Vacate(End::Destination))
+                    );
                     if ledger.standing() == Standing::Away && next.may_work().is_ok() {
                         panic!("a folder whose work left was opened without a move");
                     }
                     if let State::Arriving { stage, .. } = ledger.state {
-                        let done = matches!(ask, Ask::Release) && opened;
+                        let done = matches!(ask, Ask::Release(_)) && opened;
                         assert!(!done || stage == Stage::Arrived);
                     }
                     if !seen.contains(&next) {

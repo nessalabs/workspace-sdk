@@ -4,13 +4,13 @@ use super::{
     disk::{digest_file, open_file, present, Disk},
     git::Git,
     place::{keeps, note_repositories, tidy, unprotect, Arrival, Plan},
-    walk::{capture, difference},
+    walk::{capture, difference, Compare},
 };
 use crate::{
     domain::machines::MoveKey,
     moving::{
         domain::{check_blob, sha256, Phase, Stage},
-        Blob, Checkpoint, Entry, IFolder, MoveError, Need, Packed, Piece, Refusal, Standing,
+        Blob, Checkpoint, End, Entry, IFolder, MoveError, Need, Packed, Piece, Refusal, Standing,
         MAX_BATCH,
     },
 };
@@ -122,7 +122,8 @@ impl Folder {
     ///
     /// # Errors
     /// [`MoveError::Held`] during a move, [`MoveError::Away`] when the work has
-    /// moved to another folder.
+    /// moved to another folder. [`MoveError::Busy`] and [`MoveError::Disk`] when
+    /// the folder could not be asked.
     pub fn work(&self) -> Result<WorkPermit> {
         self.inner.control.work()
     }
@@ -281,6 +282,7 @@ impl Inner {
             &self.root,
             &source.checkpoint,
             &BTreeSet::new(),
+            Compare::Everything,
             &look,
             &self.control.disk,
         );
@@ -314,26 +316,13 @@ impl Inner {
         fs::create_dir_all(self.of(moving, "incoming"))?;
         let plan = self.plan(moving)?;
         let own = plan.own_files();
-        let mut files: BTreeSet<&Blob> = BTreeSet::new();
-        let mut copied = 0;
-        for entry in &checkpoint.entries {
-            if let Entry::File { blob, .. } = entry {
-                // One file of each can be the received one itself.
-                if !files.insert(blob) || own.contains_key(blob) {
-                    copied += blob.size;
-                }
-            }
-        }
-        let git: BTreeSet<Blob> = Checkpoint {
-            entries: vec![],
-            repositories: checkpoint.repositories.clone(),
-            left_behind: vec![],
-        }
-        .blobs();
+        let files = checkpoint.entries.iter().filter_map(|entry| match entry {
+            Entry::File { blob, .. } => Some(blob),
+            _ => None,
+        });
         let wanted = files
-            .into_iter()
             .filter(|blob| !own.contains_key(blob))
-            .chain(&git)
+            .chain(checkpoint.git_files())
             .collect::<BTreeSet<_>>();
         let mut need = Need::default();
         let mut missing = 0;
@@ -352,12 +341,16 @@ impl Inner {
             need.has
                 .insert(wanted.path.clone(), tips.unwrap_or_default());
         }
-        let needed = missing + copied + MARGIN;
+        self.has_room(missing + copied(&plan))?;
+        Ok(need)
+    }
+    fn has_room(&self, bytes: u64) -> Result<()> {
+        let needed = bytes + MARGIN;
         let free = fs2::available_space(&self.root)?;
         if needed > free {
             return Err(MoveError::NoSpace { needed, free });
         }
-        Ok(need)
+        Ok(())
     }
     /// Write down what the folder holds, and refuse to replace anything that
     /// did not come from an earlier move.
@@ -375,7 +368,15 @@ impl Inner {
         let base = last.unwrap_or(nothing);
         if !before.checkpoint.is_empty() {
             let look = self.fresh(moving, "look")?;
-            let found = difference(&self.git, &self.root, &base, &BTreeSet::new(), &look, disk)?;
+            let found = difference(
+                &self.git,
+                &self.root,
+                &base,
+                &BTreeSet::new(),
+                Compare::CheckedOut,
+                &look,
+                disk,
+            )?;
             disk.remove(&look)?;
             if let Some(found) = found {
                 return Err(MoveError::HasWork(found));
@@ -431,15 +432,22 @@ impl Inner {
         // All of them, but not yet checked, is not all.
         Ok(present(&part)?.map_or(0, |found| found.len().min(blob.size.saturating_sub(1))))
     }
-    fn received(&self, moving: &MoveKey, blobs: &[Blob]) -> Result<Vec<u64>> {
+    fn need_packs(&self, moving: &MoveKey, packed: &Packed) -> Result<Vec<(Blob, u64)>> {
         self.control.ledger()?.stage(moving)?;
-        blobs
-            .iter()
-            .map(|blob| {
-                check_blob(blob)?;
-                self.received_of(moving, blob)
-            })
-            .collect()
+        let mut need = Vec::new();
+        let mut room = copied(&self.plan(moving)?);
+        for blob in packed.values() {
+            check_blob(blob)?;
+            // Once as it came, and once more in the repository.
+            room += 2 * blob.size;
+            if !self.has_whole(moving, blob)? {
+                let done = self.received_of(moving, blob)?;
+                room -= done;
+                need.push((blob.clone(), done));
+            }
+        }
+        self.has_room(room)?;
+        Ok(need)
     }
     fn write(&self, moving: &MoveKey, pieces: &[Piece], bytes: &[u8]) -> Result<()> {
         if self.control.ledger()?.stage(moving)? != Stage::Checked {
@@ -476,16 +484,14 @@ impl Inner {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&part)?;
         let there = file.metadata()?.len();
-        let end = piece.offset + bytes.len() as u64;
+        let end = piece.offset.saturating_add(bytes.len() as u64);
         if piece.offset > there || end > blob.size {
             return Err(MoveError::InvalidInput(
                 "a piece does not follow the last".into(),
             ));
         }
-        if end > there || end == blob.size {
-            let new = usize::try_from(there - piece.offset).unwrap_or(usize::MAX);
-            file.write_all(bytes.get(new..).unwrap_or_default())?;
-        }
+        let new = usize::try_from(there - piece.offset).unwrap_or(usize::MAX);
+        file.write_all(bytes.get(new..).unwrap_or_default())?;
         if end < blob.size {
             return Ok(());
         }
@@ -532,7 +538,7 @@ impl Inner {
         }
     }
 
-    fn release(&self, moving: &MoveKey) -> Result<()> {
+    fn release(&self, moving: &MoveKey, end: End) -> Result<()> {
         let arrives =
             matches!(self.control.standing()?, Standing::Arriving(held) if held == *moving);
         if arrives && self.control.ledger()?.stage(moving)? == Stage::Arrived {
@@ -540,13 +546,13 @@ impl Inner {
             self.control
                 .store(&self.control.path("last.json"), &plan.incoming)?;
         }
-        self.control.change(|ledger| ledger.release(moving))?;
+        self.control.change(|ledger| ledger.release(moving, end))?;
         self.forget_source();
         tidy(&self.control, moving)
     }
-    fn vacate(&self, moving: &MoveKey) -> Result<()> {
+    fn vacate(&self, moving: &MoveKey, end: End) -> Result<()> {
         match self.control.standing()? {
-            Standing::Leaving(held) if held == *moving => {
+            Standing::Leaving(held) if held == *moving && end == End::Source => {
                 let from = self.of(moving, "checkpoint.json");
                 let checkpoint: Checkpoint = self
                     .control
@@ -555,15 +561,19 @@ impl Inner {
                 self.control
                     .store(&self.control.path("last.json"), &checkpoint)?;
             }
-            Standing::Arriving(held) if held == *moving => {
+            Standing::Arriving(held) if held == *moving && end == End::Destination => {
                 let phase = match self.control.ledger()?.stage(moving)? {
                     Stage::Held | Stage::Checked => None,
                     Stage::Placing(phase) | Stage::Undoing(phase) => Some(phase),
                     Stage::Arrived => Some(Phase::Git),
                 };
-                if let Some(phase) = phase {
+                if present(&self.of(moving, "plan.json"))?.is_some() {
                     let plan = self.plan(moving)?;
-                    self.arrival(moving, &plan).put_back(phase)?;
+                    let arrival = self.arrival(moving, &plan);
+                    if let Some(phase) = phase {
+                        arrival.put_back(phase)?;
+                    }
+                    arrival.unbuild()?;
                 }
                 // First of all room: a full disk may be why it was given up, and
                 // the ledger has to be written.
@@ -572,7 +582,7 @@ impl Inner {
             }
             _ => {}
         }
-        self.control.change(|ledger| ledger.vacate(moving))?;
+        self.control.change(|ledger| ledger.vacate(moving, end))?;
         self.forget_source();
         tidy(&self.control, moving)
     }
@@ -599,6 +609,25 @@ impl Inner {
         unprotect(&self.root, &self.git, &self.control, moving)?;
         self.control.disk.remove(&self.control.of(moving))
     }
+}
+
+/// How many bytes of files are written beside the received ones: each file the
+/// destination has already, and every further use of a received one.
+fn copied(plan: &Plan) -> u64 {
+    let own = plan.own_files();
+    let mut met: BTreeSet<&Blob> = plan.incoming.git_files().collect();
+    let files = plan
+        .incoming
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::File { blob, .. } => Some(blob),
+            _ => None,
+        });
+    files
+        .filter(|blob| own.contains_key(blob) || !met.insert(blob))
+        .map(|blob| blob.size)
+        .sum()
 }
 
 /// How many bytes `pieces` have together.
@@ -636,9 +665,9 @@ impl IFolder for Folder {
         self.step(move |inner| inner.need(&moving, &checkpoint))
             .await
     }
-    async fn received(&self, moving: &MoveKey, blobs: &[Blob]) -> Result<Vec<u64>> {
-        let (moving, blobs) = (moving.clone(), blobs.to_vec());
-        self.step(move |inner| inner.received(&moving, &blobs))
+    async fn need_packs(&self, moving: &MoveKey, packed: &Packed) -> Result<Vec<(Blob, u64)>> {
+        let (moving, packed) = (moving.clone(), packed.clone());
+        self.step(move |inner| inner.need_packs(&moving, &packed))
             .await
     }
     async fn write(&self, moving: &MoveKey, pieces: &[Piece], bytes: Vec<u8>) -> Result<()> {
@@ -650,13 +679,13 @@ impl IFolder for Folder {
         let (moving, packed) = (moving.clone(), packed.clone());
         self.step(move |inner| inner.arrive(&moving, &packed)).await
     }
-    async fn release(&self, moving: &MoveKey) -> Result<()> {
+    async fn release(&self, moving: &MoveKey, end: End) -> Result<()> {
         let moving = moving.clone();
-        self.step(move |inner| inner.release(&moving)).await
+        self.step(move |inner| inner.release(&moving, end)).await
     }
-    async fn vacate(&self, moving: &MoveKey) -> Result<()> {
+    async fn vacate(&self, moving: &MoveKey, end: End) -> Result<()> {
         let moving = moving.clone();
-        self.step(move |inner| inner.vacate(&moving)).await
+        self.step(move |inner| inner.vacate(&moving, end)).await
     }
     async fn kept(&self) -> Result<Vec<MoveKey>> {
         self.blocking(|inner| inner.kept()).await

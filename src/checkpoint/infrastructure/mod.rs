@@ -26,8 +26,6 @@ mod snapshot;
 mod storage;
 
 #[cfg(unix)]
-pub(crate) use path_policy::{never_carried_secret, SECRET_DIRECTORIES};
-#[cfg(unix)]
 pub(crate) use scanner::{ignored, load_ignore};
 
 pub use git_checkpoint_engine::GitCheckpointEngine;

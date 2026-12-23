@@ -1,7 +1,7 @@
 //! One end of a move, on this machine or another.
 use crate::{
     domain::machines::MoveKey,
-    moving::{Blob, Checkpoint, MoveError, Need, Piece, Standing},
+    moving::{Blob, Checkpoint, End, MoveError, Need, Piece, Standing},
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 /// pack. A repository with nothing new is not named.
 pub type Packed = BTreeMap<String, Blob>;
 
-/// A project's folder that can be held for a move. [`super::Mover`] is what
-/// calls it.
+/// A project's folder that can be held for a move. [`crate::moving::Mover`]
+/// asks the steps of a move; `standing`, `kept` and `let_go` are for the
+/// application.
 ///
 /// `leave`, `arrive` and `release` mean what they mean on
 /// [`crate::ports::IMachines`], for one folder instead of a whole machine:
@@ -20,7 +21,13 @@ pub type Packed = BTreeMap<String, Blob>;
 /// late changes nothing.
 ///
 /// Every step can be repeated after any error, and also after its caller
-/// stopped waiting: steps on one folder run one after another.
+/// stopped waiting: steps on one folder run one after another. So every step
+/// can answer [`MoveError::Busy`] when the one before it goes on for too long,
+/// [`MoveError::Disk`], [`MoveError::Git`] and, from another machine,
+/// [`MoveError::Lost`]. A step of a move answers [`MoveError::Held`] when the
+/// folder is held for another one, [`MoveError::MoveEnded`] when this one is
+/// over here, and [`MoveError::InvalidInput`] when it comes out of order or the
+/// folder is the other [`End`] of it.
 #[async_trait]
 pub trait IFolder: Send + Sync {
     /// Where the folder stands now.
@@ -59,7 +66,11 @@ pub trait IFolder: Send + Sync {
         has: &BTreeMap<String, Vec<String>>,
     ) -> Result<Packed, MoveError>;
 
-    /// Make sure the source is still what its checkpoint says.
+    /// Make sure the source is still what its checkpoint says: its files, what
+    /// is checked out, staged and under way, and its own branches, tags and
+    /// stashes. Not the settings and the branches of remotes, and not the
+    /// branches and stashes of a repository that has other worktrees: those
+    /// stay there when they changed since.
     ///
     /// # Errors
     /// [`MoveError::Changed`] when something was written all the same, for
@@ -70,18 +81,26 @@ pub trait IFolder: Send + Sync {
     /// needs of `checkpoint`. Nothing in the folder is changed.
     ///
     /// # Errors
+    /// [`MoveError::Busy`] when a program does not stop in time.
     /// [`MoveError::HasWork`] unless the folder is empty or exactly what it was
-    /// when its work last left it; [`MoveError::NoSpace`];
+    /// when its work last left it; [`MoveError::NoSpace`], where the history of
+    /// repositories is not counted yet;
     /// [`MoveError::Refused`] for names its disk cannot tell apart, or for a
-    /// branch that changed on both sides. It stays held: give the move up to
+    /// branch that changed on both sides, or for a file of this machine's own in
+    /// the place of one that arrives. It stays held: give the move up to
     /// open it again.
     async fn need(&self, moving: &MoveKey, checkpoint: &Checkpoint) -> Result<Need, MoveError>;
 
-    /// How many bytes of each of `blobs` have been received.
+    /// Which of `packed` are still to be received, and how many bytes of each
+    /// were.
     ///
     /// # Errors
-    /// Any failure to read it.
-    async fn received(&self, moving: &MoveKey, blobs: &[Blob]) -> Result<Vec<u64>, MoveError>;
+    /// [`MoveError::NoSpace`], now that the size of the history is known.
+    async fn need_packs(
+        &self,
+        moving: &MoveKey,
+        packed: &Packed,
+    ) -> Result<Vec<(Blob, u64)>, MoveError>;
 
     /// Keep `bytes`, the contents of `pieces`. Each piece starts where what
     /// was received of its blob ends; one received before is skipped.
@@ -101,25 +120,28 @@ pub trait IFolder: Send + Sync {
     /// `.env`, stay where they are.
     ///
     /// # Errors
-    /// After any error, ask again to go on, or [`Self::vacate`] to put back
-    /// what was there.
+    /// [`MoveError::HasWork`] and [`MoveError::Disturbed`] when someone changed
+    /// the folder meanwhile: [`Self::vacate`] puts back what was there and keeps
+    /// the change. After any other error, ask again to go on, or give up too.
     async fn arrive(&self, moving: &MoveKey, packed: &Packed) -> Result<(), MoveError>;
 
     /// End `moving` here for good, and let programs work: in the source of a
     /// move that was given up, or in a destination where all has arrived. The
-    /// decision is saved first.
+    /// decision is saved first. `end` is which of the two this folder is.
     ///
     /// # Errors
-    /// [`MoveError::Held`] when it is held for another move.
-    async fn release(&self, moving: &MoveKey) -> Result<(), MoveError>;
+    /// [`MoveError::InvalidInput`] for a destination where not everything has
+    /// arrived.
+    async fn release(&self, moving: &MoveKey, end: End) -> Result<(), MoveError>;
 
     /// End `moving` here for good, and leave the work to the other folder. A
     /// source stays shut, with its files, until a move brings the work back. A
     /// destination gets back what it had. The decision is saved first.
     ///
     /// # Errors
-    /// As for [`Self::release`]. After any other error it is still held.
-    async fn vacate(&self, moving: &MoveKey) -> Result<(), MoveError>;
+    /// [`MoveError::InvalidInput`] for a source that nothing left. After any
+    /// error it is still held.
+    async fn vacate(&self, moving: &MoveKey, end: End) -> Result<(), MoveError>;
 
     /// The moves whose replaced files are still kept here.
     ///

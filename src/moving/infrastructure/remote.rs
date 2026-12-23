@@ -5,12 +5,13 @@ use super::{
 };
 use crate::{
     domain::machines::MoveKey,
-    moving::{Blob, Checkpoint, IFolder, MoveError, Need, Packed, Piece, Standing},
+    moving::{Blob, Checkpoint, End, IFolder, MoveError, Need, Packed, Piece, Standing},
     ports::{ConnectionInput, ConnectionOutput, IConnection, IConnectionProcess},
+    providers::quote,
 };
 use async_trait::async_trait;
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::sync::Mutex;
 
 type Result<T> = std::result::Result<T, MoveError>;
 
@@ -38,7 +39,8 @@ impl RemoteFolder {
     ///
     /// # Errors
     /// [`MoveError::Lost`] when it does not answer, also when the folder or the
-    /// supervisor is missing there.
+    /// supervisor is missing there. [`MoveError::InvalidInput`] when it is built
+    /// from another version.
     pub async fn connect(
         connection: Arc<dyn IConnection>,
         supervisor: &str,
@@ -46,8 +48,8 @@ impl RemoteFolder {
     ) -> Result<Self> {
         let command = format!(
             "exec {} {SERVE_ARGUMENT} {}",
-            quoted(supervisor),
-            quoted(root)
+            quote(supervisor),
+            quote(root)
         );
         let stream = connection
             .stream(&command, None)
@@ -89,10 +91,9 @@ impl RemoteFolder {
         // Out of its place until the answer came, so a call that fails or is
         // dropped half way leaves no answer for the next one to take.
         let mut line = kept.take().ok_or(MoveError::Lost)?;
-        let sent = timeout(SILENCE, send(&mut line.input, &request, bytes)).await;
-        if !matches!(sent, Ok(Ok(()))) {
-            return Err(MoveError::Lost);
-        }
+        send(&mut line.input, &request, bytes, SILENCE)
+            .await
+            .map_err(|_| MoveError::Lost)?;
         loop {
             match line.next().await? {
                 (Reply::Working, _) => {}
@@ -117,17 +118,12 @@ impl RemoteFolder {
 }
 impl Line {
     async fn next(&mut self) -> Result<(Reply, Vec<u8>)> {
-        match timeout(SILENCE, receive(&mut self.output)).await {
-            Ok(Ok(Some(frame))) => Ok(frame),
+        match receive(&mut self.output, SILENCE).await {
+            Ok(Some(frame)) => Ok(frame),
             _ => Err(MoveError::Lost),
         }
     }
 }
-/// `word` as one word of a POSIX shell.
-fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
-
 #[async_trait]
 impl IFolder for RemoteFolder {
     async fn standing(&self) -> Result<Standing> {
@@ -167,10 +163,10 @@ impl IFolder for RemoteFolder {
             _ => Err(MoveError::Lost),
         }
     }
-    async fn received(&self, moving: &MoveKey, blobs: &[Blob]) -> Result<Vec<u64>> {
-        let request = Request::Received(Cow::Borrowed(moving), Cow::Borrowed(blobs));
+    async fn need_packs(&self, moving: &MoveKey, packed: &Packed) -> Result<Vec<(Blob, u64)>> {
+        let request = Request::NeedPacks(Cow::Borrowed(moving), Cow::Borrowed(packed));
         match self.ask(request, &[]).await? {
-            (Answer::Received(received), _) if received.len() == blobs.len() => Ok(received),
+            (Answer::NeedPacks(need), _) => Ok(need),
             _ => Err(MoveError::Lost),
         }
     }
@@ -182,12 +178,13 @@ impl IFolder for RemoteFolder {
         let request = Request::Arrive(Cow::Borrowed(moving), Cow::Borrowed(packed));
         self.done(request, &[]).await
     }
-    async fn release(&self, moving: &MoveKey) -> Result<()> {
-        self.done(Request::Release(Cow::Borrowed(moving)), &[])
+    async fn release(&self, moving: &MoveKey, end: End) -> Result<()> {
+        self.done(Request::Release(Cow::Borrowed(moving), end), &[])
             .await
     }
-    async fn vacate(&self, moving: &MoveKey) -> Result<()> {
-        self.done(Request::Vacate(Cow::Borrowed(moving)), &[]).await
+    async fn vacate(&self, moving: &MoveKey, end: End) -> Result<()> {
+        self.done(Request::Vacate(Cow::Borrowed(moving), end), &[])
+            .await
     }
     async fn kept(&self) -> Result<Vec<MoveKey>> {
         match self.ask(Request::Kept, &[]).await? {

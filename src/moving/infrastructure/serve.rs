@@ -14,6 +14,10 @@ pub const SERVE_ARGUMENT: &str = "--serve-folder";
 /// How often a side that is still working says so.
 pub(crate) const WORKING_EVERY: Duration = Duration::from_secs(5);
 
+/// How long the asking side may be gone before this one ends. A person's
+/// computer that sleeps has lost its connection long before.
+const PATIENCE: Duration = Duration::from_secs(60 * 60);
+
 /// Answer a [`super::RemoteFolder`]'s requests to `folder`, one after another,
 /// until `input` ends.
 ///
@@ -30,16 +34,17 @@ pub async fn serve(
         &mut output,
         &ready(&Reply::Hello { version: VERSION })?,
         &[],
+        PATIENCE,
     )
     .await?;
     let working = ready(&Reply::Working)?;
-    while let Some((request, bytes)) = receive::<Request<'static>>(&mut input).await? {
+    while let Some((request, bytes)) = receive::<Request<'static>>(&mut input, PATIENCE).await? {
         let mut answering = std::pin::pin!(answer(folder, request, bytes));
         let mut tick = interval_at(Instant::now() + WORKING_EVERY, WORKING_EVERY);
         let answered = loop {
             tokio::select! {
                 answered = &mut answering => break answered,
-                _ = tick.tick() => send(&mut output, &working, &[]).await?,
+                _ = tick.tick() => send(&mut output, &working, &[], PATIENCE).await?,
             }
         };
         let (reply, bytes) = match answered {
@@ -47,8 +52,8 @@ pub async fn serve(
             Err(error) => (Reply::Failed(error), Vec::new()),
         };
         match text(&reply) {
-            Ok(text) => send(&mut output, &text, &bytes).await?,
-            Err(error) => send(&mut output, &ready(&Reply::Failed(error))?, &[]).await?,
+            Ok(text) => send(&mut output, &text, &bytes, PATIENCE).await?,
+            Err(error) => send(&mut output, &ready(&Reply::Failed(error))?, &[], PATIENCE).await?,
         }
     }
     Ok(())
@@ -68,13 +73,13 @@ async fn answer(
         Request::Pack(moving, has) => Answer::Packed(folder.pack(&moving, &has).await?),
         Request::Unchanged(moving) => done(folder.unchanged(&moving).await)?,
         Request::Need(moving, checkpoint) => Answer::Need(folder.need(&moving, &checkpoint).await?),
-        Request::Received(moving, blobs) => {
-            Answer::Received(folder.received(&moving, &blobs).await?)
+        Request::NeedPacks(moving, packed) => {
+            Answer::NeedPacks(folder.need_packs(&moving, &packed).await?)
         }
         Request::Write(moving, pieces) => done(folder.write(&moving, &pieces, bytes).await)?,
         Request::Arrive(moving, packed) => done(folder.arrive(&moving, &packed).await)?,
-        Request::Release(moving) => done(folder.release(&moving).await)?,
-        Request::Vacate(moving) => done(folder.vacate(&moving).await)?,
+        Request::Release(moving, end) => done(folder.release(&moving, end).await)?,
+        Request::Vacate(moving, end) => done(folder.vacate(&moving, end).await)?,
         Request::Kept => Answer::Kept(folder.kept().await?),
         Request::LetGo(moving) => done(folder.let_go(&moving).await)?,
     };

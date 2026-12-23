@@ -19,13 +19,14 @@ VARIABLES
   tree,     \* the version of the work in the folder, 0 when empty, Half in between
   own,      \* the folder holds changes that no checkpoint has
   before,   \* what an arriving folder held, None until it was checked
+  seen,     \* whether it held changes of its own when it was checked
   captured, \* the version each move's checkpoint holds, None until taken
   arrived,  \* the moves whose checkpoint is in place and checked
   latest,   \* ghost: the newest version of the work
   replaced, \* ghost: a checkpoint replaced changes nobody else had
   left      \* ghost: a move was decided without the source's last changes
 vars == <<now, from, decision, standing, moving, was, ended, works, tree, own, before,
-          captured, arrived, latest, replaced, left>>
+          seen, captured, arrived, latest, replaced, left>>
 Folders == {"A", "B"}
 Half == -1
 None == -2
@@ -37,6 +38,7 @@ Init ==
   /\ was = [f \in Folders |-> "Free"] /\ ended = [f \in Folders |-> {}]
   /\ works = [f \in Folders |-> FALSE] /\ tree = [f \in Folders |-> IF f = "A" THEN 1 ELSE 0]
   /\ own = [f \in Folders |-> f = "A"] /\ before = [f \in Folders |-> None]
+  /\ seen = [f \in Folders |-> FALSE]
   /\ captured = [m \in Moves |-> None] /\ arrived = {}
   /\ latest = 1 /\ replaced = FALSE /\ left = FALSE
 
@@ -45,20 +47,21 @@ Init ==
 Begin(f) ==
   /\ standing[f] = "Free" /\ tree[f] # 0
   /\ ~works[f] /\ works' = [works EXCEPT ![f] = TRUE]
-  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, tree, own, before, captured, arrived, latest, replaced, left>>
+  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, tree, own, before, seen, captured, arrived, latest, replaced, left>>
 Work(f) ==
   /\ works[f] /\ latest < MaxVersion
   /\ latest' = latest + 1 /\ tree' = [tree EXCEPT ![f] = latest'] /\ own' = [own EXCEPT ![f] = TRUE]
-  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, before, captured, arrived, replaced, left>>
+  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, before, seen, captured, arrived, replaced, left>>
 \* It finished, or its process died.
 End(f) ==
   /\ works[f] /\ works' = [works EXCEPT ![f] = FALSE]
-  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, tree, own, before, captured, arrived, latest, replaced, left>>
-\* Someone's editor, which asks nobody, saves a file.
+  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, tree, own, before, seen, captured, arrived, latest, replaced, left>>
+\* Someone's editor, which asks nobody, saves a file. While the files are being
+\* put in place a change is set aside, which the tests check and not this model.
 Stray(f) ==
-  /\ ~own[f] /\ standing[f] # "Arriving"
+  /\ ~own[f] /\ tree[f] # Half
   /\ own' = [own EXCEPT ![f] = TRUE]
-  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, tree, before, captured, arrived, latest, replaced, left>>
+  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, tree, before, seen, captured, arrived, latest, replaced, left>>
 
 \* A request can be repeated and can take effect at any later moment, so once it
 \* could have been sent it stays possible for ever, also after the decision.
@@ -68,48 +71,50 @@ Hold(m) ==
   /\ LET f == from[m] IN
      /\ standing[f] = "Free" /\ m \notin ended[f]
      /\ standing' = [standing EXCEPT ![f] = "Leaving"] /\ moving' = [moving EXCEPT ![f] = m]
-  /\ UNCHANGED <<now, from, decision, was, ended, works, tree, own, before, captured, arrived, latest, replaced, left>>
+  /\ UNCHANGED <<now, from, decision, was, ended, works, tree, own, before, seen, captured, arrived, latest, replaced, left>>
 Capture(m) ==
   LET f == from[m] IN
   /\ standing[f] = "Leaving" /\ moving[f] = m /\ captured[m] = None
   /\ ~works[f]
   /\ captured' = [captured EXCEPT ![m] = tree[f]] /\ own' = [own EXCEPT ![f] = FALSE]
-  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, tree, before, arrived, latest, replaced, left>>
+  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, tree, before, seen, arrived, latest, replaced, left>>
 HoldArriving(m) ==
   /\ captured[m] # None
   /\ LET f == To(m) IN
      /\ standing[f] \in {"Free", "Away"} /\ m \notin ended[f]
      /\ was' = [was EXCEPT ![f] = standing[f]] /\ before' = [before EXCEPT ![f] = None]
      /\ standing' = [standing EXCEPT ![f] = "Arriving"] /\ moving' = [moving EXCEPT ![f] = m]
-  /\ UNCHANGED <<now, from, decision, ended, works, tree, own, captured, arrived, latest, replaced, left>>
+  /\ UNCHANGED <<now, from, decision, ended, works, tree, own, seen, captured, arrived, latest, replaced, left>>
 \* The folder is empty, or exactly what it was when its work last left it.
 Check(m) ==
   LET f == To(m) IN
   /\ standing[f] = "Arriving" /\ moving[f] = m /\ before[f] = None /\ ~works[f]
   /\ ~own[f]
-  /\ before' = [before EXCEPT ![f] = tree[f]]
+  /\ before' = [before EXCEPT ![f] = tree[f]] /\ seen' = [seen EXCEPT ![f] = own[f]]
   /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, tree, own, captured, arrived, latest, replaced, left>>
+\* Everything was received, which took a while, so the folder is looked at again.
 StartPlacing(m) ==
   LET f == To(m) IN
   /\ standing[f] = "Arriving" /\ moving[f] = m /\ before[f] # None /\ m \notin arrived
+  /\ own[f] => seen[f]
   /\ tree' = [tree EXCEPT ![f] = Half] /\ replaced' = (replaced \/ own[f])
-  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, own, before, captured, arrived, latest, left>>
+  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, own, before, seen, captured, arrived, latest, left>>
 FinishPlacing(m) ==
   LET f == To(m) IN
   /\ standing[f] = "Arriving" /\ moving[f] = m /\ tree[f] = Half
   /\ tree' = [tree EXCEPT ![f] = captured[m]] /\ arrived' = arrived \cup {m}
-  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, own, before, captured, latest, replaced, left>>
+  /\ UNCHANGED <<now, from, decision, standing, moving, was, ended, works, own, before, seen, captured, latest, replaced, left>>
 
 \* The mover saves one decision. It looks at the source once more first.
 DecideMoved ==
   /\ decision[now] = "Open" /\ now \in arrived
   /\ ~own[from[now]]
   /\ decision' = [decision EXCEPT ![now] = "Moved"] /\ left' = (left \/ own[from[now]])
-  /\ UNCHANGED <<now, from, standing, moving, was, ended, works, tree, own, before, captured, arrived, latest, replaced>>
+  /\ UNCHANGED <<now, from, standing, moving, was, ended, works, tree, own, before, seen, captured, arrived, latest, replaced>>
 DecideReturned ==
   /\ decision[now] = "Open"
   /\ decision' = [decision EXCEPT ![now] = "Returned"]
-  /\ UNCHANGED <<now, from, standing, moving, was, ended, works, tree, own, before, captured, arrived, latest, replaced, left>>
+  /\ UNCHANGED <<now, from, standing, moving, was, ended, works, tree, own, before, seen, captured, arrived, latest, replaced, left>>
 \* The folder that goes on working. It ends the move there for good.
 Release(m) ==
   LET f == IF decision[m] = "Moved" THEN To(m) ELSE from[m] IN
@@ -118,7 +123,7 @@ Release(m) ==
   /\ IF moving[f] = m
      THEN standing' = [standing EXCEPT ![f] = "Free"] /\ moving' = [moving EXCEPT ![f] = 0]
      ELSE UNCHANGED <<standing, moving>>
-  /\ UNCHANGED <<now, from, decision, was, works, tree, own, before, captured, arrived, latest, replaced, left>>
+  /\ UNCHANGED <<now, from, decision, was, works, tree, own, before, seen, captured, arrived, latest, replaced, left>>
 \* The other folder. A source stays shut; a destination gets back what it had.
 Vacate(m) ==
   LET f == IF decision[m] = "Moved" THEN from[m] ELSE To(m) IN
@@ -128,12 +133,14 @@ Vacate(m) ==
      THEN /\ standing' = [standing EXCEPT ![f] = IF f = from[m] THEN "Away" ELSE was[f]]
           /\ moving' = [moving EXCEPT ![f] = 0]
           /\ tree' = [tree EXCEPT ![f] = IF f # from[m] /\ before[f] # None THEN before[f] ELSE @]
-     ELSE UNCHANGED <<standing, moving, tree>>
-  /\ UNCHANGED <<now, from, decision, was, works, own, before, captured, arrived, latest, replaced, left>>
+          \* What someone changed in the files that go away again is kept beside them.
+          /\ own' = [own EXCEPT ![f] = @ /\ (f = from[m] \/ (m \notin arrived /\ tree[f] # Half))]
+     ELSE UNCHANGED <<standing, moving, tree, own>>
+  /\ UNCHANGED <<now, from, decision, was, works, before, seen, captured, arrived, latest, replaced, left>>
 NextMove ==
   /\ now = 1 /\ 2 \in Moves /\ decision[1] # "Open" /\ now' = 2
   /\ from' = [from EXCEPT ![2] = IF decision[1] = "Moved" THEN To(1) ELSE from[1]]
-  /\ UNCHANGED <<decision, standing, moving, was, ended, works, tree, own, before, captured, arrived, latest, replaced, left>>
+  /\ UNCHANGED <<decision, standing, moving, was, ended, works, tree, own, before, seen, captured, arrived, latest, replaced, left>>
 
 Next ==
   \/ \E f \in Folders : Begin(f) \/ Work(f) \/ End(f) \/ Stray(f)

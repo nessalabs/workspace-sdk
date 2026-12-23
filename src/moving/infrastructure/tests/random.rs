@@ -5,7 +5,10 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const NAMES: [&str; 12] = [
@@ -149,6 +152,7 @@ struct Round<'a> {
     name: String,
     from: &'a Path,
     to: &'a Path,
+    damaged: Arc<AtomicBool>,
 }
 impl Round<'_> {
     fn shaky(&self, root: &Path, one_in: u64) -> Shaky {
@@ -168,6 +172,7 @@ impl Round<'_> {
             folder: open_with(root, fault),
             dice: Arc::clone(&self.dice),
             one_in,
+            damaged: Arc::clone(&self.damaged),
         }
     }
     /// Try until it ends one way or the other, and say which.
@@ -176,7 +181,7 @@ impl Round<'_> {
         let one_in = *self.dice.lock().unwrap().pick(&[6, 15, 40, 100]);
         let give_up_after = self.dice.lock().unwrap().below(9);
         for attempt in 0.. {
-            assert!(attempt < 30, "it never ended");
+            assert!(attempt < 12, "it never ended");
             // Opened again each time, as after a crash.
             let one_in = if attempt > 8 { 0 } else { one_in };
             let from = self.shaky(self.from, one_in);
@@ -191,12 +196,9 @@ impl Round<'_> {
                 Ok(()) if given_up => return Decision::Returned,
                 Ok(()) => return Decision::Moved,
                 Err(MoveError::Decided(decision)) => return decision,
-                Err(
-                    MoveError::Lost
-                    | MoveError::Disk(_)
-                    | MoveError::Damaged(_)
-                    | MoveError::Records(_),
-                ) => {}
+                // Only what was made to fail may fail.
+                Err(MoveError::Damaged(_)) if self.damaged.swap(false, Ordering::SeqCst) => {}
+                Err(MoveError::Lost | MoveError::Disk(_)) if one_in > 0 => {}
                 Err(error) => panic!("{error}"),
             }
         }
@@ -240,6 +242,7 @@ async fn there_and_back(seed: u64) -> [u32; 2] {
             name: format!("{seed}-{round}"),
             from: &from,
             to: &to,
+            damaged: Arc::default(),
         };
         let decision = run.run().await;
         same(&source, &listing(&from), "the source");

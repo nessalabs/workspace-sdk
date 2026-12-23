@@ -2,7 +2,7 @@
 use crate::{
     domain::machines::MoveKey,
     moving::{
-        Blob, Decision, IFolder, IMoveRecords, LeftBehind, MoveError, Need, Packed, Piece,
+        Blob, Decision, End, IFolder, IMoveRecords, LeftBehind, MoveError, Need, Packed, Piece,
         MAX_BATCH,
     },
 };
@@ -17,8 +17,9 @@ const MAX_PIECES: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Carried {
     /// What stayed on the source, for the person to know: secrets, ignored
-    /// files, hooks. Nothing of it was copied.
-    pub left_behind: Vec<LeftBehind>,
+    /// files, hooks. Nothing of it was copied. `None` when an earlier call
+    /// finished the move and its answer was lost: it can no longer be told.
+    pub left_behind: Option<Vec<LeftBehind>>,
 }
 
 /// Carries the files of one piece of work from one folder to another.
@@ -27,6 +28,9 @@ pub struct Carried {
 /// error or crash, by any process that has the same records, and go on where
 /// the last one stopped. The caller saves the move's key and its two folders
 /// before it asks for the first time.
+///
+/// A key stands for one move, in one direction, between these two folders. The
+/// way back is another move with a key of its own.
 #[derive(Clone)]
 pub struct Mover {
     records: Arc<dyn IMoveRecords>,
@@ -44,10 +48,17 @@ impl Mover {
     /// files until a move brings the work back.
     ///
     /// # Errors
-    /// Before the decision is saved, any error leaves both folders held: ask
-    /// again, or [`Self::give_up`]. [`MoveError::Decided`] when the move was
-    /// given up; both folders were told. After the decision only the telling is
-    /// left, and asking again finishes it.
+    /// Any error of [`IFolder`]. Before the decision is saved, folders that were
+    /// reached stay held: [`Self::give_up`] opens them again, and nothing is
+    /// lost. Asking again goes on after [`MoveError::Lost`],
+    /// [`MoveError::Busy`], [`MoveError::Damaged`] and what the machine can get
+    /// over, such as a full disk. [`MoveError::Changed`],
+    /// [`MoveError::HasWork`] and [`MoveError::Disturbed`] stay until the move
+    /// is given up.
+    ///
+    /// [`MoveError::Decided`] when the move was given up; both folders were
+    /// told. After the decision only the telling is left, and asking again
+    /// finishes it.
     pub async fn carry(
         &self,
         moving: &MoveKey,
@@ -57,14 +68,15 @@ impl Mover {
         match self.records.decision(moving).await? {
             Some(Decision::Moved) => {
                 // The work goes on also when the source cannot be reached.
-                to.release(moving).await?;
+                let opened = to.release(moving, End::Destination).await;
                 // The checkpoint is gone from the source once it was told.
                 let left_behind = match from.leave(moving).await {
-                    Ok(checkpoint) => checkpoint.left_behind,
-                    Err(MoveError::MoveEnded) => Vec::new(),
+                    Ok(checkpoint) => Some(checkpoint.left_behind),
+                    Err(MoveError::MoveEnded) => None,
                     Err(error) => return Err(error),
                 };
-                from.vacate(moving).await?;
+                from.vacate(moving, End::Source).await?;
+                opened?;
                 return Ok(Carried { left_behind });
             }
             Some(Decision::Returned) => {
@@ -89,7 +101,7 @@ impl Mover {
         self.tell(moving, stands, from, to).await?;
         match stands {
             Decision::Moved => Ok(Carried {
-                left_behind: checkpoint.left_behind,
+                left_behind: Some(checkpoint.left_behind),
             }),
             Decision::Returned => Err(MoveError::Decided(stands)),
         }
@@ -97,8 +109,8 @@ impl Mover {
 
     /// Leave the work where it was. `to` gets back what it had.
     ///
-    /// `from` is told first, so that work goes on there also when `to` cannot
-    /// be reached. `to` stays held until this succeeds.
+    /// Each folder is told also when the other cannot be reached, `from` first.
+    /// One that was not told stays held until this succeeds.
     ///
     /// # Errors
     /// [`MoveError::Decided`] when the move had been decided the other way
@@ -117,7 +129,8 @@ impl Mover {
         }
     }
 
-    /// Tell both folders. The one that goes on is told first.
+    /// Tell both folders, the one that goes on first. The decision is saved, so
+    /// neither has to wait for the other.
     async fn tell(
         &self,
         moving: &MoveKey,
@@ -125,12 +138,17 @@ impl Mover {
         from: &dyn IFolder,
         to: &dyn IFolder,
     ) -> Result<()> {
-        let (goes_on, other) = match decision {
-            Decision::Moved => (to, from),
-            Decision::Returned => (from, to),
+        let (opened, left) = match decision {
+            Decision::Moved => (
+                to.release(moving, End::Destination).await,
+                from.vacate(moving, End::Source).await,
+            ),
+            Decision::Returned => (
+                from.release(moving, End::Source).await,
+                to.vacate(moving, End::Destination).await,
+            ),
         };
-        goes_on.release(moving).await?;
-        other.vacate(moving).await
+        opened.and(left)
     }
 
     async fn bring(
@@ -145,13 +163,7 @@ impl Mover {
         }
         self.send(moving, from, to, need.blobs.clone()).await?;
         let packed: Packed = from.pack(moving, &need.has).await?;
-        let packs: Vec<Blob> = packed.values().cloned().collect();
-        let received = to.received(moving, &packs).await?;
-        let packs = packs
-            .into_iter()
-            .zip(received)
-            .filter(|(blob, done)| *done < blob.size)
-            .collect();
+        let packs = to.need_packs(moving, &packed).await?;
         self.send(moving, from, to, packs).await?;
         to.arrive(moving, &packed).await
     }

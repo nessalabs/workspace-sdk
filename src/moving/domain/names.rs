@@ -1,5 +1,5 @@
 //! Which names stay on their machine.
-use crate::checkpoint::{never_carried_secret, SECRET_DIRECTORIES};
+use crate::checkpoint::domain::{never_carried_secret, SECRET_DIRECTORIES};
 
 /// Endings of files that only show how a secret file looks.
 const EXAMPLES: [&str; 5] = [".example", ".sample", ".template", ".dist", ".defaults"];
@@ -68,6 +68,17 @@ pub(crate) fn git_name(name: &str) -> bool {
     plain.eq_ignore_ascii_case(".git")
 }
 
+/// Whether git may be told to write or delete `path` in a folder's
+/// repository.
+pub(crate) fn may_be_tracked(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('/').enumerate().all(|(depth, name)| {
+            !matches!(name, "" | "." | "..")
+                && !git_name(name)
+                && !(depth == 0 && name.eq_ignore_ascii_case(".workspace-sdk"))
+        })
+}
+
 /// Whether a file of a repository's own folder travels, by its path there.
 /// These say where a merge, rebase, pick or bisect stands. Hooks and settings
 /// that run programs are not among them.
@@ -122,5 +133,15 @@ mod tests {
     fn git_is_found_in_every_spelling_a_disk_could_take_for_it() {
         assert!(git_name(".GIT") && git_name(".g\u{200c}it"));
         assert!(!git_name(".gitignore"));
+        assert!(may_be_tracked("a/.workspace/b") && may_be_tracked(".gitmodules"));
+        for path in [
+            "../x",
+            "/x",
+            ".git/hooks/x",
+            "a/.GIT/x",
+            ".Workspace-SDK/move/x",
+        ] {
+            assert!(!may_be_tracked(path), "{path}");
+        }
     }
 }

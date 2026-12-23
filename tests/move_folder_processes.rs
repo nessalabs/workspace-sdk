@@ -1,6 +1,7 @@
 //! Moves between folders that other processes hold, which are killed at any
 //! moment.
 #![cfg(all(unix, feature = "portability"))]
+use async_trait::async_trait;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,7 +16,15 @@ use tokio::{
 };
 use workspace_sdk::{
     domain::machines::MoveKey,
-    moving::{Decision, FileMoveRecords, Folder, MoveError, Mover, RemoteFolder, SERVE_ARGUMENT},
+    moving::{
+        Decision, FileMoveRecords, Folder, IFolder, MoveError, Mover, RemoteFolder, Standing,
+        SERVE_ARGUMENT,
+    },
+    ports::{
+        ConnectionStream, FileChannel, IConnection, IConnectionProcess, ProcessEnd, ProcessExit,
+        RunOutput,
+    },
+    Error,
 };
 
 async fn serve(root: &Path) -> (Child, Result<RemoteFolder, MoveError>) {
@@ -162,4 +171,69 @@ async fn a_move_survives_the_death_of_either_side_at_any_moment() {
 async fn a_folder_that_is_missing_says_nothing_happened() {
     let (_child, folder) = serve(Path::new("/nowhere/at/all")).await;
     assert_eq!(folder.err(), Some(MoveError::Lost));
+}
+
+/// A connection to this machine: a shell runs what it is given.
+struct Shell;
+struct ShellProcess(Child);
+#[async_trait]
+impl IConnectionProcess for ShellProcess {
+    async fn wait(&mut self) -> Result<ProcessExit, Error> {
+        let status = self.0.wait().await?;
+        Ok(ProcessExit {
+            end: ProcessEnd::Exited(status.code().unwrap_or(-1)),
+            stderr: String::new(),
+        })
+    }
+}
+#[async_trait]
+impl IConnection for Shell {
+    async fn stream(
+        self: Arc<Self>,
+        command: &str,
+        _first_line: Option<&[u8]>,
+    ) -> Result<ConnectionStream, Error> {
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        Ok(ConnectionStream {
+            input: Box::new(child.stdin.take().unwrap()),
+            output: Box::new(child.stdout.take().unwrap()),
+            process: Box::new(ShellProcess(child)),
+        })
+    }
+    async fn run(
+        &self,
+        _command: &str,
+        _input: Option<fs::File>,
+        _timeout: Duration,
+    ) -> Result<RunOutput, Error> {
+        unimplemented!("a folder is only streamed")
+    }
+    async fn files(self: Arc<Self>) -> Result<FileChannel, Error> {
+        unimplemented!("a folder is only streamed")
+    }
+    fn forwarded_socket(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_folder_is_opened_through_a_connection_whatever_it_is_called() {
+    let lab = TempDir::new().unwrap();
+    let root = lab.path().join("it's $(a) \"folder\"; x");
+    fs::create_dir(&root).unwrap();
+    let supervisor = lab.path().join("the supervisor's");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_workspace-supervisor"), &supervisor).unwrap();
+    let (root, supervisor) = (root.to_str().unwrap(), supervisor.to_str().unwrap());
+    let folder = RemoteFolder::connect(Arc::new(Shell), supervisor, root).await;
+    assert_eq!(folder.unwrap().standing().await, Ok(Standing::Free));
+    for (supervisor, root) in [("/nowhere", root), (supervisor, "/nowhere")] {
+        let missing = RemoteFolder::connect(Arc::new(Shell), supervisor, root).await;
+        assert_eq!(missing.err(), Some(MoveError::Lost));
+    }
 }

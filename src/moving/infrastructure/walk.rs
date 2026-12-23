@@ -6,7 +6,7 @@ use super::{
 use crate::{
     checkpoint::{ignored, load_ignore},
     moving::{
-        domain::{control_name, git_name, rebuilt_name, secret_path},
+        domain::{control_name, git_name, rebuilt_name, secret_path, MAX_PATH},
         Checkpoint, Entry, Head, LeftBehind, MoveError, Refusal, Repository, Why, MAX_ENTRIES,
     },
 };
@@ -20,7 +20,6 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, MoveError>;
-const MAX_PATH: usize = 4096;
 
 /// What one look at a folder found.
 pub(crate) struct Seen {
@@ -40,7 +39,7 @@ pub(crate) struct Captured {
 struct Known {
     at: String,
     ignored: BTreeSet<Vec<u8>>,
-    committed: BTreeSet<Vec<u8>>,
+    committed: BTreeMap<Vec<u8>, String>,
 }
 impl Known {
     fn inside<'a>(&self, path: &'a str) -> &'a [u8] {
@@ -56,7 +55,7 @@ impl Known {
         self.committed
             .range(folder.clone()..)
             .next()
-            .is_some_and(|name| name.starts_with(&folder))
+            .is_some_and(|(name, _)| name.starts_with(&folder))
     }
 }
 
@@ -99,7 +98,7 @@ pub(crate) fn walk(git: &Git, root: &Path) -> Result<Seen> {
             rules.repository = Some(Rc::new(Known {
                 at: folder.clone(),
                 ignored: git.ignored(&at)?,
-                committed: git.committed_as_is(&at)?,
+                committed: git.committed(&at)?,
             }));
             rules.git.clear();
         }
@@ -124,7 +123,7 @@ pub(crate) fn walk(git: &Git, root: &Path) -> Result<Seen> {
                 return Err(Refusal::Name(path).into());
             }
             let is_folder = child.file_type()?.is_dir();
-            if let Some(why) = stays(&rules, root, &path, &name, is_folder) {
+            if let Some(why) = stays(git, &rules, root, &path, &child)? {
                 seen.left_behind.push(LeftBehind { path, why });
             } else {
                 match entry(&child, &path)? {
@@ -149,31 +148,47 @@ pub(crate) fn walk(git: &Git, root: &Path) -> Result<Seen> {
     Ok(seen)
 }
 
-fn stays(rules: &Rules, root: &Path, path: &str, name: &str, is_folder: bool) -> Option<Why> {
+fn stays(
+    git: &Git,
+    rules: &Rules,
+    root: &Path,
+    path: &str,
+    child: &DirEntry,
+) -> Result<Option<Why>> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let kind = child.file_type()?;
     if control_name(name) {
-        return Some(Why::Control);
+        return Ok(Some(Why::Control));
     }
     let full = root.join(path);
     let repository = rules.repository.as_deref();
     if repository.is_some_and(|known| known.ignored.contains(known.inside(path)))
-        || ignored(&rules.git, &full, is_folder)
+        || ignored(&rules.git, &full, kind.is_dir())
     {
-        return Some(Why::Ignored);
+        return Ok(Some(Why::Ignored));
     }
-    if ignored(&rules.workspace, &full, is_folder) {
-        return Some(Why::WorkspaceIgnore);
+    if ignored(&rules.workspace, &full, kind.is_dir()) {
+        return Ok(Some(Why::WorkspaceIgnore));
     }
-    let committed = repository.is_some_and(|known| {
-        if is_folder {
-            known.commits_in(path)
-        } else {
-            known.committed.contains(known.inside(path))
+    if secret_path(path) {
+        // Its bytes have to be the committed ones. What git says about it can
+        // be told to leave changes out, and filters can hide them.
+        let committed = match repository {
+            None => false,
+            Some(known) if kind.is_dir() => known.commits_in(path),
+            Some(known) => match known.committed.get(known.inside(path)) {
+                Some(object) if kind.is_file() => {
+                    git.object_of(&root.join(&known.at), &full)? == *object
+                }
+                _ => false,
+            },
+        };
+        if !committed {
+            return Ok(Some(Why::Secret));
         }
-    });
-    if !committed && secret_path(path) {
-        return Some(Why::Secret);
     }
-    (is_folder && repository.is_none() && rebuilt_name(name)).then_some(Why::Rebuilt)
+    let rebuilt = kind.is_dir() && repository.is_none() && rebuilt_name(name);
+    Ok(rebuilt.then_some(Why::Rebuilt))
 }
 
 /// What `child` is now, or `None` for a socket and its like.
@@ -215,6 +230,7 @@ pub(crate) fn capture(git: &Git, root: &Path, keep: &Path, disk: &Disk) -> Resul
         repositories.push(read.repository);
         raw_settings.insert(path, read.raw_settings);
     }
+    left_behind.dedup();
     Ok(Captured {
         checkpoint: Checkpoint {
             entries: seen.entries.into_values().collect(),
@@ -225,16 +241,26 @@ pub(crate) fn capture(git: &Git, root: &Path, keep: &Path, disk: &Disk) -> Resul
     })
 }
 
+/// What of a repository has to be as the checkpoint says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compare {
+    /// What is checked out, staged and under way. The rest is compared name by
+    /// name where it is changed: fetching is allowed anywhere, and other
+    /// worktrees share the branches.
+    CheckedOut,
+    /// Also every other branch, tag and stash, unless other worktrees share
+    /// them. Branches of remotes are not work.
+    Everything,
+}
+
 /// The first difference between `root` and `expected`, if any. `look` is an
 /// empty folder to work in. What is in `locals` may be there as well.
-///
-/// Branches and settings other worktrees may have changed are not compared:
-/// they are no part of this folder's work.
 pub(crate) fn difference(
     git: &Git,
     root: &Path,
     expected: &Checkpoint,
     locals: &BTreeSet<String>,
+    compare: Compare,
     look: &Path,
     disk: &Disk,
 ) -> Result<Option<String>> {
@@ -248,7 +274,8 @@ pub(crate) fn difference(
             return Ok(Some(joined(&repository.path, ".git")));
         }
         let now = git.read(&at, &repository.path, look, disk)?.repository;
-        if let Some(what) = differing_repository(&now, repository) {
+        let everything = compare == Compare::Everything && !git.is_shared(&at)?;
+        if let Some(what) = differing_repository(&now, repository, everything) {
             return Ok(Some(format!(
                 "{} ({what})",
                 joined(&repository.path, ".git")
@@ -310,7 +337,17 @@ fn is_there(root: &Path, expected: &Entry) -> Result<bool> {
         }
     })
 }
-fn differing_repository(now: &Repository, expected: &Repository) -> Option<&'static str> {
+fn differing_repository(
+    now: &Repository,
+    expected: &Repository,
+    everything: bool,
+) -> Option<&'static str> {
+    let own = |repository: &Repository| {
+        let refs = repository.refs.iter();
+        refs.filter(|(name, _)| !name.starts_with("refs/remotes/"))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
     let branch = |repository: &Repository| match &repository.head {
         Head::Branch(name) => repository.refs.get(name).cloned(),
         Head::Commit(_) => None,
@@ -324,24 +361,49 @@ fn differing_repository(now: &Repository, expected: &Repository) -> Option<&'sta
         Some("what is staged")
     } else if now.state != expected.state {
         Some("what is under way")
-    } else if now.stashes != expected.stashes {
+    } else if everything && now.stashes != expected.stashes {
         Some("stashes")
+    } else if everything && own(now) != own(expected) {
+        Some("branches and tags")
     } else {
         None
     }
 }
-/// Whether something in `root` is not what `expected` says. What is missing
-/// does not count.
-pub(crate) fn has_strays(git: &Git, root: &Path, expected: &Checkpoint) -> Result<bool> {
-    let wanted: BTreeMap<_, _> = expected.entries.iter().map(|e| (e.path(), e)).collect();
-    let seen = walk(git, root)?;
-    let differs = seen
-        .entries
-        .iter()
-        .any(|(path, found)| wanted.get(path.as_str()) != Some(&found));
-    Ok(differs
-        || seen.left_behind.iter().any(|left| {
+/// Whether something in `root`, where `expected` was being put in place, is
+/// someone else's. What is missing does not count, and what cannot be told is
+/// taken for someone's. `made` are the repositories that came with it.
+pub(crate) fn has_strays(
+    git: &Git,
+    root: &Path,
+    expected: &Checkpoint,
+    made: &[&Repository],
+    look: &Path,
+    disk: &Disk,
+) -> bool {
+    let find = || -> Result<bool> {
+        let wanted: BTreeMap<_, _> = expected.entries.iter().map(|e| (e.path(), e)).collect();
+        let seen = walk(git, root)?;
+        let differs = seen
+            .entries
+            .iter()
+            .any(|(path, found)| wanted.get(path.as_str()) != Some(&found));
+        let unknown = seen.left_behind.iter().any(|left| {
             let next = wanted.range(left.path.as_str()..).next();
             !next.is_some_and(|(path, _)| within(path, &left.path))
-        }))
+        });
+        if differs || unknown {
+            return Ok(true);
+        }
+        for repository in made {
+            let at = root.join(&repository.path);
+            if present(&at)?.is_some() && Git::is_repository(&at)? {
+                let now = git.read(&at, &repository.path, look, disk)?.repository;
+                if differing_repository(&now, repository, true).is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    find().unwrap_or(true)
 }

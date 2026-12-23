@@ -4,8 +4,8 @@ use crate::{
     domain::machines::MoveKey,
     moving::{
         infrastructure::disk::{Disk, Fault},
-        Blob, Checkpoint, FileMoveRecords, Folder, IFolder, MoveError, Mover, Need, Packed, Piece,
-        Standing,
+        Blob, Checkpoint, End, FileMoveRecords, Folder, IFolder, MoveError, Mover, Need, Packed,
+        Piece, Standing,
     },
 };
 use async_trait::async_trait;
@@ -16,7 +16,10 @@ use std::{
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tempfile::TempDir;
@@ -80,6 +83,19 @@ pub fn open_with(root: &Path, fault: Option<Fault>) -> Folder {
         .stop_within(Duration::from_millis(200))
         .open_with(Disk { fault })
         .unwrap()
+}
+
+/// Send small blobs by hand.
+pub async fn send(moving: &MoveKey, from: &Folder, to: &Folder, blobs: Vec<Blob>) {
+    for blob in blobs {
+        let piece = [Piece {
+            offset: 0,
+            length: u32::try_from(blob.size).unwrap(),
+            blob,
+        }];
+        let bytes = from.read(moving, &piece).await.unwrap();
+        to.write(moving, &piece, bytes).await.unwrap();
+    }
 }
 
 pub fn write(root: &Path, path: &str, text: impl AsRef<[u8]>) {
@@ -217,6 +233,7 @@ fn what_git_says(at: &Path) -> String {
     for name in [
         "MERGE_HEAD",
         "MERGE_MSG",
+        "MERGE_MODE",
         "CHERRY_PICK_HEAD",
         "rebase-merge/git-rebase-todo",
         "rebase-merge/onto",
@@ -272,6 +289,8 @@ pub struct Shaky {
     pub dice: Arc<Mutex<Dice>>,
     /// One request in this many goes wrong. 0 never.
     pub one_in: u64,
+    /// Whether bytes were damaged on the way.
+    pub damaged: Arc<AtomicBool>,
 }
 impl Shaky {
     fn hit(&self) -> bool {
@@ -304,6 +323,7 @@ impl IFolder for Shaky {
         if !bytes.is_empty() && self.hit() {
             let at = self.dice.lock().unwrap().below(bytes.len() as u64) as usize;
             bytes[at] ^= 1;
+            self.damaged.store(true, Ordering::SeqCst);
         }
         Ok(bytes)
     }
@@ -320,8 +340,12 @@ impl IFolder for Shaky {
     async fn need(&self, moving: &MoveKey, checkpoint: &Checkpoint) -> Result<Need, MoveError> {
         self.send(self.folder.need(moving, checkpoint)).await
     }
-    async fn received(&self, moving: &MoveKey, blobs: &[Blob]) -> Result<Vec<u64>, MoveError> {
-        self.send(self.folder.received(moving, blobs)).await
+    async fn need_packs(
+        &self,
+        moving: &MoveKey,
+        packed: &Packed,
+    ) -> Result<Vec<(Blob, u64)>, MoveError> {
+        self.send(self.folder.need_packs(moving, packed)).await
     }
     async fn write(
         &self,
@@ -334,16 +358,114 @@ impl IFolder for Shaky {
     async fn arrive(&self, moving: &MoveKey, packed: &Packed) -> Result<(), MoveError> {
         self.send(self.folder.arrive(moving, packed)).await
     }
-    async fn release(&self, moving: &MoveKey) -> Result<(), MoveError> {
-        self.send(self.folder.release(moving)).await
+    async fn release(&self, moving: &MoveKey, end: End) -> Result<(), MoveError> {
+        self.send(self.folder.release(moving, end)).await
     }
-    async fn vacate(&self, moving: &MoveKey) -> Result<(), MoveError> {
-        self.send(self.folder.vacate(moving)).await
+    async fn vacate(&self, moving: &MoveKey, end: End) -> Result<(), MoveError> {
+        self.send(self.folder.vacate(moving, end)).await
     }
     async fn kept(&self) -> Result<Vec<MoveKey>, MoveError> {
         self.folder.kept().await
     }
     async fn let_go(&self, moving: &MoveKey) -> Result<(), MoveError> {
         self.send(self.folder.let_go(moving)).await
+    }
+}
+
+type Step = dyn Fn() -> Result<(), MoveError> + Send + Sync;
+type Pretend = dyn Fn(&mut Checkpoint) + Send + Sync;
+/// A folder that does something first when it is asked for one step, or that
+/// does not tell the truth about what it holds. It notes what it was asked.
+pub struct Hooked {
+    folder: Folder,
+    first: Option<(&'static str, Box<Step>)>,
+    pretend: Box<Pretend>,
+    pub asked: Arc<Mutex<Vec<(PathBuf, &'static str)>>>,
+    root: PathBuf,
+    /// How long it takes to leave.
+    pub takes: Duration,
+}
+impl Hooked {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            folder: open(root),
+            first: None,
+            pretend: Box::new(|_| {}),
+            asked: Arc::default(),
+            root: root.to_owned(),
+            takes: Duration::ZERO,
+        }
+    }
+    /// Do `first` before the step called `step`, or before each step when it
+    /// is called "".
+    pub fn before(
+        mut self,
+        step: &'static str,
+        first: impl Fn() -> Result<(), MoveError> + Send + Sync + 'static,
+    ) -> Self {
+        self.first = Some((step, Box::new(first)));
+        self
+    }
+    pub fn pretending(mut self, pretend: impl Fn(&mut Checkpoint) + Send + Sync + 'static) -> Self {
+        self.pretend = Box::new(pretend);
+        self
+    }
+    fn step(&self, name: &'static str) -> Result<&Folder, MoveError> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push((self.root.clone(), name));
+        if let Some((_, first)) = self
+            .first
+            .as_ref()
+            .filter(|f| f.0 == name || f.0.is_empty())
+        {
+            first()?;
+        }
+        Ok(&self.folder)
+    }
+}
+type Has = BTreeMap<String, Vec<String>>;
+#[async_trait]
+impl IFolder for Hooked {
+    async fn standing(&self) -> Result<Standing, MoveError> {
+        self.step("standing")?.standing().await
+    }
+    async fn leave(&self, m: &MoveKey) -> Result<Checkpoint, MoveError> {
+        tokio::time::sleep(self.takes).await;
+        let mut checkpoint = self.step("leave")?.leave(m).await?;
+        (self.pretend)(&mut checkpoint);
+        Ok(checkpoint)
+    }
+    async fn read(&self, m: &MoveKey, pieces: &[Piece]) -> Result<Vec<u8>, MoveError> {
+        self.step("read")?.read(m, pieces).await
+    }
+    async fn pack(&self, m: &MoveKey, has: &Has) -> Result<Packed, MoveError> {
+        self.step("pack")?.pack(m, has).await
+    }
+    async fn unchanged(&self, m: &MoveKey) -> Result<(), MoveError> {
+        self.step("unchanged")?.unchanged(m).await
+    }
+    async fn need(&self, m: &MoveKey, c: &Checkpoint) -> Result<Need, MoveError> {
+        self.step("need")?.need(m, c).await
+    }
+    async fn need_packs(&self, m: &MoveKey, p: &Packed) -> Result<Vec<(Blob, u64)>, MoveError> {
+        self.step("need_packs")?.need_packs(m, p).await
+    }
+    async fn write(&self, m: &MoveKey, p: &[Piece], bytes: Vec<u8>) -> Result<(), MoveError> {
+        self.step("write")?.write(m, p, bytes).await
+    }
+    async fn arrive(&self, m: &MoveKey, packed: &Packed) -> Result<(), MoveError> {
+        self.step("arrive")?.arrive(m, packed).await
+    }
+    async fn release(&self, m: &MoveKey, end: End) -> Result<(), MoveError> {
+        self.step("release")?.release(m, end).await
+    }
+    async fn vacate(&self, m: &MoveKey, end: End) -> Result<(), MoveError> {
+        self.step("vacate")?.vacate(m, end).await
+    }
+    async fn kept(&self) -> Result<Vec<MoveKey>, MoveError> {
+        self.step("kept")?.kept().await
+    }
+    async fn let_go(&self, m: &MoveKey) -> Result<(), MoveError> {
+        self.step("let_go")?.let_go(m).await
     }
 }

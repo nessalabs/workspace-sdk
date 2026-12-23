@@ -204,6 +204,13 @@ const cases = [
   ],
   [
     "folder-move",
+    "place-without-another-look",
+    "NothingReplaced",
+    "  /\\ own[f] => seen[f]\n",
+    "",
+  ],
+  [
+    "folder-move",
     "decide-twice",
     "OnlyOneWorks",
     "/\\ decision[now] = \"Open\"\n  /\\ decision' = [decision EXCEPT ![now] = \"Returned\"]",
