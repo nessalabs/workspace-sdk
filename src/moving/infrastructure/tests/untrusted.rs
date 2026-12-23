@@ -78,6 +78,19 @@ async fn a_size_that_is_not_so_is_refused() {
             error => panic!("{size}: {error}"),
         }
     }
+    // The size of the history is only known later.
+    let lab = Lab::new();
+    write(&lab.b, "x", "1");
+    let checkpoint = open(&lab.b).leave(&key("one")).await.unwrap();
+    let to = open(&lab.a);
+    to.need(&key("one"), &checkpoint).await.unwrap();
+    let pack = Blob {
+        sha256: "0".repeat(64),
+        size: 1 << 43,
+    };
+    let packed = [(String::new(), pack)].into();
+    let error = to.need_packs(&key("one"), &packed).await.unwrap_err();
+    assert!(matches!(error, MoveError::NoSpace { .. }), "{error}");
 }
 
 #[tokio::test]

@@ -118,6 +118,45 @@ async fn a_branch_another_worktree_works_on_is_not_moved_under_it() {
 }
 
 #[tokio::test]
+async fn work_in_other_worktrees_does_not_stop_a_move() {
+    let lab = Lab::new();
+    let main = as_worktree(&lab);
+    let other = main.clone();
+    let from = Hooked::new(&lab.a).before("unchanged", move || {
+        write(&other, "x", "went on");
+        commit(&other, "went on");
+        write(&other, "x", "and on");
+        git(&other, &["stash", "-q"]);
+        Ok(())
+    });
+    lab.mover
+        .carry(&key("one"), &from, &open(&lab.b))
+        .await
+        .unwrap();
+    // Nor does a branch made where the work is away from, which stays.
+    git(&main, &["branch", "mine"]);
+    lab.carry("two", &lab.b, &lab.a).await.unwrap();
+    for (made, text) in [("log", "went on"), ("branch", "mine")] {
+        assert!(git(&main, &[made]).contains(text), "{made}");
+    }
+    assert_eq!(git(&main, &["stash", "list"]).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn a_branch_made_while_the_work_is_away_stays() {
+    let lab = Lab::new();
+    repository(&lab.a);
+    commit(&lab.a, "first");
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    git(&lab.a, &["branch", "mine"]);
+    write(&lab.b, "x", "from the box");
+    commit(&lab.b, "second");
+    lab.carry("two", &lab.b, &lab.a).await.unwrap();
+    assert!(git(&lab.a, &["branch"]).contains("mine"));
+    assert_eq!(read(&lab.a, "x"), "from the box");
+}
+
+#[tokio::test]
 async fn a_ref_that_follows_another_survives_a_crash() {
     let origin = "refs/remotes/origin/HEAD";
     for give_up in [false, true] {

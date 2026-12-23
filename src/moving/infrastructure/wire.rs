@@ -1,5 +1,5 @@
 //! What two machines say to each other about one folder: a request, then
-//! signs that the other side is still working, then one answer.
+//! signs that the other side is still there, then one answer.
 //!
 //! Each frame is the length of its text and of its bytes, four bytes each with
 //! the highest first, then the text as JSON, then the bytes.

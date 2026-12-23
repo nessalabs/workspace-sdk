@@ -185,6 +185,24 @@ async fn a_commit_made_in_what_arrived_is_kept_when_it_is_given_up() {
 }
 
 #[tokio::test]
+async fn what_cannot_be_compared_is_kept_when_a_move_is_given_up() {
+    let lab = Lab::new();
+    write(&lab.a, "folder/x", "1");
+    let there = lab.b.clone();
+    let from = Hooked::new(&lab.a).before("unchanged", move || {
+        // The SDK does not follow it, so it cannot say what is there.
+        link(&there, "/nowhere", "folder/.git");
+        Err(MoveError::Lost)
+    });
+    let answer = lab.mover.carry(&key("one"), &from, &open(&lab.b)).await;
+    answer.unwrap_err();
+    lab.give_up("one", &lab.a, &lab.b).await.unwrap();
+    assert!(listing(&lab.b).is_empty());
+    let kept = lab.b.join(".workspace-sdk/move/moves/move-one/given-up/0");
+    assert!(fs::symlink_metadata(kept.join("folder/.git")).is_ok());
+}
+
+#[tokio::test]
 async fn a_late_request_to_arrive_does_not_bring_back_what_was_undone() {
     let lab = Lab::new();
     write(&lab.a, "x", "1");

@@ -4,27 +4,31 @@ use super::lab::*;
 use crate::moving::{serve, IFolder, MoveError, RemoteFolder};
 use std::time::Duration;
 use tokio::{
-    io::{duplex, AsyncReadExt, AsyncWriteExt},
+    io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream},
     time::{sleep, Instant},
 };
 
-/// Ask `folder` over a line that brings answers at `bytes_a_second`.
-async fn asked_over(folder: Hooked, bytes_a_second: u64) -> RemoteFolder {
-    let folder: &'static Hooked = Box::leak(Box::new(folder));
-    let (here, there) = duplex(1 << 16);
-    let (answers, mut slow) = duplex(1 << 16);
-    let (mut line, output) = duplex(1 << 16);
-    tokio::spawn(async move { serve(folder, there, answers).await });
+/// Hand on what comes, this many bytes a second.
+fn slowly(mut from: DuplexStream, mut to: DuplexStream, bytes_a_second: u64) {
     tokio::spawn(async move {
         let mut bytes = vec![0; 4096];
-        while let Ok(count @ 1..) = slow.read(&mut bytes).await {
+        while let Ok(count @ 1..) = from.read(&mut bytes).await {
             sleep(Duration::from_millis(count as u64 * 1000 / bytes_a_second)).await;
-            if line.write_all(&bytes[..count]).await.is_err() {
+            if to.write_all(&bytes[..count]).await.is_err() {
                 break;
             }
         }
     });
-    RemoteFolder::over(Box::new(here), Box::new(output))
+}
+/// Ask `folder` over a line that brings this many bytes a second either way.
+async fn asked_over(folder: Hooked, bytes_a_second: u64) -> RemoteFolder {
+    let folder: &'static Hooked = Box::leak(Box::new(folder));
+    let ((asks, from_asks), (to_input, input)) = (duplex(1 << 16), duplex(1 << 16));
+    let ((answers, from_answers), (to_output, output)) = (duplex(1 << 16), duplex(1 << 16));
+    slowly(from_asks, to_input, bytes_a_second);
+    slowly(from_answers, to_output, bytes_a_second);
+    tokio::spawn(async move { serve(folder, input, answers).await });
+    RemoteFolder::over(Box::new(asks), Box::new(output))
         .await
         .unwrap()
 }
@@ -40,6 +44,12 @@ async fn a_slow_line_is_not_taken_for_a_dead_one() {
     let checkpoint = from.leave(&key("one")).await.unwrap();
     assert!(checkpoint.entries.len() > 1_000);
     // One answer took longer than either side may be silent.
+    assert!(began.elapsed() > Duration::from_secs(60));
+    // And one question.
+    let to = asked_over(Hooked::new(&lab.b), 1_000).await;
+    let began = Instant::now();
+    let need = to.need(&key("one"), &checkpoint).await.unwrap();
+    assert_eq!(need.blobs.len(), 1);
     assert!(began.elapsed() > Duration::from_secs(60));
 }
 

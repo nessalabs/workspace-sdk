@@ -1,7 +1,7 @@
 //! The other machine's side: one folder, asked over a pair of streams.
 use super::wire::{receive, send, text, Answer, Reply, Request, VERSION};
 use crate::moving::{IFolder, MoveError};
-use std::{io, time::Duration};
+use std::{future::Future, io, pin::pin, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::{interval_at, Instant},
@@ -11,7 +11,7 @@ use tokio::{
 /// over standard input and output. [`super::RemoteFolder::connect`] uses it.
 pub const SERVE_ARGUMENT: &str = "--serve-folder";
 
-/// How often a side that is still working says so.
+/// How often a side that is still receiving or working says so.
 pub(crate) const WORKING_EVERY: Duration = Duration::from_secs(5);
 
 /// How long the asking side may be gone before this one ends. A person's
@@ -38,15 +38,13 @@ pub async fn serve(
     )
     .await?;
     let working = ready(&Reply::Working)?;
-    while let Some((request, bytes)) = receive::<Request<'static>>(&mut input, PATIENCE).await? {
-        let mut answering = std::pin::pin!(answer(folder, request, bytes));
-        let mut tick = interval_at(Instant::now() + WORKING_EVERY, WORKING_EVERY);
-        let answered = loop {
-            tokio::select! {
-                answered = &mut answering => break answered,
-                _ = tick.tick() => send(&mut output, &working, &[], PATIENCE).await?,
-            }
+    loop {
+        // A long request can be on a slow line for minutes after it was sent.
+        let asked = receive::<Request<'static>>(&mut input, PATIENCE);
+        let Some((request, bytes)) = saying(&working, &mut output, asked).await?? else {
+            return Ok(());
         };
+        let answered = saying(&working, &mut output, answer(folder, request, bytes)).await?;
         let (reply, bytes) = match answered {
             Ok((answer, bytes)) => (Reply::Answer(Box::new(answer)), bytes),
             Err(error) => (Reply::Failed(error), Vec::new()),
@@ -56,7 +54,21 @@ pub async fn serve(
             Err(error) => send(&mut output, &ready(&Reply::Failed(error))?, &[], PATIENCE).await?,
         }
     }
-    Ok(())
+}
+/// Say `working` now and then until `done` is.
+async fn saying<T>(
+    working: &[u8],
+    output: &mut (impl AsyncWrite + Unpin),
+    done: impl Future<Output = T>,
+) -> io::Result<T> {
+    let mut done = pin!(done);
+    let mut tick = interval_at(Instant::now() + WORKING_EVERY, WORKING_EVERY);
+    loop {
+        tokio::select! {
+            answer = &mut done => return Ok(answer),
+            _ = tick.tick() => send(output, working, &[], PATIENCE).await?,
+        }
+    }
 }
 
 async fn answer(
