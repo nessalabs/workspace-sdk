@@ -201,14 +201,14 @@ async fn there_and_back(remote: Remote, restart: Option<String>) {
             let there = there.unwrap();
             let life = Duration::from_millis(150 + 500 * cuts);
             let step = async {
-                if give_up && cuts >= 3 {
+                if give_up && cuts >= 1 {
                     mover.give_up(&key(name), Some(&local), Some(&there)).await
                 } else {
                     mover.carry(&key(name), &local, &there).await.map(drop)
                 }
             };
             let answer = tokio::select! {
-                answer = step => answer.map(|()| give_up && cuts >= 3),
+                answer = step => answer.map(|()| give_up && cuts >= 1),
                 () = sleep(life) => {
                     line.kill().await.unwrap();
                     cuts += 1;
@@ -234,7 +234,10 @@ async fn there_and_back(remote: Remote, restart: Option<String>) {
             assert_eq!(remote.look().await, source_now);
             let (_line, there) = remote.serve().await;
             let there = there.unwrap();
-            mover.carry(&key("home"), &there, &local).await.unwrap();
+            mover
+                .carry(&key(&format!("{name}-home")), &there, &local)
+                .await
+                .unwrap();
             assert_eq!(here(&project, LOOK).await, source_now);
         } else {
             assert_eq!(remote.look().await, destination);
