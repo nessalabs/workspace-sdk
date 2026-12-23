@@ -110,6 +110,14 @@ async fn a_vm_with_a_wipe_pending_passes_once_it_was_stopped() {
     boat.set(&id, "wipePendingUntilRestart", true.into());
     let failed = machines.create(&request, &key()).await.unwrap();
     assert_eq!(failed.refusal().unwrap().cause, RefusalCause::Failed);
+    let ready = machines.ready(&request, made.machine(), made.proven());
+    let refused = MachineError::AdmissionRejected(FAILED);
+    assert_eq!(ready.await, Err(refused));
+    // Nor does its receipt have to make sense.
+    boat.set(&id, "setupError", "boom".into());
+    let failed = machines.create(&request, &key()).await.unwrap();
+    assert_eq!(failed.refusal(), Some(&FAILED));
+    boat.set(&id, "setupError", serde_json::Value::Null);
 
     // The restart makes the checks the wipe came before.
     boat.set(&id, "state", "archived".into());

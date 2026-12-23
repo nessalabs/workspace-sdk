@@ -425,15 +425,17 @@ impl<S: IContractCloud> Honest<'_, S> {
                 let after = standing(self.app, self.subject, self.key).await;
                 assert_eq!(after, before, "{error:?} says that nothing happened");
             }
+            let judged = matches!(error, MachineError::AdmissionRejected(_));
+            assert!(!judged, "{error:?} is a verdict on a good machine");
             last = Some(error);
             tokio::time::sleep(PAUSE).await;
         }
         panic!("asking again never helped: {last:?}");
     }
 }
-/// MACHINE-012: whatever goes wrong with one request of an operation, after
+/// MACHINE-011, MACHINE-012: whatever goes wrong with one request of an operation, after
 /// others of it took effect, [`MachineError::applied`] never says `No` when
-/// something changed.
+/// something changed, and no failure is told as a refusal of the machine.
 pub async fn an_error_that_says_nothing_happened_is_true(subject: &impl IContractCloud) {
     let app = &Application::new(subject);
     let machines = &app.machines;
@@ -446,7 +448,9 @@ pub async fn an_error_that_says_nothing_happened_is_true(subject: &impl IContrac
             let honest = Honest { app, subject, key };
             let troubles = [(Step::Create, first), (Step::Read, trouble)];
             let create = || machines.create(request, key);
-            honest.asks(&troubles, create).await;
+            let made = honest.asks(&troubles, create).await;
+            let refusal = made.refusal();
+            assert_eq!(refusal, None, "a verdict on a good machine");
         }
 
         let made = app.make(subject, &key("lost")).await;

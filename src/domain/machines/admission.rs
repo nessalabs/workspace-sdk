@@ -75,9 +75,8 @@ pub enum RefusalCause {
     WrongImage,
     /// What it runs changed since it was admitted.
     Changed,
-    /// Its cloud did not prove what it runs: it names no digest, or its
-    /// environment cannot be checked. An answer that made no sense is an
-    /// error instead.
+    /// Its cloud did not prove what it runs: it names no digest.
+    /// An answer that made no sense is an error instead.
     Unproven,
     /// Its cloud does not enforce the lifetime asked for.
     LifetimeNotEnforced,

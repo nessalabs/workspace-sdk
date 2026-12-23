@@ -156,7 +156,10 @@ impl IMachineCloud for Agent37Cloud {
             .await
             .map_err(error)?;
         Ok(match submitted {
-            Submitted::Named(created) => Submitted::Named(made(&created, request, key)),
+            // One that makes no sense is found by its key and read again.
+            Submitted::Named(created) => {
+                made(&created, request, key).map_or(Submitted::Unknown, Submitted::Named)
+            }
             Submitted::Unknown => Submitted::Unknown,
         })
     }
@@ -171,7 +174,7 @@ impl IMachineCloud for Agent37Cloud {
             .adopt(&self.spec(request)?, key.as_str(), id)
             .await
             .map_err(asked)?;
-        Ok(made(&created, request, key))
+        made(&created, request, key)
     }
     async fn ready(
         &self,
@@ -235,32 +238,32 @@ fn seen(instance: Instance) -> Option<Seen> {
 }
 
 /// A creation's answer.
-fn made(created: &Created, request: &MachineRequest, key: &MachineKey) -> Made {
+///
+/// # Errors
+/// [`MachineError::Provider`] when what the instance says it runs makes no
+/// sense: that says nothing about the instance, unless it failed.
+fn made(
+    created: &Created,
+    request: &MachineRequest,
+    key: &MachineKey,
+) -> Result<Made, MachineError> {
     let observed = created.observed();
-    let mut refusal = created.refusal();
-    // What it reported, as a proof; one Agent37 named in a form no proof
-    // can hold is refused as unproven, under the template asked for.
     let reported = proof(
         &observed.template,
         observed.revision,
         observed.digest.clone(),
     );
-    let proven = match reported {
-        Ok(proven) => proven,
-        Err(_) => {
-            if refusal.is_none() {
-                refusal = Some(AdmissionRefusal::MissingDigest);
-            }
-            proof(request.template(), None, None)
-                .expect("a request's template is always a proof's identity")
-        }
+    let proven = match (reported, created.refusal()) {
+        (Ok(proven), _) => proven,
+        (Err(_), Some(AdmissionRefusal::Failed)) => proof(request.template(), None, None)?,
+        (Err(_), _) => return Err(MachineError::Provider),
     };
-    Made::new(
+    Ok(Made::new(
         key.clone(),
         created.instance(),
         proven,
-        refusal.map(refused),
-    )
+        created.refusal().map(refused),
+    ))
 }
 
 fn proof(

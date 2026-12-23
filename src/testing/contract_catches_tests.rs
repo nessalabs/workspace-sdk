@@ -77,17 +77,19 @@ async fn a_list_that_names_a_machine_twice_shows_it_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_change_reported_as_none() {
-    for flaw in [Flaw::HoldsBeforeRefusing, Flaw::ArrivesBeforeRefusing] {
+async fn a_failure_that_claims_too_much() {
+    let nothing = "says that nothing happened";
+    for (flaw, noticed) in [
+        (Flaw::HoldsBeforeRefusing, nothing),
+        (Flaw::ArrivesBeforeRefusing, nothing),
+        (Flaw::RefusesTheUnread, "a verdict on a good machine"),
+    ] {
         let flawed = StandInCloud::new().with_flaw(flaw);
         let test = async move {
             contract::an_error_that_says_nothing_happened_is_true(&flawed).await;
         };
         let complaint = complaint(test).await;
-        assert!(
-            complaint.contains("says that nothing happened"),
-            "{complaint}"
-        );
+        assert!(complaint.contains(noticed), "{complaint}");
     }
 }
 

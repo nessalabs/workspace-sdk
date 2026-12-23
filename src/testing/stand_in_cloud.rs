@@ -127,6 +127,8 @@ pub(super) enum Flaw {
     /// A checkpoint is put on a machine before it is refused, as if nothing
     /// was.
     ArrivesBeforeRefusing,
+    /// An answer that made no sense is told as a refusal.
+    RefusesTheUnread,
     /// A creation answers with some other machine's id.
     NamesAnother,
     /// A machine found by its key turns out not to carry it.
@@ -475,12 +477,25 @@ impl IMachineCloud for StandInCloud {
         key: &MachineKey,
         id: &str,
     ) -> Result<Made, MachineError> {
+        let unread = Made::new(
+            key.clone(),
+            id,
+            proof(request.template())?,
+            Some(Refused {
+                cause: RefusalCause::Unproven,
+                detail: "unread",
+            }),
+        );
         let (request, key, id) = (request.clone(), key.clone(), id.to_owned());
-        self.ask(Step::Read, move |account| {
-            account.judged(&id, &request, &key)
-        })
-        .await
-        .known()
+        let asked = self
+            .ask(Step::Read, move |account| {
+                account.judged(&id, &request, &key)
+            })
+            .await;
+        match asked {
+            Asked::Garbled if self.account().has(Flaw::RefusesTheUnread) => Ok(unread),
+            asked => asked.known(),
+        }
     }
     async fn ready(
         &self,

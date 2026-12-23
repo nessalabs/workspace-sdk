@@ -23,7 +23,7 @@ use super::{
     spec::MachineSpec,
 };
 use crate::{
-    domain::machines::{Idempotency, Labels, Rest, KEY_LABEL},
+    domain::machines::{Idempotency, Labels, Proven, Rest, KEY_LABEL},
     ports::{ICreationSite, Submitted},
     providers::{find_or_create, CreationFailure, CreationOrigin},
 };
@@ -117,7 +117,8 @@ impl Created {
         &self.observed
     }
     /// Why it is not admitted, if it is not. A refused instance is never
-    /// used; it is named so the caller can record it and delete it.
+    /// used; it is named so the caller can record it. Whether it may be deleted
+    /// is said at [`crate::ports::IMachines`].
     pub fn refusal(&self) -> Option<AdmissionRefusal> {
         self.refusal
     }
@@ -186,8 +187,9 @@ impl Agent37Machines {
     /// every attempt for one machine and never reused for another.
     ///
     /// An instance found or made that is not what `spec` asks for is
-    /// answered with [`Created::refusal`] set, so the caller can record it
-    /// and delete it: it carries the key, so it is the caller's.
+    /// answered with [`Created::refusal`] set, so the caller can record it.
+    /// One found may hold work: whether it may be deleted is said at
+    /// [`crate::ports::IMachines`].
     ///
     /// # Errors
     /// [`Agent37Failure::ProvisioningUncertain`] when an instance may have
@@ -220,7 +222,8 @@ impl Agent37Machines {
     ///
     /// # Errors
     /// [`Agent37Failure::AdmissionRejected`] when it no longer runs the
-    /// admitted image; [`Agent37Failure::Timeout`] past the budget;
+    /// admitted image, or does not say which it runs;
+    /// [`Agent37Failure::Provider`] when what it says makes no sense; [`Agent37Failure::Timeout`] past the budget;
     /// [`Agent37Failure::Missing`] for an instance that is gone.
     pub async fn ready(&self, instance: &str, admitted: &Admission) -> Result<(), Agent37Failure> {
         valid_instance(instance)?;
@@ -242,13 +245,7 @@ impl Agent37Machines {
             // A read that fails is tried again until the deadline: it
             // changes nothing.
             if let Some(found) = self.read(instance).await? {
-                if found.template != admitted.template
-                    || found.image_digest.as_deref() != Some(admitted.digest.as_str())
-                {
-                    return Err(Agent37Failure::AdmissionRejected(
-                        AdmissionRefusal::ImageChanged,
-                    ));
-                }
+                still_runs(&found, admitted)?;
                 match found.status {
                     Status::Running => return Ok(()),
                     status if status.gone() => {
@@ -472,6 +469,27 @@ impl ICreationSite for Creation<'_> {
     }
 }
 
+/// `found` still runs what it was admitted under.
+///
+/// # Errors
+/// [`Agent37Failure::AdmissionRejected`] when it runs something else or does
+/// not say, unless it failed; [`Agent37Failure::Provider`] for a digest that
+/// is none.
+fn still_runs(found: &Instance, admitted: &Admission) -> Result<(), Agent37Failure> {
+    if found.status.gone() {
+        return Ok(());
+    }
+    let refused = |cause| Err(Agent37Failure::AdmissionRejected(cause));
+    if found.template != admitted.template {
+        return refused(AdmissionRefusal::ImageChanged);
+    }
+    match found.image_digest.as_deref() {
+        Some(digest) if digest == admitted.digest => Ok(()),
+        None | Some("") => refused(AdmissionRefusal::MissingDigest),
+        Some(digest) if Proven::new(digest.into(), None).is_err() => Err(Agent37Failure::Provider),
+        Some(_) => refused(AdmissionRefusal::ImageChanged),
+    }
+}
 /// `instance` as a creation's answer: admitted, or refused with why.
 fn judged(
     instance: Instance,

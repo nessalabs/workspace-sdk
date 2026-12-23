@@ -259,3 +259,30 @@ async fn a_deletion_agent37_refuses_never_reads_as_nothing_happened() {
     let listed = machines.list(&Labels::default()).await.unwrap();
     assert!(listed.machines[0].retired);
 }
+
+#[tokio::test]
+async fn a_digest_that_makes_no_sense_is_never_a_refusal() {
+    let server = Server::start().await;
+    let (machines, request) = (application(&server), server.request());
+    let made = machines.create(&request, &key()).await.unwrap();
+    let id = made.machine().id().unwrap().to_owned();
+    for nonsense in [json!("sha256:a b"), json!("d".repeat(600))] {
+        server.set(&id, "image_digest", nonsense);
+        let created = machines.create(&request, &key()).await;
+        assert_eq!(created, Err(MachineError::Provider));
+        let ready = machines.ready(&request, made.machine(), made.proven());
+        assert_eq!(ready.await, Err(MachineError::Provider));
+    }
+    let unproven = Refused {
+        cause: RefusalCause::Unproven,
+        detail: "missing_digest",
+    };
+    for none in [json!(null), json!("")] {
+        server.set(&id, "image_digest", none);
+        let created = machines.create(&request, &key()).await.unwrap();
+        assert_eq!(created.refusal(), Some(&unproven));
+        let ready = machines.ready(&request, made.machine(), made.proven());
+        let refused = MachineError::AdmissionRejected(unproven.clone());
+        assert_eq!(ready.await, Err(refused));
+    }
+}

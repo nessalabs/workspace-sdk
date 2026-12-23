@@ -33,6 +33,11 @@ use sandbox_client::{Sandbox, SandboxState};
 use std::sync::Arc;
 
 const PROVEN_PREFIX: &str = "boat";
+/// The refusal of a VM that Boat calls failed.
+const FAILED: Refused = Refused {
+    cause: RefusalCause::Failed,
+    detail: "failed",
+};
 
 /// One Boat account's VMs, made in one environment at one size, for
 /// [`crate::providers::CloudMachines`].
@@ -158,37 +163,29 @@ impl IMachineCloud for BoatCloud {
         if state == MachineState::Starting {
             return Err(MachineError::ProvisioningUncertain);
         }
-        let spec = self.spec(request)?;
-        let mut created = self.machines.adopt(&spec, id).await.map_err(error)?;
-        // A receipt that makes no sense says nothing about the machine, which
-        // someone may be working on: that is a failure, never a refusal.
-        if created.refusal().is_some_and(unread) {
-            created = self.machines.adopt(&spec, id).await.map_err(error)?;
-        }
-        if created.refusal().is_some_and(unread) {
-            return Err(MachineError::Provider);
-        }
-        let made = made(&created, key)?;
-        let refusal = match (state, made.refusal()) {
-            // Its wipe never ends either.
-            (MachineState::Failed, refusal)
-                if refusal.is_none_or(|refused| refused.cause == RefusalCause::Pending) =>
-            {
-                Some(Refused {
-                    cause: RefusalCause::Failed,
-                    detail: "failed",
-                })
+        let created = self
+            .machines
+            .adopt(&self.spec(request)?, id)
+            .await
+            .map_err(error)?;
+        let refusal = match (state, created.refusal().map(refused).transpose()) {
+            // Whatever its receipt says beside that: a failed VM never
+            // finishes its wipe, and may have no receipt that makes sense.
+            (MachineState::Failed, Ok(None) | Err(_)) => Some(FAILED),
+            (MachineState::Failed, Ok(Some(refused))) if refused.cause == RefusalCause::Pending => {
+                Some(FAILED)
             }
             // Only a restart ends the wipe, and `ready` restarts it and then
             // makes every check.
-            (MachineState::Stopping | MachineState::Stopped, Some(refused))
+            (MachineState::Stopping | MachineState::Stopped, Ok(Some(refused)))
                 if refused.cause == RefusalCause::Pending =>
             {
                 None
             }
-            (_, refusal) => refusal.cloned(),
+            (_, refusal) => refusal?,
         };
-        Ok(Made::new(key.clone(), id, made.proven().clone(), refusal))
+        let proven = proven(created.admission())?;
+        Ok(Made::new(key.clone(), id, proven, refusal))
     }
     async fn ready(
         &self,
@@ -197,11 +194,28 @@ impl IMachineCloud for BoatCloud {
         proven: &Proven,
     ) -> Result<(), MachineError> {
         let identity = identity(proven)?;
-        self.machines
+        let ready = self
+            .machines
             .ready(&self.spec(request)?, id, &identity)
-            .await
-            .map(drop)
-            .map_err(error)
+            .await;
+        let failure = match ready {
+            Ok(_) => return Ok(()),
+            Err(failure) => error(failure),
+        };
+        // Neither passes for a VM that failed.
+        let may_pass = match &failure {
+            MachineError::Provider => true,
+            MachineError::AdmissionRejected(refused) => refused.cause == RefusalCause::Pending,
+            _ => false,
+        };
+        if may_pass {
+            if let Ok(Some(seen)) = self.read(id).await {
+                if seen.state == MachineState::Failed {
+                    return Err(MachineError::AdmissionRejected(FAILED));
+                }
+            }
+        }
+        Err(failure)
     }
     async fn stop(&self, id: &str, reason: StopReason) -> Result<(), MachineError> {
         // Boat does not say how it answers a second stop.
@@ -233,15 +247,6 @@ impl IMachineCloud for BoatCloud {
             Err(_) => Err(MachineError::Provider),
         }
     }
-}
-
-/// Whether a VM was refused only because its receipt could not be read, which
-/// one bad answer is enough for.
-fn unread(rejection: &AdmissionRejection) -> bool {
-    matches!(
-        rejection.cause(),
-        AdmissionRefusal::ReceiptUnavailable | AdmissionRefusal::InvalidReceipt
-    )
 }
 
 /// `vm` as every cloud reports one.
@@ -281,7 +286,7 @@ fn made(created: &Created, key: &MachineKey) -> Result<Made, MachineError> {
         key.clone(),
         created.vm(),
         proven(created.admission())?,
-        created.refusal().map(refused),
+        created.refusal().map(refused).transpose()?,
     ))
 }
 
@@ -320,23 +325,32 @@ fn identity(proven: &Proven) -> Result<EnvironmentIdentity, MachineError> {
         .map_err(|_| MachineError::InvalidInput)
 }
 
-fn refused(rejection: &AdmissionRejection) -> Refused {
-    let cause = rejection.cause();
-    Refused {
-        cause: match cause {
-            AdmissionRefusal::MissingEnvironment
-            | AdmissionRefusal::WrongEnvironment
-            | AdmissionRefusal::MissingVersion
-            | AdmissionRefusal::WrongVersion => RefusalCause::WrongImage,
-            AdmissionRefusal::EnvironmentChanged => RefusalCause::Changed,
-            AdmissionRefusal::EnvironmentUnavailable
-            | AdmissionRefusal::InvalidReceipt
-            | AdmissionRefusal::ReceiptUnavailable => RefusalCause::Unproven,
-            AdmissionRefusal::LifetimeNotEnforced => RefusalCause::LifetimeNotEnforced,
-            AdmissionRefusal::WipePending => RefusalCause::Pending,
-        },
-        detail: cause.as_str(),
-    }
+/// The verdict on a VM.
+///
+/// # Errors
+/// [`MachineError::Provider`] for a receipt that makes no sense and
+/// [`MachineError::EnvironmentUnavailable`] for an account whose environment
+/// cannot be used: neither says anything about the VM.
+fn refused(rejection: &AdmissionRejection) -> Result<Refused, MachineError> {
+    let cause = match rejection.cause() {
+        AdmissionRefusal::InvalidReceipt | AdmissionRefusal::ReceiptUnavailable => {
+            return Err(MachineError::Provider)
+        }
+        AdmissionRefusal::EnvironmentUnavailable => {
+            return Err(MachineError::EnvironmentUnavailable)
+        }
+        AdmissionRefusal::MissingEnvironment
+        | AdmissionRefusal::WrongEnvironment
+        | AdmissionRefusal::MissingVersion
+        | AdmissionRefusal::WrongVersion => RefusalCause::WrongImage,
+        AdmissionRefusal::EnvironmentChanged => RefusalCause::Changed,
+        AdmissionRefusal::LifetimeNotEnforced => RefusalCause::LifetimeNotEnforced,
+        AdmissionRefusal::WipePending => RefusalCause::Pending,
+    };
+    Ok(Refused {
+        cause,
+        detail: rejection.cause().as_str(),
+    })
 }
 
 fn error(failure: MachineFailure) -> MachineError {
@@ -346,11 +360,8 @@ fn error(failure: MachineFailure) -> MachineError {
         MachineFailure::Provider | MachineFailure::CleanupUncertain => MachineError::Provider,
         MachineFailure::Missing => MachineError::Missing,
         MachineFailure::EnvironmentUnavailable => MachineError::EnvironmentUnavailable,
-        MachineFailure::AdmissionRejected(rejection) if unread(&rejection) => {
-            MachineError::Provider
-        }
         MachineFailure::AdmissionRejected(rejection) => {
-            MachineError::AdmissionRejected(refused(&rejection))
+            refused(&rejection).map_or_else(|error| error, MachineError::AdmissionRejected)
         }
         MachineFailure::ProvisioningUncertain => MachineError::ProvisioningUncertain,
     }

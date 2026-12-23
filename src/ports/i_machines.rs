@@ -28,10 +28,13 @@ use std::sync::Arc;
 /// # When a machine may be removed
 ///
 /// No answer is by itself a reason to remove a machine: it may hold work, and
-/// only the caller knows whether it ever saved an answer for the key.
+/// only the caller knows whether it ever saved an answer without a refusal for
+/// the key.
 ///
-/// - It never did: nothing was done on the machine. After a refusal, or
-///   [`MachineError::Ambiguous`], [`Self::remove`] the key and use a new one.
+/// - It never did: nothing was done on the machine. After a refusal other than
+///   [`crate::domain::machines::RefusalCause::Pending`], after
+///   [`MachineError::Ambiguous`], or when it gives up asking,
+///   [`Self::remove`] the key and use a new one.
 /// - It did: the disk may hold work. Go on with the saved [`MachineRef`],
 ///   whose id is found even when other machines carry the key too. Stop a
 ///   machine that is refused, and let a person decide: [`Self::remove`]
