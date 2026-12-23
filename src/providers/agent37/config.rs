@@ -53,8 +53,8 @@ impl Agent37Config {
     ///
     /// # Errors
     /// [`Agent37Failure::InvalidInput`] unless it is an `https` URL, or an
-    /// `http` one on this machine's loopback: the key is never sent in
-    /// clear text across a network.
+    /// `http` one on this machine's loopback, with no user, query or fragment:
+    /// the key is never sent in clear text across a network.
     pub fn with_api_base(mut self, base: &str) -> Result<Self, Agent37Failure> {
         if !private(base, "https://", "http://") {
             return Err(Agent37Failure::InvalidInput);
@@ -67,7 +67,8 @@ impl Agent37Config {
     ///
     /// # Errors
     /// [`Agent37Failure::InvalidInput`] unless it is a `wss` URL, or a `ws`
-    /// one on this machine's loopback, holding `{id}` once.
+    /// one on this machine's loopback, with no user, query or fragment,
+    /// holding `{id}` once.
     pub fn with_tunnel(mut self, tunnel: &str) -> Result<Self, Agent37Failure> {
         if !private(tunnel, "wss://", "ws://") || tunnel.matches("{id}").count() != 1 {
             return Err(Agent37Failure::InvalidInput);

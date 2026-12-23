@@ -12,6 +12,7 @@ struct Script {
     reads: Mutex<Vec<Result<MachineState, MachineError>>>,
     last: Mutex<Option<MachineState>>,
     wake: Result<(), MachineError>,
+    answers_after: Duration,
     did: Mutex<Vec<&'static str>>,
 }
 impl Script {
@@ -22,6 +23,7 @@ impl Script {
             reads: Mutex::new(reads),
             last: Mutex::default(),
             wake: Ok(()),
+            answers_after: Duration::ZERO,
             did: Mutex::default(),
         }
     }
@@ -54,6 +56,7 @@ impl IWakes for Script {
         // A cloud may drop a wake of any other.
         assert_eq!(*self.last.lock().unwrap(), Some(Stopped));
         self.did.lock().unwrap().push("wake");
+        tokio::time::sleep(self.answers_after).await;
         self.wake.clone()
     }
     async fn put_back(&self) {
@@ -92,6 +95,11 @@ async fn a_wake_that_fails_is_put_back() {
     machine.wake = Err(MachineError::Provider);
     let did = vec!["wake", "put back"];
     assert_eq!(machine.ready().await, (Err(MachineError::Provider), did));
+    // The time ran out before the wake was answered.
+    let mut machine = Script::new([Ok(Stopped)]);
+    machine.answers_after = Duration::from_secs(3600);
+    let did = vec!["wake", "put back"];
+    assert_eq!(machine.ready().await, (Err(MachineError::Timeout), did));
 }
 
 /// WAKE-003.

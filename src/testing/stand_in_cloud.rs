@@ -131,6 +131,8 @@ pub(super) enum Flaw {
     RefusesTheUnread,
     /// The same, when the machine is made ready.
     RefusesTheUnreadWake,
+    /// A refused credential is told as any other failure.
+    HidesTheCredential,
     /// A creation answers with some other machine's id.
     NamesAnother,
     /// A machine found by its key turns out not to carry it.
@@ -244,6 +246,7 @@ impl StandInCloud {
                 Asked::Answered(effect(&mut self.account()))
             }
             Some(Trouble::Offline) => Asked::Lost,
+            Some(Trouble::Refuse) if self.account().has(Flaw::HidesTheCredential) => Asked::Lost,
             Some(Trouble::Refuse) => Asked::Answered(Err(MachineError::Unauthorized)),
             Some(Trouble::AnswerBadly) => {
                 let _ = effect(&mut self.account());

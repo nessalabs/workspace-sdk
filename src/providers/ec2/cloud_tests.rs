@@ -168,8 +168,11 @@ async fn an_instance_is_not_called_removed_because_ec2_does_not_know_it() {
     assert_eq!(ec2.billed().len(), 1);
 
     ec2.hide_for(2, 2);
+    let asked = std::time::Instant::now();
     let view = machines.state(made.machine()).await.unwrap();
     assert_eq!(view.map(|view| view.state), Some(MachineState::Running));
+    // Three looks at one moment would be one look.
+    assert!(asked.elapsed() >= ec2.config().appears.pause * 2);
     ec2.hide_for(2, 2);
     let removed = machines.remove(made.machine()).await;
     assert_eq!(removed, Ok(Removal::Removed));

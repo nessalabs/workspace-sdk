@@ -143,6 +143,11 @@ async fn stops_and_deletions_are_recorded() {
         .stop(made.machine(), StopReason::Idle)
         .await
         .unwrap();
+    // Boat lets only the member who made a VM delete it.
+    boat.trouble(Step::Delete, Trouble::Refuse);
+    let refused = machines.remove(made.machine()).await;
+    assert_eq!(refused, Err(MachineError::Unauthorized));
+    assert!(events.text().contains("\"unauthorized\""));
     machines.remove(made.machine()).await.unwrap();
     let recorded = events.text();
     for event in [

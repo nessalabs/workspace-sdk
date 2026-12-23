@@ -79,8 +79,8 @@ impl FlyConfig {
     ///
     /// # Errors
     /// [`MachineError::InvalidInput`] unless it is an `https` URL, or an
-    /// `http` one on this machine's loopback: the key is never sent in clear
-    /// text across a network.
+    /// `http` one on this machine's loopback, with no user, query or fragment:
+    /// the key is never sent in clear text across a network.
     pub fn with_api_base(mut self, base: &str) -> Result<Self, MachineError> {
         if !private(base, "https://", "http://") {
             return Err(MachineError::InvalidInput);

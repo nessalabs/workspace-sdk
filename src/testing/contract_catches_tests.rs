@@ -42,6 +42,7 @@ caught! {
     a_machine_made_without_its_label: NoLabel by lost_answers_make_one_machine;
     a_failed_list_answered_as_empty: FailedListIsEmpty by a_failed_read_is_never_an_empty_answer;
     a_failed_list_that_leads_to_a_second_machine: FailedListIsEmpty by lost_answers_make_one_machine;
+    a_refused_credential_that_is_hidden: HidesTheCredential by a_refused_credential_is_told_as_one;
     a_lost_answer_reported_as_certain: LostIsRefused by a_late_machine_is_swept;
     a_deletion_that_never_happens: NeverDeletes by a_removed_machine_stays_removed;
     a_stop_that_never_happens: NeverStops by every_step_can_be_repeated;

@@ -5,12 +5,13 @@
 //! submit ─► POST machines {name from the key, metadata: key + labels} ─► named, or unknown
 //! judge  ─► the image Fly was asked for, compared with the proof's; the state
 //! ready  ─► waking::ready, with the same judge at every read
-//! find   ─► the app's machines, filtered by the key's metadata
+//! find   ─► the app's machines whose metadata, or else name, is the key's
 //! ```
 //!
 //! Fly has no idempotency key, but a machine's name is its app's only one of
 //! it: a second creation under a key is refused while the first machine
-//! exists. A machine is still found by its metadata alone.
+//! exists. A machine is found by its metadata, and by its name only when Fly
+//! does not show the metadata.
 //!
 //! Fly does not stop a machine by itself, so only
 //! [`crate::domain::machines::Lifetime::Unlimited`] is offered. It shows a

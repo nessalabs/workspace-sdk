@@ -227,7 +227,8 @@ impl BoatMachines {
     /// # Errors
     /// [`MachineFailure::Missing`] for an unknown named image;
     /// [`MachineFailure::EnvironmentUnavailable`] for an environment in any
-    /// other posture; [`MachineFailure::Provider`] when Boat fails.
+    /// other posture; [`MachineFailure::Unauthorized`] when Boat refuses the
+    /// credential; [`MachineFailure::Provider`] when Boat fails.
     pub async fn prepare(&self, spec: &MachineSpec) -> Result<(), MachineFailure> {
         let api = &self.boat.api;
         api.me().await.map_err(|error| MachineFailure::of(&error))?;
@@ -316,7 +317,8 @@ impl BoatMachines {
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm`;
     /// [`MachineFailure::AdmissionRejected`] when the VM or its environment
-    /// changed since admission; [`MachineFailure::Provider`] when Boat fails,
+    /// changed since admission; [`MachineFailure::Unauthorized`] when Boat
+    /// refuses the credential; [`MachineFailure::Provider`] when Boat fails,
     /// the VM does not become ready, or the budget runs out. A VM this call
     /// resumed is stopped again on any failure ([`StopCause::NotReady`]); one
     /// it found running is left as it was. Another caller that starts using
@@ -437,6 +439,7 @@ impl BoatMachines {
     ///
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm`;
+    /// [`MachineFailure::Unauthorized`] when Boat refuses the credential;
     /// [`MachineFailure::Provider`] for any other failed read.
     pub async fn rest(&self, vm: &str) -> Result<Rest, MachineFailure> {
         if !admission::vm_id(vm) {
@@ -469,8 +472,10 @@ impl BoatMachines {
     ///
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm`, with nothing
-    /// asked or recorded; [`MachineFailure::Provider`] when Boat refused or
-    /// did not answer: the VM may still run until its lifetime ends.
+    /// asked or recorded; [`MachineFailure::Unauthorized`] when Boat refused
+    /// the credential, and [`MachineFailure::Provider`] when it refused
+    /// otherwise or did not answer: after either the VM may still run until
+    /// its lifetime ends.
     pub async fn stop(&self, vm: &str, cause: StopCause) -> Result<(), MachineFailure> {
         if !admission::vm_id(vm) {
             return Err(MachineFailure::InvalidInput);
@@ -509,8 +514,9 @@ impl BoatMachines {
     ///
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm` or port 0, with
-    /// nothing asked; [`MachineFailure::Provider`] when Boat refused, did not
-    /// answer, or answered anything but a public `https://` address with no
+    /// nothing asked; [`MachineFailure::Unauthorized`] when Boat refused the
+    /// credential; [`MachineFailure::Provider`] when it refused otherwise, did
+    /// not answer, or answered anything but a public `https://` address with no
     /// query, such as a protected one carrying `_token`. Either way the VM
     /// has no public address from this call, and a caller with another
     /// route to the service uses that.
@@ -558,7 +564,9 @@ impl BoatMachines {
     /// [`MachineFailure::InvalidInput`], with nothing asked, unless
     /// `created` is [`Disposition::RollbackNewVm`]: a VM Boat replayed may
     /// be in use elsewhere. Otherwise always
-    /// [`MachineFailure::CleanupUncertain`], or `Provider` when Boat refused.
+    /// [`MachineFailure::CleanupUncertain`], or
+    /// [`MachineFailure::Unauthorized`] or [`MachineFailure::Provider`] when
+    /// Boat refused.
     pub async fn roll_back(&self, created: &Created) -> Result<(), MachineFailure> {
         if created.disposition != Disposition::RollbackNewVm {
             return Err(MachineFailure::InvalidInput);
@@ -568,7 +576,7 @@ impl BoatMachines {
             vm: created.vm.clone(),
             confirmed: false,
         });
-        removed.map_err(|_| MachineFailure::Provider)?;
+        removed.map_err(|error| MachineFailure::of(&error))?;
         Err(MachineFailure::CleanupUncertain)
     }
 }
@@ -642,7 +650,7 @@ impl BoatMachines {
         let deleted = match self.boat.api.delete_sandbox(vm).await {
             Ok(_) => Ok(false),
             Err(sandbox_client::Error::Api { status: 404, .. }) => Ok(true),
-            Err(_) => Err(MachineFailure::Provider),
+            Err(error) => Err(MachineFailure::of(&error)),
         };
         self.boat.record(MachineEvent::DeletionAnswered {
             vm: vm.into(),

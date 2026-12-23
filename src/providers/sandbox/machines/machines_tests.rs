@@ -1185,7 +1185,7 @@ async fn a_saved_creation_can_still_be_rolled_back_after_a_restart() {
     .unwrap();
     assert_eq!(
         server.machines.roll_back(&saved).await,
-        Err(MachineFailure::Provider)
+        Err(MachineFailure::Unauthorized)
     );
     let replayed = Created::restore(
         VM.into(),

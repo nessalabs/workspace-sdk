@@ -118,6 +118,7 @@ macro_rules! machines_contract {
             a_late_machine_is_swept,
             other_machines_are_never_touched,
             a_failed_read_is_never_an_empty_answer,
+            a_refused_credential_is_told_as_one,
             nothing_happens_without_the_record_of_retired_keys,
             a_machine_is_held_to_its_proof,
             every_step_can_be_repeated,
@@ -790,6 +791,39 @@ pub async fn a_failed_read_is_never_an_empty_answer(subject: &impl IContractClou
         let read = app.machines.state(made.machine()).await;
         assert!(read.is_err(), "{trouble:?}");
     }
+}
+
+/// A step refused for the credential alone is told as that and nothing else:
+/// asking again does not help until the application has another credential. A
+/// creation is left out, since a cloud may answer it as uncertain.
+pub async fn a_refused_credential_is_told_as_one(subject: &impl IContractCloud) {
+    let app = Application::new(subject);
+    let made = app.make(subject, &key("refused")).await;
+    let machine = made.machine();
+    let refuse = |step| subject.trouble(step, Trouble::Refuse);
+
+    refuse(Step::List);
+    let listed = app.machines.list(&Labels::default()).await;
+    assert_eq!(listed.err(), Some(MachineError::Unauthorized), "list");
+    refuse(Step::Read);
+    let read = app.machines.state(machine).await;
+    assert_eq!(read.err(), Some(MachineError::Unauthorized), "read");
+    refuse(Step::Stop);
+    let stopped = app.machines.stop(machine, StopReason::Idle).await;
+    assert_eq!(stopped, Err(MachineError::Unauthorized), "stop");
+
+    let stopped = app.machines.stop(machine, StopReason::Idle).await;
+    assert_eq!(stopped, Ok(()));
+    refuse(Step::Start);
+    let request = subject.request();
+    let woken = app.machines.ready(&request, machine, made.proven()).await;
+    assert_eq!(woken, Err(MachineError::Unauthorized), "start");
+    refuse(Step::Delete);
+    let removed = app.machines.remove(machine).await;
+    assert_eq!(removed, Err(MachineError::Unauthorized), "delete");
+    assert_eq!(subject.billed().len(), 1);
+    app.remove(machine).await;
+    assert_eq!(subject.billed(), []);
 }
 
 /// MACHINE-004: with the application's own record down, no machine is made,

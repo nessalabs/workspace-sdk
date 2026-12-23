@@ -287,6 +287,7 @@ impl Account {
     }
     fn images(&mut self, form: &Form) -> Response {
         assert_eq!(form["Owner.1"], "self");
+        assert_eq!(form["Filter.2.Name"], "state");
         assert_eq!(form["Filter.2.Value.1"], "available");
         self.images_by = form["Filter.1.Name"].clone();
         let tag = form["Filter.1.Name"].strip_prefix("tag:").unwrap();
