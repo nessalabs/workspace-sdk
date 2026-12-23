@@ -73,7 +73,8 @@ pub enum Refusal {
 /// - [`Self::Held`]: end the other move first. [`Self::Away`]: work where it
 ///   went, or bring it back.
 /// - [`Self::MoveEnded`] and [`Self::Decided`]: nothing is left to do.
-/// - [`Self::InvalidInput`]: neither helps, a program did something wrong.
+/// - [`Self::InvalidInput`]: a program did something wrong, and asking again
+///   does not help. Give up to open the folders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[non_exhaustive]
 pub enum MoveError {
@@ -91,7 +92,8 @@ pub enum MoveError {
     #[error("the move was already decided: {0:?}")]
     Decided(Decision),
     /// A program still works in the folder, git is in the middle of something
-    /// there, or another step of a move did not end in time.
+    /// there, a repository changed while it was copied, or another step of a move
+    /// did not end in time.
     #[error("still in use: {0}")]
     Busy(String),
     /// The source changed after its checkpoint was taken.
@@ -112,9 +114,9 @@ pub enum MoveError {
     /// The files cannot be moved as they are.
     #[error("{0}")]
     Refused(Refusal),
-    /// Someone changed the destination while everything was put in place. When
+    /// Someone changed the destination since it was looked at. When
     /// the move is given up, what was there comes back and the change is kept.
-    #[error("changed while it was put in place: {0}")]
+    #[error("changed since it was looked at: {0}")]
     Disturbed(String),
     /// Received bytes are not the ones the checkpoint names. They were thrown
     /// away.

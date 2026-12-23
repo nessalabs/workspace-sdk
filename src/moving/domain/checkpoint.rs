@@ -313,8 +313,8 @@ impl Checkpoint {
             return Err(invalid("repositories", "not in order"));
         }
         for repository in &self.repositories {
-            if !folders.contains(repository.path.as_str()) || !repositories.insert(&repository.path)
-            {
+            repositories.insert(&repository.path);
+            if !folders.contains(repository.path.as_str()) {
                 return Err(invalid("a repository without its folder", &repository.path));
             }
             repository.check()?;

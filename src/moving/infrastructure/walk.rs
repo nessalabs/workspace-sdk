@@ -2,7 +2,7 @@
 use super::{
     disk::{digest_file, present, Disk},
     git::Git,
-    layout::{is_linked_worktree, own_git_stays},
+    layout::{is_linked_worktree, own_git_stays, stamp, stays_in_place},
 };
 use crate::{
     checkpoint::{ignored, load_ignore},
@@ -178,7 +178,7 @@ fn stays(
             return Ok(Some(Why::Secret));
         }
     }
-    if kind.is_dir() && is_linked_worktree(&full)? {
+    if kind.is_dir() && is_linked_worktree(root, path)? {
         return Ok(Some(Why::Worktree));
     }
     let rebuilt = kind.is_dir() && repository.is_none() && rebuilt_name(name);
@@ -245,8 +245,8 @@ pub(crate) enum Compare {
     /// name where it is changed: fetching is allowed anywhere, and other
     /// worktrees share the branches.
     CheckedOut,
-    /// Also every other branch, tag and stash, unless other worktrees share
-    /// them. Branches of remotes are not work.
+    /// Also every other branch, tag and stash, unless the repository stays where
+    /// it is when something arrives. Branches of remotes are not work.
     Everything,
 }
 
@@ -271,7 +271,8 @@ pub(crate) fn difference(
             return Ok(Some(joined(&repository.path, ".git")));
         }
         let now = git.read(&at, &repository.path, look, disk)?.repository;
-        let everything = compare == Compare::Everything && !git.is_shared(&at)?;
+        let shared = repository.path.is_empty() && stays_in_place(git, root)?;
+        let everything = compare == Compare::Everything && !shared;
         if let Some(what) = differing_repository(&now, repository, everything) {
             return Ok(Some(format!(
                 "{} ({what})",
@@ -369,16 +370,14 @@ fn differing_repository(
 /// Whether something in `root`, where `expected` was being put in place, is
 /// someone else's. What is missing does not count, and what cannot be told is
 /// taken for someone's. No rule about what to ignore is asked: every name
-/// counts. `made` are the repositories that came with it, as they were made,
-/// and `git_stays` whether the folder's own `.git` was never moved.
+/// counts. `made` has the stamp of each `.git` that came with it, by the path
+/// of its repository, and `git_stays` says whether the folder's own was never
+/// moved.
 pub(crate) fn has_strays(
-    git: &Git,
     root: &Path,
     expected: &Checkpoint,
-    made: &[Repository],
+    made: &BTreeMap<String, String>,
     git_stays: bool,
-    look: &Path,
-    disk: &Disk,
 ) -> bool {
     let find = || -> Result<bool> {
         let wanted: BTreeMap<_, _> = expected.entries.iter().map(|e| (e.path(), e)).collect();
@@ -392,8 +391,9 @@ pub(crate) fn has_strays(
                 if folder.is_empty() && name == super::control::CONTROL {
                     continue;
                 }
-                let is_made = || made.iter().any(|repository| repository.path == folder);
-                if name == ".git" && ((folder.is_empty() && git_stays) || is_made()) {
+                if name == ".git"
+                    && ((folder.is_empty() && git_stays) || made.contains_key(&folder))
+                {
                     continue;
                 }
                 let path = joined(&folder, &name);
@@ -406,15 +406,10 @@ pub(crate) fn has_strays(
                 }
             }
         }
-        for repository in made {
-            let at = root.join(&repository.path);
-            if present(&at)?.is_some() && Git::is_repository(&at)? {
-                let now = git.read(&at, &repository.path, look, disk)?.repository;
-                if differing_repository(&now, repository, true).is_some()
-                    || now.settings != repository.settings
-                {
-                    return Ok(true);
-                }
+        for (path, was) in made {
+            let own = root.join(path).join(".git");
+            if present(&own)?.is_some() && stamp(&own)? != *was {
+                return Ok(true);
             }
         }
         Ok(false)

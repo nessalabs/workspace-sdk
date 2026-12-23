@@ -123,7 +123,9 @@ pub trait IFolder: Send + Sync {
     /// [`MoveError::HasWork`] and [`MoveError::Disturbed`] when someone changed
     /// the folder meanwhile: [`Self::vacate`] puts back what was there and keeps
     /// the change. [`MoveError::Refused`] when a branch or a file of this
-    /// machine's own came in the way meanwhile. [`MoveError::Damaged`] when
+    /// machine's own came in the way meanwhile. [`MoveError::Busy`] when git
+    /// works in a repository here, or something in it changed while it was
+    /// copied. [`MoveError::Damaged`] when
     /// received bytes did not survive on the disk: they are needed again.
     /// [`MoveError`] says after which errors asking again helps.
     async fn arrive(&self, moving: &MoveKey, packed: &Packed) -> Result<(), MoveError>;

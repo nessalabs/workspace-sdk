@@ -3,8 +3,8 @@
 use super::{
     control::{Control, CONTROL},
     disk::{digest_file, open_file, present},
-    git::{kept_bytes, Git, RepositoryPlan, Stashes},
-    layout::{needs, own_git_stays, Copied},
+    git::{kept_bytes, Git, OwnWork, RepositoryPlan, Stashes},
+    layout::{all_come_back, holds_repository, own_git_stays, stamp, Copied},
     walk::{difference, has_strays, joined, Compare},
 };
 use crate::{
@@ -55,11 +55,8 @@ impl Plan {
         incoming: Checkpoint,
         git_stays: bool,
     ) -> Result<Self> {
-        let refused = |path: &str, why: &str| Refusal::Layout(format!("{path}: {why}"));
-        if git_stays && incoming.repository("").is_none() {
-            return Err(refused(".", "other worktrees need it, and it did not come back").into());
-        }
-        let there_all = before.repository_paths();
+        let there = before.repository_paths();
+        all_come_back(root, git_stays, &there, &incoming.repository_paths())?;
         let mut repositories = BTreeMap::new();
         for wanted in &incoming.repositories {
             let Some(there) = before.repository(&wanted.path) else {
@@ -68,12 +65,6 @@ impl Plan {
             let based = base.repository(&wanted.path).unwrap_or(there);
             if there.format != wanted.format {
                 return Err(Refusal::Repository(wanted.path.clone()).into());
-            }
-            if let Some(outer) = needs(root, &wanted.path, &there_all)? {
-                if incoming.repository(&outer).is_none() {
-                    let why = "the repository it is kept in did not come back";
-                    return Err(refused(&wanted.path, why).into());
-                }
             }
             let stays = git_stays && wanted.path.is_empty();
             let mut changes = RepositoryPlan {
@@ -164,11 +155,15 @@ fn locals(root: &Path, before: &Checkpoint, incoming: &Checkpoint) -> Result<BTr
     let mut locals = BTreeSet::new();
     while let Some((path, why)) = waiting.pop() {
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let is_there = is_real_folder(root, folder)?;
-        if is_there && !folder.is_empty() && !is_folder(folder) && why == Why::Worktree {
-            return Err(Refusal::OwnFile(path).into());
+        if !is_real_folder(root, folder)? {
+            continue;
         }
-        if !is_there || !(folder.is_empty() || is_folder(folder)) {
+        if !folder.is_empty() && !is_folder(folder) {
+            // It will not be where it was. That is no place for work with a
+            // branch of its own.
+            if holds_repository(&root.join(&path))? {
+                return Err(Refusal::OwnFile(path).into());
+            }
             continue;
         }
         let at = root.join(&path);
@@ -237,14 +232,13 @@ impl Arrival<'_> {
     pub fn build(&self, packed: &Packed) -> Result<()> {
         let there = self.plan.before.repository_paths();
         if own_git_stays(self.git, self.root, &there)? != self.plan.git_stays {
-            return Err(MoveError::HasWork(".git (worktrees)".into()));
+            return Err(MoveError::Disturbed(".git (worktrees)".into()));
         }
         let disk = &self.control.disk;
         let new = self.at("new");
         disk.remove(&new)?;
         disk.folder(&new)?;
         self.files(&new)?;
-        let mut made = Vec::new();
         let mut copies = Vec::new();
         for wanted in &self.plan.incoming.repositories {
             let pack = packed
@@ -266,17 +260,21 @@ impl Arrival<'_> {
                 }
                 None => self.make(&at, wanted, pack.as_deref())?,
             }
-            let look = self.fresh("look")?;
-            let read = self.git.read(&at, &wanted.path, &look, disk)?;
-            made.push(read.repository);
         }
-        self.control.store(&self.at("made.json"), &made)?;
         for entry in self.plan.incoming.entries.iter().rev() {
             if let Entry::Folder { path, mode } = entry {
                 fs::set_permissions(new.join(path), Permissions::from_mode(*mode))?;
             }
         }
         disk.flush(&new)?;
+        let mut made = BTreeMap::new();
+        for path in self.plan.incoming.repository_paths() {
+            let own = new.join(&path).join(".git");
+            if present(&own)?.is_some() {
+                made.insert(path, stamp(&own)?);
+            }
+        }
+        self.control.store(&self.at("made.json"), &made)?;
         self.look_again(&copies)
     }
     /// What is about to be replaced has to be what was written down. Copying
@@ -458,7 +456,13 @@ impl Arrival<'_> {
                         self.shift(&old.join(path), &self.root.join(path))?;
                     }
                 }
-                Phase::Git => self.check_out(&self.plan.incoming, &self.at("incoming"))?,
+                Phase::Git => {
+                    if self.own_work()?.is_some() {
+                        // Giving up keeps it.
+                        return Err(MoveError::Disturbed(".git".into()));
+                    }
+                    self.check_out(&self.plan.incoming, &self.at("incoming"))?;
+                }
             }
             self.control.disk.flush(self.root)?;
         }
@@ -483,13 +487,15 @@ impl Arrival<'_> {
     /// back and reads what this machine wrote down: whatever arrived, it can be
     /// undone.
     pub fn put_back(&self, phase: Phase) -> Result<()> {
-        if phase == Phase::Git {
-            self.keep_own_work()?;
-        }
         for phase in Phase::ALL.into_iter().rev().filter(|next| *next <= phase) {
             self.advance(Stage::Undoing(phase))?;
             match phase {
-                Phase::Git => self.check_out(&self.plan.before, &self.at("git"))?,
+                Phase::Git => {
+                    if let Some(own) = self.own_work()? {
+                        self.keep_own_work(own)?;
+                    }
+                    self.check_out(&self.plan.before, &self.at("git"))?;
+                }
                 Phase::Locals => {
                     let old = self.at("old");
                     for path in &self.plan.locals {
@@ -503,25 +509,15 @@ impl Arrival<'_> {
                 }
                 Phase::Filling => {
                     let keep = self.at("keep-given-up");
-                    let look = self.fresh("look")?;
-                    let made: Vec<Repository> = self
+                    let disk = &self.control.disk;
+                    let made: BTreeMap<String, String> = self
                         .control
                         .load(&self.at("made.json"))?
                         .unwrap_or_default();
-                    let disk = &self.control.disk;
                     let stays = self.plan.git_stays;
-                    if has_strays(
-                        self.git,
-                        self.root,
-                        &self.plan.incoming,
-                        &made,
-                        stays,
-                        &look,
-                        disk,
-                    ) {
+                    if has_strays(self.root, &self.plan.incoming, &made, stays) {
                         disk.save(&keep, b"")?;
                     }
-                    disk.remove(&look)?;
                     let new = self.at("new");
                     fs::create_dir_all(&new)?;
                     for name in self.names_here()? {
@@ -569,22 +565,22 @@ impl Arrival<'_> {
         }
     }
     /// What someone committed on no branch, staged or began in a repository that
-    /// stays where it is. It is about to be written over.
-    fn keep_own_work(&self) -> Result<()> {
-        let Some((wanted, _)) = self.plan.staying() else {
-            return Ok(());
+    /// stays where it is. [`Self::check_out`] would write over it.
+    fn own_work(&self) -> Result<Option<OwnWork>> {
+        let before = self.plan.before.repository("");
+        let Some(((wanted, _), before)) = self.plan.staying().zip(before) else {
+            return Ok(None);
         };
-        let Some(before) = self.plan.before.repository("") else {
-            return Ok(());
-        };
-        let disk = &self.control.disk;
         let look = self.fresh("look")?;
-        let found = self.git.own_work(self.root, [wanted, before], &look, disk);
-        disk.remove(&look)?;
-        // One that git cannot read any more does not stop the rest.
-        let Some(own) = found.unwrap_or_default() else {
-            return Ok(());
-        };
+        let known = [wanted, before];
+        let found = self
+            .git
+            .own_work(self.root, known, &look, &self.control.disk);
+        self.control.disk.remove(&look)?;
+        found
+    }
+    fn keep_own_work(&self, own: OwnWork) -> Result<()> {
+        let disk = &self.control.disk;
         let name = format!("{}/given-up", self.moving.as_str());
         let objects = own.objects.iter().map(String::as_str).collect();
         self.git.protect(self.root, &name, &objects, disk)?;

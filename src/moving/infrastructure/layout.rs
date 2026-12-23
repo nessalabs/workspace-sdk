@@ -10,12 +10,12 @@ use super::{
     disk::{present, read_small, Disk},
     git::Git,
 };
-use crate::moving::{MoveError, Refusal};
+use crate::moving::{domain::sha256, MoveError, Refusal};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -38,38 +38,74 @@ pub(crate) fn own_git_stays(
 ) -> Result<bool> {
     let mut stays = false;
     for path in repositories {
+        if path.is_empty() && stays_in_place(git, root)? {
+            stays = true;
+        }
         let at = root.join(path);
         let own = at.join(".git");
-        if present(&own)?.is_some_and(|found| found.is_dir()) {
+        let kept = if present(&own)?.is_some_and(|found| found.is_dir()) {
             if has_links(&own)? {
                 return Err(refused(path, "a link in its .git"));
             }
-            let borrowed = read_small(&own.join("objects/info/alternates"))?.unwrap_or_default();
-            let relative = |line: &[u8]| !line.is_empty() && !line.starts_with(b"/");
-            if borrowed.split(|byte| *byte == b'\n').any(relative) {
-                return Err(refused(path, "it borrows objects by a relative path"));
-            }
+            own
         } else if path.is_empty() {
-            stays = true;
             continue;
         } else {
-            let outer = outer(root, path, repositories)?;
+            let (outer, kept) = outer(root, path, repositories)?;
             if stays && outer.is_empty() {
                 return Err(refused(path, "a submodule of a repository with worktrees"));
             }
+            kept
+        };
+        let borrowed = read_small(&kept.join("objects/info/alternates"))?.unwrap_or_default();
+        let relative = |line: &[u8]| !line.is_empty() && !line.starts_with(b"/");
+        if borrowed.split(|byte| *byte == b'\n').any(relative) {
+            return Err(refused(path, "it borrows objects by a relative path"));
         }
-        if git.is_shared(&at)? {
-            if !path.is_empty() {
-                return Err(refused(path, "it has other worktrees"));
-            }
-            stays = true;
+        if !path.is_empty() && git.is_shared(&at)? {
+            return Err(refused(path, "it has other worktrees"));
         }
     }
     Ok(stays)
 }
+/// Whether the repository at `root` is shared with other worktrees, or is kept
+/// elsewhere.
+pub(crate) fn stays_in_place(git: &Git, root: &Path) -> Result<bool> {
+    let is_folder = present(&root.join(".git"))?.is_some_and(|found| found.is_dir());
+    Ok(!is_folder || git.is_shared(root)?)
+}
 
-/// The repository around the submodule at `path` whose `.git` holds it.
-fn outer(root: &Path, path: &str, repositories: &BTreeSet<String>) -> Result<String> {
+/// Make sure that every repository which others need here arrives. `there` are
+/// all in the folder now, and `arriving` all that come.
+///
+/// # Errors
+/// [`Refusal::Layout`] for one that does not.
+pub(crate) fn all_come_back(
+    root: &Path,
+    git_stays: bool,
+    there: &BTreeSet<String>,
+    arriving: &BTreeSet<String>,
+) -> Result<()> {
+    if git_stays && !arriving.contains("") {
+        let why = "other worktrees need it, and it did not come back";
+        return Err(refused("", why));
+    }
+    for path in there.intersection(arriving) {
+        let own = root.join(path).join(".git");
+        if path.is_empty() || present(&own)?.is_none_or(|found| found.is_dir()) {
+            continue;
+        }
+        if !arriving.contains(&outer(root, path, there)?.0) {
+            let why = "the repository it is kept in did not come back";
+            return Err(refused(path, why));
+        }
+    }
+    Ok(())
+}
+
+/// The repository around the submodule at `path` whose `.git` holds it, and
+/// where in it.
+fn outer(root: &Path, path: &str, repositories: &BTreeSet<String>) -> Result<(String, PathBuf)> {
     let elsewhere = || refused(path, "it is not kept in the repository around it");
     let at = root.join(path);
     let written = pointer(&at)?.ok_or_else(elsewhere)?;
@@ -84,19 +120,7 @@ fn outer(root: &Path, path: &str, repositories: &BTreeSet<String>) -> Result<Str
     if written.is_absolute() {
         return Err(refused(path, "it names its repository by a full path"));
     }
-    Ok(outer.clone())
-}
-/// The repository around `path` that has to arrive with it, if any.
-pub(crate) fn needs(
-    root: &Path,
-    path: &str,
-    repositories: &BTreeSet<String>,
-) -> Result<Option<String>> {
-    let own = root.join(path).join(".git");
-    if path.is_empty() || present(&own)?.is_none_or(|found| found.is_dir()) {
-        return Ok(None);
-    }
-    outer(root, path, repositories).map(Some)
+    Ok((outer.clone(), kept))
 }
 /// Where the file `.git` at `at` says the repository is.
 fn pointer(at: &Path) -> Result<Option<PathBuf>> {
@@ -112,32 +136,60 @@ fn pointer(at: &Path) -> Result<Option<PathBuf>> {
 }
 /// Whether the folder at `at` is a worktree of a repository that is kept
 /// somewhere else. It is another piece of work, with a branch of its own.
-pub(crate) fn is_linked_worktree(at: &Path) -> Result<bool> {
-    match pointer(at)? {
-        Some(own) => Ok(present(&at.join(own).join("commondir"))?.is_some()),
-        None => Ok(false),
+///
+/// # Errors
+/// [`Refusal::Layout`] when that is not there any more: nobody can tell what
+/// this is.
+pub(crate) fn is_linked_worktree(root: &Path, path: &str) -> Result<bool> {
+    let at = root.join(path);
+    let Some(own) = pointer(&at)?.map(|own| at.join(own)) else {
+        return Ok(false);
+    };
+    if present(&own)?.is_none() {
+        let why = "its repository is not where it says (`git worktree repair` can help)";
+        return Err(refused(path, why));
     }
+    Ok(present(&own.join("commondir"))?.is_some())
 }
-/// Hooks are the person's own programs, and may be links.
-fn has_links(folder: &Path) -> Result<bool> {
-    let mut waiting = vec![folder.to_owned()];
+/// Whether a repository or a worktree is somewhere in the folder at `at`.
+pub(crate) fn holds_repository(at: &Path) -> Result<bool> {
+    let mut waiting = vec![at.to_owned()];
     while let Some(folder) = waiting.pop() {
+        if !present(&folder)?.is_some_and(|found| found.is_dir()) {
+            continue;
+        }
+        if present(&folder.join(".git"))?.is_some() {
+            return Ok(true);
+        }
+        for child in fs::read_dir(&folder)? {
+            waiting.push(child?.path());
+        }
+    }
+    Ok(false)
+}
+/// Hooks are the person's own programs. They may be links, and all of them one.
+fn has_links(git_dir: &Path) -> Result<bool> {
+    let mut waiting = vec![(git_dir.to_owned(), Part::Repository)];
+    while let Some((folder, own)) = waiting.pop() {
+        let is_repository = present(&folder.join("HEAD"))?.is_some();
         for child in fs::read_dir(&folder)? {
             let child = child?;
+            let part = part(own, is_repository, &child.file_name());
             let kind = child.file_type()?;
-            if kind.is_symlink() {
+            if kind.is_symlink() && part != Part::Hooks {
                 return Ok(true);
             }
-            if kind.is_dir() && child.file_name() != "hooks" {
-                waiting.push(child.path());
+            if kind.is_dir() {
+                waiting.push((child.path(), part));
             }
         }
     }
     Ok(false)
 }
 
-/// Every file in a `.git`, with what changes when it is written.
-type Inventory = BTreeMap<PathBuf, (u64, u64, i64, i64)>;
+/// Every file in a `.git`, by its path there, with what changes when it is
+/// written.
+type Inventory = BTreeMap<PathBuf, (u64, i64, i64)>;
 
 /// A copy of a `.git`, and what the original was when it was made.
 pub(crate) struct Copied {
@@ -152,47 +204,57 @@ impl Copied {
     pub fn new(from: &Path, to: &Path, disk: &Disk) -> Result<Self> {
         let was = inventory(from)?;
         copy(from, to, disk)?;
-        let copied = Self {
+        Ok(Self {
             from: from.to_owned(),
             was,
-        };
-        copied.still_the_same()?;
-        Ok(copied)
+        })
     }
     /// Make sure that nobody changed the original since: not a setting, a hook
-    /// or a branch, and that git did not clean it up or add a worktree.
+    /// or a branch, and that git did not clean it up or add a worktree. Only
+    /// then the copy is whole.
     pub fn still_the_same(&self) -> Result<()> {
         let now = inventory(&self.from)?;
         let known = |path: &&PathBuf| now.get(*path) == self.was.get(*path);
         match now.keys().chain(self.was.keys()).find(|path| !known(path)) {
             None => Ok(()),
-            Some(path) => Err(MoveError::Busy(format!("{} changed", path.display()))),
+            Some(path) => {
+                let path = self.from.join(path);
+                Err(MoveError::Busy(format!("{} changed", path.display())))
+            }
         }
     }
 }
+/// A name for all that is in a `.git`. Any write in it gives another one.
+pub(crate) fn stamp(git_dir: &Path) -> Result<String> {
+    let mut text = Vec::new();
+    for (path, what) in inventory(git_dir)? {
+        text.extend_from_slice(path.as_os_str().as_bytes());
+        text.extend_from_slice(format!("\0{what:?}\0").as_bytes());
+    }
+    Ok(sha256(&text))
+}
 fn inventory(root: &Path) -> Result<Inventory> {
     let mut found = Inventory::new();
-    let mut waiting = vec![root.to_owned()];
+    let mut waiting = vec![PathBuf::new()];
     while let Some(path) = waiting.pop() {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         // git's own watcher writes here at any time.
         let is_watcher = name.starts_with("fsmonitor--daemon");
         // Named by its contents. git gives it a new time when it reads it.
         let is_shared_index = name.starts_with("sharedindex.");
-        let Some(what) = present(&path)?.filter(|_| !is_watcher) else {
+        let at = root.join(&path);
+        let Some(what) = present(&at)?.filter(|_| !is_watcher) else {
             continue;
         };
-        if what.is_dir() {
-            for child in fs::read_dir(&path)? {
-                waiting.push(child?.path());
-            }
-        }
         let stamp = if what.is_dir() {
-            (0, what.ino(), 0, 0)
+            for child in fs::read_dir(&at)? {
+                waiting.push(path.join(child?.file_name()));
+            }
+            (0, 0, 0)
         } else if is_shared_index {
-            (what.size(), what.ino(), 0, 0)
+            (what.size(), 0, 0)
         } else {
-            (what.size(), what.ino(), what.mtime(), what.mtime_nsec())
+            (what.size(), what.mtime(), what.mtime_nsec())
         };
         found.insert(path, stamp);
     }

@@ -78,6 +78,14 @@ fn text(bytes: Vec<u8>) -> Result<String> {
         .into()
     })
 }
+/// The names in what `git ls-files --stage -z` lists.
+fn names_of(listing: &[u8]) -> impl Iterator<Item = String> + '_ {
+    let lines = listing.split(|byte| *byte == 0);
+    lines.filter(|line| !line.is_empty()).map(|line| {
+        let name = line.splitn(2, |byte| *byte == b'\t').nth(1);
+        String::from_utf8_lossy(name.unwrap_or_default()).into_owned()
+    })
+}
 fn is_oid(word: &str) -> bool {
     matches!(word.len(), 40 | 64) && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -111,6 +119,8 @@ impl Git {
             "core.hooksPath=/dev/null",
             "core.fsmonitor=false",
             "core.untrackedCache=false",
+            // It would run a program that a file of the project can name.
+            "log.showSignature=false",
             "gc.auto=0",
             "maintenance.auto=false",
         ] {
@@ -441,6 +451,9 @@ impl Git {
             "--no-fsmonitor",
         ])?;
         let listing = with_copy(&["ls-files", "--stage", "-v", "-z"])?;
+        if let Some(name) = names_of(&listing).find(|name| !may_be_tracked(name)) {
+            return Err(Refusal::Name(name).into());
+        }
         let bytes = read_small(&copy)?.unwrap_or_default();
         disk.remove(&copy)?;
         Ok(Some(Index {
@@ -571,20 +584,10 @@ impl Git {
         }
         // A later `git checkout` or `reset` writes and deletes what the index
         // names.
-        for line in output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|l| !l.is_empty())
-        {
-            let name = line
-                .splitn(2, |byte| *byte == b'\t')
-                .nth(1)
-                .unwrap_or_default();
-            if !may_be_tracked(&String::from_utf8_lossy(name)) {
-                return Err(MoveError::InvalidInput(
-                    "what is staged names a place outside".into(),
-                ));
-            }
+        if names_of(&output.stdout).any(|name| !may_be_tracked(&name)) {
+            return Err(MoveError::InvalidInput(
+                "what is staged names a place outside".into(),
+            ));
         }
         let staged: BTreeSet<String> = output
             .stdout
@@ -609,6 +612,23 @@ impl Git {
         disk: &Disk,
     ) -> Result<()> {
         let now = self.refs(at)?;
+        let elsewhere = if back {
+            self.checked_out_elsewhere(at)?
+        } else {
+            BTreeSet::new()
+        };
+        // Git keeps no `a` beside an `a/b`.
+        let taken = |name: &str| {
+            let blocks = |one: &str, other: &str| {
+                other
+                    .strip_prefix(one)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            };
+            now.keys().any(|other| {
+                let goes = changes.get(other).is_some_and(|c| c.from.is_none());
+                !goes && (blocks(name, other) || blocks(other, name))
+            })
+        };
         let (mut gone, mut set, mut follow) = (String::new(), String::new(), Vec::new());
         for (name, change) in changes {
             let (from, to) = if back {
@@ -618,6 +638,10 @@ impl Git {
             };
             let is = now.get(name);
             if is == to.as_ref() {
+                continue;
+            }
+            if back && (elsewhere.contains(name) || (to.is_some() && taken(name))) {
+                // Someone else needs it as it is now.
                 continue;
             }
             if is != from.as_ref() {
@@ -714,6 +738,13 @@ impl Git {
     ) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
+        }
+        let now = self.settings(at, |_, _| {})?;
+        if let Some((key, _)) = changes
+            .iter()
+            .find(|(key, change)| now.get(*key) != change.from.as_ref())
+        {
+            return Err(Refusal::ChangedOnBoth(key.clone()).into());
         }
         let places = self.places(at)?;
         let file = places.shared.join("config");
@@ -830,11 +861,9 @@ impl Git {
     /// Whether other worktrees share this repository's branches and stashes.
     pub fn is_shared(&self, at: &Path) -> Result<bool> {
         let listed = self.lines(at, &["worktree", "list", "--porcelain"])?;
-        Ok(listed
-            .iter()
-            .filter(|line| line.starts_with("worktree "))
-            .count()
-            > 1)
+        // One whose folder was deleted is still listed, and nobody needs it.
+        let count = |word: &str| listed.iter().filter(|line| line.starts_with(word)).count();
+        Ok(count("worktree ") > 1 + count("prunable"))
     }
 
     /// The branches that other worktrees of the same repository have checked
@@ -856,7 +885,8 @@ impl Git {
         }
         Ok(elsewhere)
     }
-    /// Keep `objects` from being cleaned up, under `name`.
+    /// Keep `objects` from being cleaned up, under `name`. Done again, it only
+    /// adds.
     pub fn protect(
         &self,
         at: &Path,
@@ -866,15 +896,18 @@ impl Git {
     ) -> Result<()> {
         let batch = objects
             .iter()
-            .enumerate()
-            .map(|(n, object)| format!("update {KEPT_REFS}{name}/{n}\0{object}\0\0"))
+            .map(|object| format!("update {KEPT_REFS}{name}/{object}\0{object}\0\0"))
             .collect::<String>();
         disk.step("git protect")?;
         self.run(at, &["update-ref", "--stdin", "-z"], batch.as_bytes())
             .map(drop)
     }
     /// What someone checked out or staged at `at`, where that is neither what
-    /// `known` say nor a mix of them.
+    /// `known` say nor a mix of them. What cannot be told is taken for
+    /// someone's.
+    ///
+    /// # Errors
+    /// [`MoveError::Busy`] when git is in the middle of something there.
     pub fn own_work(
         &self,
         at: &Path,
@@ -882,33 +915,41 @@ impl Git {
         look: &Path,
         disk: &Disk,
     ) -> Result<Option<OwnWork>> {
-        let now = self.read(at, "", look, disk)?.repository;
+        let now = match self.read(at, "", look, disk) {
+            Ok(read) => Some(read.repository),
+            Err(error @ (MoveError::Busy(_) | MoveError::Disk(_))) => return Err(error),
+            Err(_) => None,
+        };
         let listing = |r: &Repository| r.index.as_ref().map(|index| index.listing.clone());
-        let is_known = known.iter().any(|r| r.head == now.head)
-            && (now.index.is_none() || known.iter().any(|r| listing(r) == listing(&now)))
-            && now
-                .state
-                .iter()
-                .all(|file| known.iter().any(|r| r.state.contains(file)));
+        let is_known = now.as_ref().is_some_and(|now| {
+            known.iter().any(|r| r.head == now.head)
+                && (now.index.is_none() || known.iter().any(|r| listing(r) == listing(now)))
+                && now
+                    .state
+                    .iter()
+                    .all(|file| known.iter().any(|r| r.state.contains(file)))
+        });
         if is_known {
             return Ok(None);
         }
         let places = self.places(at)?;
         let mut files = state_files(&places)?;
-        let mut objects = BTreeSet::new();
         for name in ["HEAD", "index"] {
             files.insert(name.to_owned(), places.own.join(name));
         }
-        if let Head::Commit(commit) = now.head {
-            objects.insert(commit);
-        }
-        let committed: BTreeSet<_> = self.committed(at)?.into_values().collect();
-        for line in self.names(at, &["ls-files", "--stage", "-z"])? {
-            let line = String::from_utf8_lossy(&line).into_owned();
-            let mut words = line.split(' ');
-            if let (Some(mode), Some(object)) = (words.next(), words.next()) {
-                if mode != "160000" && !committed.contains(object) {
-                    objects.insert(object.to_owned());
+        let mut objects = BTreeSet::new();
+        if let Some(now) = now {
+            if let Head::Commit(commit) = now.head {
+                objects.insert(commit);
+            }
+            let committed: BTreeSet<_> = self.committed(at)?.into_values().collect();
+            for line in self.names(at, &["ls-files", "--stage", "-z"])? {
+                let line = String::from_utf8_lossy(&line).into_owned();
+                let mut words = line.split(' ');
+                if let (Some(mode), Some(object)) = (words.next(), words.next()) {
+                    if mode != "160000" && !committed.contains(object) {
+                        objects.insert(object.to_owned());
+                    }
                 }
             }
         }

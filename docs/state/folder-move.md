@@ -96,7 +96,7 @@ Both were read from the clouds' own documentation on 2026-12-23. `limits().moves
 - Repositories the way git sees them: branches, tags, stashes, what is staged, and a merge, rebase, pick or bisect that is under way. Only commits the other side lacks are sent, as one pack.
 - A few settings by name, such as remotes without their sign-in, and who commits.
 
-What stays is listed in `Carried::left_behind`. On the way back, this machine's own `.env`, build output and sign-ins are where they were, also when the folder they are in changed meanwhile. The SDK never follows a link to find them.
+What stays is listed in `Carried::left_behind`. On the way back, this machine's own `.env`, build output and sign-ins are where they were, also when the folder they are in changed meanwhile. When that folder did not come back at all, they are in what is kept until `let_go`. The SDK never follows a link to find them.
 
 What the other machine writes in `.gitignore` counts on the way back, as after a `git pull`: a file that was only ignored here, and has no usual name of a secret, can travel then.
 
@@ -119,13 +119,14 @@ That cannot be done where other worktrees need the same `.git` all the time. So 
 - Its settings stay as they are.
 - New stashes are added on top. None is removed, also when the move is given up.
 - Branches change in one step, and never one that another worktree has checked out.
-- What each branch was is kept under `refs/workspace-sdk`. Giving up puts the branches back. When someone changed one meanwhile, theirs stays, and what it was is kept until `let_go`. So is what someone committed on no branch, or staged.
+- What each branch was is kept under `refs/workspace-sdk`. Giving up puts the branches back. When someone changed one meanwhile, or has checked it out, theirs stays, and what it was is kept until `let_go`.
+- What someone committed there on no branch, or staged, is not written over: the move stops with `Disturbed`, and giving up keeps it. While git itself holds the index, for example during a `git commit`, the answer is `Busy`.
 
 A linked worktree inside the folder is another piece of work. It stays with everything in it, is named in `left_behind`, and its branch travels with the repository. While something arrives it is out of its place for a moment, like everything else that stays.
 
 `layout.rs` is the one place that decides which of the two a repository is, or that it is neither. Both ends ask it before anything changes, so a repository that could not come back does not leave.
 
-Checked by `what_could_not_come_back_does_not_leave`, `cleaning_up_during_the_copy_makes_it_start_again`, `what_changes_in_a_repository_after_the_copy_is_not_lost`, `a_worktree_that_is_added_after_the_copy_keeps_its_repository`, `a_worktree_in_the_folder_stays_with_its_work`, `other_worktrees_can_be_used_at_every_step`, `stashes_that_worktrees_share_are_only_added_to`, `a_branch_someone_changed_meanwhile_hides_no_commit`, `work_on_no_branch_in_a_shared_repository_is_kept`, `a_branch_checked_out_elsewhere_during_the_transfer_is_not_moved` and `a_submodule_goes_there_and_comes_back`.
+Checked by `what_could_not_come_back_does_not_leave`, `cleaning_up_during_the_copy_makes_it_start_again`, `what_changes_in_a_repository_after_the_copy_is_not_lost`, `a_worktree_that_is_added_after_the_copy_keeps_its_repository`, `a_worktree_in_the_folder_stays_with_its_work`, `other_worktrees_can_be_used_at_every_step`, `stashes_that_worktrees_share_are_only_added_to`, `a_branch_someone_changed_meanwhile_hides_no_commit`, `work_on_no_branch_in_a_shared_repository_is_kept`, `work_on_no_branch_done_after_a_crash_is_kept`, `giving_up_leaves_branches_that_other_worktrees_need`, `a_hook_or_a_worktree_made_in_what_arrived_is_kept`, `a_branch_checked_out_elsewhere_during_the_transfer_is_not_moved` and `a_submodule_goes_there_and_comes_back`.
 
 ## What is refused
 
@@ -134,10 +135,10 @@ Before any file changes:
 - names that are not UTF-8, or that the destination's disk cannot tell apart, and more than 250,000 entries;
 - files their owner cannot read, folders their owner cannot open, and rules about what to ignore that cannot be read;
 - partial clones, and plain files that git would take for a repository without a `.git`, since its settings could run a program;
-- repositories kept in a way that could not come back whole: a repository deeper in the folder, or a submodule, that has other worktrees; a submodule of a repository that has some; a submodule that names its repository by a full path or keeps it outside the repository around it; links in `.git`, but in its hooks; and objects borrowed from another repository by a relative path;
+- repositories kept in a way that could not come back whole: a repository deeper in the folder, or a submodule, that has other worktrees (`git worktree prune` forgets deleted ones that are locked); a submodule of a repository that has some; a submodule that names its repository by a full path or keeps it outside the repository around it; links in `.git`, but for its hooks; a worktree or submodule whose repository is not where it says; and objects borrowed from another repository by a relative path;
 - a repository that other worktrees need here, or that holds a submodule that arrives, when it does not come back;
 - a branch, stash or setting that changed on both machines in different ways, or a branch that another worktree has checked out there;
-- a file that arrives where the destination has another one of its own that never travels, or where a worktree in the folder has lost the folder it is in. Move that one away first.
+- a file that arrives where the destination has another one of its own that never travels, or where a worktree or a repository of this machine's own would lose the folder it is in. Move that one away first.
 
 ## Which routes are real today
 
@@ -161,7 +162,7 @@ Before any file changes:
 - A file of a kind that never travels, such as a `.env` or build output, that someone makes in a destination during a transfer is kept with what was there before when it is in the way.
 - A linked worktree shares its branches and stashes with the others. What others changed is left alone when the moved work did not change it too. When it did, the move stops.
 - Both machines need git 2.31 or later.
-- The person's own settings stay in force. If one includes a file of the project (`include.path = ../.gitconfig`), what the other machine wrote in that file is in force too, as it would be after a `git pull`.
+- The person's own settings stay in force. If one includes a file of the project (`include.path = ../.gitconfig`), what the other machine wrote in that file is in force too, as it would be after a `git pull`. The move itself runs no program such a file names.
 - A rebase that is under way can hold commands to run. They travel, and git runs them only when someone continues the rebase.
 
 ## Why not one of the other ways to copy files
@@ -172,5 +173,7 @@ Before any file changes:
 ## Model coverage
 
 The model has two folders and one or two moves one after another, where the second starts at any point after the first was decided. Every request can be lost, repeated or take effect at any later moment. A program can work, stop or die at any time. An editor can save without asking, also in the destination, except while the files are being put in place: what happens then is only tested. So is another project that arrives at a folder whose work came from elsewhere. The saved check has one move, at most two versions of the work, and 366 states. `tla/folder-move-wide.cfg` has two moves and three versions: 14,720 states, run by hand with TLC 1.7.4 because Nessa Docs takes at most 2,000. Eleven controls remove one rule each, and the checker finds the failure for every one.
+
+After a crash the model only goes on; that what was there is put back and looked at again first is checked by `work_done_after_a_crash_is_not_replaced`.
 
 The model does not know files. `random_folders_arrive_whole_or_not_at_all` does: random folders with repositories, merges under way, links, odd names and read-only folders are moved up to three times, while requests and answers are lost, bytes damaged and disk steps fail. Any other error fails the test. What arrived is compared by listing files and asking git, not by the code under test. `MOVE_SEEDS=0..1000` runs a thousand of them.

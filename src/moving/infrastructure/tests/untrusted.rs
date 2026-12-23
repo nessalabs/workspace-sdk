@@ -2,8 +2,8 @@
 //! computer takes back a folder from a box they let agents use.
 use super::lab::*;
 use crate::moving::{
-    Blob, Checkpoint, Entry, IFolder, LeftBehind, MoveError, Refusal, RemoteFolder, Repository,
-    Standing, Why,
+    domain::sha256, Blob, Checkpoint, Entry, IFolder, LeftBehind, MoveError, Refusal, RemoteFolder,
+    Repository, Standing, Why,
 };
 use std::{fs, path::Path, process::Command};
 
@@ -102,6 +102,51 @@ async fn a_repository_that_cannot_be_used_does_not_touch_the_one_that_is_there()
 }
 
 #[tokio::test]
+async fn a_move_runs_no_program_that_a_file_of_the_project_names() {
+    let lab = Lab::new();
+    repository(&lab.a);
+    write(&lab.a, ".gitconfig", "");
+    commit(&lab.a, "first");
+    git(&lab.a, &["config", "include.path", "../.gitconfig"]);
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    let ran = lab.at.path().join("ran");
+    write(&lab.b, "x", "1");
+    git(&lab.b, &["add", "x"]);
+    git(&lab.b, &["stash", "-q"]);
+    // A stash with a signature, and a setting that has it looked at.
+    let stash = git(&lab.b, &["cat-file", "commit", "refs/stash"]);
+    let (head, message) = stash.split_once("\n\n").unwrap();
+    let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----";
+    let file = lab.at.path().join("commit");
+    fs::write(&file, format!("{head}\n{signature}\n\n{message}")).unwrap();
+    let file = file.to_str().unwrap();
+    let signed = git(&lab.b, &["hash-object", "-t", "commit", "-w", file]);
+    git(&lab.b, &["stash", "drop", "-q"]);
+    git(&lab.b, &["stash", "store", "-m", "signed", signed.trim()]);
+    let program = format!("#!/bin/sh\ntouch {}\n", ran.display());
+    write(&lab.b, "program", program);
+    mode(&lab.b, "program", 0o755);
+    let config = "[log]\n\tshowSignature = true\n[gpg]\n\tprogram = ./program\n";
+    write(&lab.b, ".gitconfig", config);
+    lab.carry("two", &lab.b, &lab.a).await.unwrap();
+    assert!(!ran.exists());
+    // It would have run.
+    git(&lab.a, &["stash", "list"]);
+    assert!(ran.exists());
+}
+
+#[tokio::test]
+async fn a_staged_file_of_the_sdk_s_own_folder_is_refused_before_it_leaves() {
+    let lab = Lab::new();
+    repository(&lab.a);
+    write(&lab.a, ".workspace-sdk/note", "1");
+    git(&lab.a, &["add", "-f", ".workspace-sdk/note"]);
+    let answer = lab.carry("one", &lab.a, &lab.b).await;
+    let name = Refusal::Name(".workspace-sdk/note".into());
+    assert_eq!(answer.unwrap_err(), MoveError::Refused(name));
+}
+
+#[tokio::test]
 async fn a_size_that_is_not_so_is_refused() {
     for (size, refused) in [(u64::MAX, true), (1 << 43, false)] {
         let lab = Lab::new();
@@ -166,8 +211,8 @@ async fn nothing_is_taken_through_a_link() {
     assert!(!lab.a.join("a/Documents").exists());
 }
 
-/// Change a name in the index without git noticing.
-fn rename_staged(root: &Path, from: &str, to: &str) {
+/// Change a name in the index `file` without git noticing.
+fn rename_staged(file: &Path, from: &str, to: &str) {
     assert_eq!(from.len(), to.len());
     let script = "
 import sys, hashlib
@@ -178,7 +223,7 @@ data = data.replace(old.encode(), new.encode())
 open(file, 'wb').write(data + hashlib.sha1(data).digest())";
     let done = Command::new("python3")
         .args(["-I", "-c", script])
-        .arg(root.join(".git/index"))
+        .arg(file)
         .args([from, to])
         .status()
         .unwrap();
@@ -198,8 +243,17 @@ async fn what_is_staged_names_nothing_outside() {
         write(&lab.b, from, "bad");
         git(&lab.b, &["add", from]);
         fs::remove_dir_all(lab.b.join(from.split('/').next().unwrap())).unwrap();
-        rename_staged(&lab.b, from, to);
-        let error = carried(&lab, |_| {}).await.unwrap_err();
+        // Its own machine refuses it already, unless that one is not honest.
+        let kept = lab.b.join(".workspace-sdk/move/moves/move-bad/git");
+        let pretend = move |c: &mut Checkpoint| {
+            let blob = &mut c.repositories[0].index.as_mut().unwrap().file;
+            let file = kept.join("changed");
+            fs::copy(kept.join(&blob.sha256), &file).unwrap();
+            rename_staged(&file, from, to);
+            blob.sha256 = sha256(&fs::read(&file).unwrap());
+            fs::rename(&file, kept.join(&blob.sha256)).unwrap();
+        };
+        let error = carried(&lab, pretend).await.unwrap_err();
         assert!(matches!(error, MoveError::InvalidInput(_)), "{to}: {error}");
         assert!(listing(&lab.a).is_empty());
     }
