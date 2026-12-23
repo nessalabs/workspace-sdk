@@ -3,8 +3,8 @@
 use super::{
     control::{Control, CONTROL},
     disk::{digest_file, open_file, present},
-    git::{kept_bytes, Git, OwnWork, RepositoryPlan, Stashes},
-    layout::{all_come_back, holds_repository, own_git_stays, stamp, Copied},
+    git::{kept_bytes, Git, OwnWork, RepositoryPlan, Stashes, Way},
+    layout::{all_come_back, can_stay, holds_repository, own_git_stays, stamp, Copied},
     walk::{difference, has_strays, joined, Compare},
 };
 use crate::{
@@ -57,6 +57,9 @@ impl Plan {
     ) -> Result<Self> {
         let there = before.repository_paths();
         all_come_back(root, git_stays, &there, &incoming.repository_paths())?;
+        if let Some(arriving) = incoming.repository("").filter(|_| git_stays) {
+            can_stay("the arriving", &arriving.refs)?;
+        }
         let mut repositories = BTreeMap::new();
         for wanted in &incoming.repositories {
             let Some(there) = before.repository(&wanted.path) else {
@@ -408,7 +411,7 @@ impl Arrival<'_> {
         }
         self.git.join_cuts(at, &cut, disk)?;
         self.git.complete(at, wanted, &kept)?;
-        self.git.change_refs(at, &changes.refs, false, disk)?;
+        self.git.change_refs(at, &changes.refs, Way::There, disk)?;
         self.git.change_settings(at, &changes.settings, disk)?;
         if let Some(stashes) = &changes.stashes {
             self.git.change_stashes(at, stashes, disk)?;
@@ -439,7 +442,7 @@ impl Arrival<'_> {
                         let disk = &self.control.disk;
                         not_elsewhere(self.git, self.root, wanted, changes)?;
                         self.git
-                            .change_refs(self.root, &changes.refs, false, disk)?;
+                            .change_refs(self.root, &changes.refs, Way::There, disk)?;
                         self.git.add_stashes(self.root, &wanted.stashes, disk)?;
                     }
                 }
@@ -546,7 +549,9 @@ impl Arrival<'_> {
                 Phase::Refs => {
                     if let Some((_, changes)) = self.plan.staying() {
                         let disk = &self.control.disk;
-                        self.git.change_refs(self.root, &changes.refs, true, disk)?;
+                        let before = self.plan.before.repository("");
+                        let back = Way::Back(before.map(|own| &own.head));
+                        self.git.change_refs(self.root, &changes.refs, back, disk)?;
                     }
                 }
             }

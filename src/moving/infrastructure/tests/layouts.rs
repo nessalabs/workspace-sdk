@@ -1,7 +1,10 @@
 //! How a repository can be kept on the disk, what is refused of it, and what
 //! happens to one that someone uses meanwhile.
 use super::lab::*;
-use crate::moving::{infrastructure::disk::Fault, IFolder, MoveError, Refusal, Why};
+use crate::moving::{
+    infrastructure::{disk::Fault, layout::holds_repository},
+    IFolder, MoveError, Refusal, Why,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -53,7 +56,17 @@ fn during(name: &'static str, n: u64, act: impl Fn() + Send + Sync + 'static) ->
 #[tokio::test]
 async fn what_could_not_come_back_does_not_leave() {
     type Make = fn(&Lab);
-    let layouts: [(&str, Make); 10] = [
+    let layouts: [(&str, Make); 11] = [
+        (
+            ".: the refs/heads/old only stands for refs/heads/main, and worktrees share the repository, \
+             or it is kept elsewhere. Check out refs/heads/main wherever refs/heads/old is, then \
+             remove the name with `git symbolic-ref -d refs/heads/old`",
+            |lab| {
+                first(&lab.a);
+                worktree(lab, &lab.a);
+                git(&lab.a, &["symbolic-ref", "refs/heads/old", "refs/heads/main"]);
+            },
+        ),
         ("sub: it borrows objects by a relative path", |lab| {
             submodule(lab, &lab.a, "sub");
             let relative = "../../../../../library/.git/objects\n";
@@ -416,6 +429,153 @@ async fn giving_up_leaves_the_branch_this_folder_was_switched_to() {
     let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
     assert!(matches!(answer, Err(MoveError::Disk(_))), "{answer:?}");
     git(&lab.a, &["checkout", "-q", "-f", "fresh"]);
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    let on = git(&lab.a, &["log", "-1", "--format=%s"]);
+    assert_eq!(on.trim(), "from the box");
+    assert_eq!(open(&lab.a).kept().await.unwrap(), [key("two")]);
+}
+
+#[tokio::test]
+async fn a_branch_without_commits_is_one_again_when_a_move_is_undone() {
+    // Fails once at each step of the way back, then is given up or goes on.
+    for (step, given_up) in (1..6).flat_map(|step| [(step, true), (step, false)]) {
+        let lab = Lab::new();
+        first(&lab.a);
+        worktree(&lab, &lab.a);
+        git(&lab.a, &["checkout", "-q", "--orphan", "fresh"]);
+        let refs = git(&lab.a, &["for-each-ref"]);
+        let status = git(&lab.a, &["status", "--short"]);
+        lab.carry("one", &lab.a, &lab.b).await.unwrap();
+        commit(&lab.b, "from the box");
+        let flushes = AtomicU64::new(0);
+        let crash: Fault = Arc::new(move |name| {
+            if name == "flush" && flushes.fetch_add(1, Ordering::SeqCst) == step {
+                return Err(io::Error::other("a crash"));
+            }
+            Ok(())
+        });
+        let to = open_with(&lab.a, Some(crash));
+        let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
+        assert!(matches!(answer, Err(MoveError::Disk(_))), "{answer:?}");
+        let mut next = "two";
+        if given_up {
+            lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+            assert_eq!(git(&lab.a, &["for-each-ref"]), refs);
+            assert_eq!(git(&lab.a, &["status", "--short"]), status);
+            assert_eq!(open(&lab.a).kept().await.unwrap(), []);
+            next = "three";
+        }
+        lab.carry(next, &lab.b, &lab.a).await.unwrap();
+        let on = git(&lab.a, &["log", "-1", "--format=%s"]);
+        assert_eq!(on.trim(), "from the box");
+    }
+}
+
+/// The branch that is checked out gets another name, and its old name stands
+/// for the new one.
+fn rename_and_keep_the_name(at: &Path) {
+    let on = git(at, &["symbolic-ref", "HEAD"]);
+    git(at, &["branch", "-m", "trunk"]);
+    git(at, &["symbolic-ref", on.trim(), "refs/heads/trunk"]);
+}
+
+#[tokio::test]
+async fn a_second_name_for_a_branch_does_not_arrive_where_worktrees_share_branches() {
+    let lab = Lab::new();
+    first(&lab.a);
+    worktree(&lab, &lab.a);
+    let refs = git(&lab.a, &["for-each-ref"]);
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    commit(&lab.b, "from the box");
+    rename_and_keep_the_name(&lab.b);
+    let why = refusal(lab.carry("two", &lab.b, &lab.a).await);
+    assert!(why.contains("the arriving refs/heads/main"), "{why}");
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    assert_eq!(git(&lab.a, &["for-each-ref"]), refs);
+    git(&lab.b, &["symbolic-ref", "-d", "refs/heads/main"]);
+    lab.carry("three", &lab.b, &lab.a).await.unwrap();
+    let on = git(&lab.a, &["log", "-1", "--format=%s %D"]);
+    assert_eq!(on.trim(), "from the box HEAD -> trunk");
+}
+
+#[tokio::test]
+async fn a_second_name_for_a_branch_goes_there_and_comes_back_without_worktrees() {
+    for step in 1..6 {
+        let lab = Lab::new();
+        first(&lab.a);
+        let refs = git(&lab.a, &["for-each-ref"]);
+        lab.carry("one", &lab.a, &lab.b).await.unwrap();
+        commit(&lab.b, "from the box");
+        rename_and_keep_the_name(&lab.b);
+        let flushes = AtomicU64::new(0);
+        let crash: Fault = Arc::new(move |name| {
+            if name == "flush" && flushes.fetch_add(1, Ordering::SeqCst) == step {
+                return Err(io::Error::other("a crash"));
+            }
+            Ok(())
+        });
+        let to = open_with(&lab.a, Some(crash));
+        let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
+        assert!(matches!(answer, Err(MoveError::Disk(_))), "{answer:?}");
+        lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+        assert_eq!(git(&lab.a, &["for-each-ref"]), refs);
+        lab.carry("three", &lab.b, &lab.a).await.unwrap();
+        let now = |at: &Path| git(at, &["for-each-ref", "refs/heads"]);
+        assert_eq!(now(&lab.a), now(&lab.b));
+        assert_eq!(git(&lab.a, &["status", "--short"]), "");
+    }
+}
+
+#[tokio::test]
+async fn what_the_refusal_of_a_second_name_says_helps() {
+    let lab = Lab::new();
+    first(&lab.a);
+    worktree(&lab, &lab.a);
+    git(
+        &lab.a,
+        &["symbolic-ref", "refs/heads/old", "refs/heads/main"],
+    );
+    git(&lab.a, &["checkout", "-q", "old"]);
+    refusal(lab.carry("one", &lab.a, &lab.b).await);
+    lab.give_up("one", &lab.a, &lab.b).await.unwrap();
+    git(&lab.a, &["checkout", "-q", "main"]);
+    git(&lab.a, &["symbolic-ref", "-d", "refs/heads/old"]);
+    lab.carry("two", &lab.a, &lab.b).await.unwrap();
+    git(&lab.b, &["rev-parse", "--verify", "HEAD"]);
+}
+
+#[test]
+fn a_repository_is_found_as_a_disk_that_ignores_case_would() {
+    let lab = Lab::new();
+    write(&lab.a, "cache/.gitignore", "");
+    assert!(!holds_repository(&lab.a).unwrap());
+    write(&lab.a, "cache/tool/.GIT/HEAD", "");
+    assert!(holds_repository(&lab.a).unwrap());
+}
+
+#[tokio::test]
+async fn giving_up_leaves_the_branch_a_new_name_leads_to() {
+    let lab = Lab::new();
+    first(&lab.a);
+    worktree(&lab, &lab.a);
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    git(&lab.b, &["checkout", "-q", "-b", "trunk"]);
+    commit(&lab.b, "from the box");
+    let flushes = AtomicU64::new(0);
+    let crash: Fault = Arc::new(move |step| {
+        if step == "flush" && flushes.fetch_add(1, Ordering::SeqCst) >= 3 {
+            return Err(io::Error::other("a crash"));
+        }
+        Ok(())
+    });
+    let to = open_with(&lab.a, Some(crash));
+    let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
+    answer.unwrap_err();
+    git(
+        &lab.a,
+        &["symbolic-ref", "refs/heads/mine", "refs/heads/trunk"],
+    );
+    git(&lab.a, &["checkout", "-q", "-f", "mine"]);
     lab.give_up("two", &lab.b, &lab.a).await.unwrap();
     let on = git(&lab.a, &["log", "-1", "--format=%s"]);
     assert_eq!(on.trim(), "from the box");

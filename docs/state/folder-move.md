@@ -2,7 +2,7 @@
 id: "folder-move"
 title: "Move the files of a piece of work"
 kind: "statechart"
-sourceRevision: "c6316a77b78810ab6a7be7bd442d706724a3b764"
+sourceRevision: "5c78e739a12010b4a369b20cda0bff5a75c91f48"
 status: "implemented"
 summary: "A project's folder is held on both machines, copied, compared, and
   then opened on one of them. Nothing is lost or mixed when a step fails."
@@ -18,9 +18,9 @@ sources:
 diagramLinks: { Decided: "machine-move" }
 model: { "spec": "tla/folder-move.tla", "config": "tla/folder-move.cfg" }
 modelCheck:
-  sourceRevision: "c6316a77b78810ab6a7be7bd442d706724a3b764"
+  sourceRevision: "5c78e739a12010b4a369b20cda0bff5a75c91f48"
   checker: tlc-1.7.4
-  date: 2026-12-23T14:01:42.886Z
+  date: 2026-12-23T15:40:06.299Z
   config: tla/folder-move.cfg
   modelDigest: a1da42d26c9ab64879b7eff8b6edeba96a730bdab27ea90838d207c4e4f5a3a9
   states: 366
@@ -126,7 +126,7 @@ A linked worktree inside the folder is another piece of work. It stays with ever
 
 `layout.rs` is the one place that decides which of the two a repository is, or that it is neither. Both ends ask it before anything changes, so a repository that could not come back does not leave.
 
-Checked by `what_could_not_come_back_does_not_leave`, `cleaning_up_during_the_copy_makes_it_start_again`, `what_changes_in_a_repository_after_the_copy_is_not_lost`, `a_worktree_that_is_added_after_the_copy_keeps_its_repository`, `a_worktree_in_the_folder_stays_with_its_work`, `other_worktrees_can_be_used_at_every_step`, `stashes_that_worktrees_share_are_only_added_to`, `a_branch_someone_changed_meanwhile_hides_no_commit`, `work_on_no_branch_in_a_shared_repository_is_kept`, `work_on_no_branch_done_after_a_crash_is_kept`, `giving_up_leaves_branches_that_other_worktrees_need`, `a_hook_or_a_worktree_made_in_what_arrived_is_kept`, `a_branch_checked_out_elsewhere_during_the_transfer_is_not_moved` and `a_submodule_goes_there_and_comes_back`.
+Checked by `what_could_not_come_back_does_not_leave`, `cleaning_up_during_the_copy_makes_it_start_again`, `what_changes_in_a_repository_after_the_copy_is_not_lost`, `a_worktree_that_is_added_after_the_copy_keeps_its_repository`, `a_worktree_in_the_folder_stays_with_its_work`, `other_worktrees_can_be_used_at_every_step`, `stashes_that_worktrees_share_are_only_added_to`, `a_branch_someone_changed_meanwhile_hides_no_commit`, `work_on_no_branch_in_a_shared_repository_is_kept`, `work_on_no_branch_done_after_a_crash_is_kept`, `giving_up_leaves_branches_that_other_worktrees_need`, `a_hook_or_a_worktree_made_in_what_arrived_is_kept`, `a_branch_checked_out_elsewhere_during_the_transfer_is_not_moved`, `a_submodule_goes_there_and_comes_back`, `a_branch_without_commits_is_one_again_when_a_move_is_undone` and `a_second_name_for_a_branch_does_not_arrive_where_worktrees_share_branches`.
 
 ## What is refused
 
@@ -136,6 +136,7 @@ Before any file changes:
 - files their owner cannot read, folders their owner cannot open, and rules about what to ignore that cannot be read;
 - partial clones, and plain files that git would take for a repository without a `.git`, since its settings could run a program;
 - repositories kept in a way that could not come back whole: a repository deeper in the folder, or a submodule, that has other worktrees (a deleted one that was locked still counts until `git worktree unlock` and `git worktree prune`); a submodule of a repository that has some; a submodule that names its repository by a full path or keeps it outside the repository around it; links in `.git`, but for its hooks; a worktree or submodule whose repository is not where it says; and objects borrowed from another repository by a relative path;
+- a branch that only stands for another one (`git symbolic-ref refs/heads/old refs/heads/new`), in a repository that is shared with other worktrees or kept outside the folder, or on its way to one. Check out the other branch wherever the name is checked out, and then remove it with `git symbolic-ref -d`. A name for a branch that does not exist is not seen, and a destination that is not shared itself is not asked, so its own names are found only on the way back;
 - a repository that other worktrees need here, or that holds a submodule that arrives, when it does not come back;
 - a branch, stash or setting that changed on both machines in different ways, or a branch that another worktree has checked out there. One whose folder is gone counts until `git worktree prune`, since it may only have been renamed;
 - a file that arrives where the destination has another one of its own that never travels, or where a worktree or a repository of this machine's own would lose the folder it is in. Move that one away first.

@@ -25,6 +25,15 @@ type Result<T> = std::result::Result<T, MoveError>;
 pub(crate) type Stashes = Vec<(String, String)>;
 pub(crate) type Settings = BTreeMap<String, Vec<String>>;
 
+/// Which way refs change.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Way<'a> {
+    /// To what arrives.
+    There,
+    /// To what they were, when this was checked out.
+    Back(Option<&'a Head>),
+}
+
 #[derive(Clone)]
 pub(crate) struct Git {
     program: OsString,
@@ -379,7 +388,8 @@ impl Git {
         let commit = self.run(at, &["rev-parse", "--verify", "HEAD"], b"")?;
         Ok(Head::Commit(text(commit)?.trim().to_owned()))
     }
-    fn refs(&self, at: &Path) -> Result<BTreeMap<String, String>> {
+    /// The value of each ref, or `ref: ` and the one it stands for.
+    pub fn refs(&self, at: &Path) -> Result<BTreeMap<String, String>> {
         let listed = self.lines(
             at,
             &[
@@ -603,25 +613,26 @@ impl Git {
         Ok(())
     }
 
-    /// Bring refs from what they are to what `changes` says, or back.
+    /// Bring refs from what they are to what `changes` says, or back. A new
+    /// branch that someone switched this folder to meanwhile stays.
     pub fn change_refs(
         &self,
         at: &Path,
         changes: &BTreeMap<String, Change<String>>,
-        back: bool,
+        way: Way<'_>,
         disk: &Disk,
     ) -> Result<()> {
         let now = self.refs(at)?;
+        let back = way != Way::There;
         let mut needed = BTreeSet::new();
-        if back {
+        if let Way::Back(before) = way {
             needed = self.checked_out_elsewhere(at)?;
-            // Someone may have switched this folder to a branch that would go.
-            if let Head::Branch(own) = self.head(at)? {
-                if changes
-                    .get(&own)
-                    .is_some_and(|change| change.from.is_none())
-                {
-                    needed.insert(own);
+            // It may have been on a branch that had no commit yet.
+            let own = self.head(at)?;
+            if before != Some(&own) {
+                if let Head::Branch(own) = own {
+                    let new = changes.get(&own).is_some_and(|c| c.from.is_none());
+                    needed.extend(new.then_some(own));
                 }
             }
         }

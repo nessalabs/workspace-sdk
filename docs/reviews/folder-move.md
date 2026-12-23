@@ -12,15 +12,20 @@ An independent code-quality reviewer (Q) and a separate adversarial reviewer (A)
 | --- | --- | --- | --- | --- | --- |
 | 1 | `e8de2e5` | not counted | not counted | Neither accepted | What the disk and git can do was assumed instead of asked: crashes between two steps, rules from the other machine, files only staged |
 | 2 | `3bf2c41` | 8 | 9 | Neither accepted | The repository that was there was changed where it is, so undoing it could go wrong in many ways |
+| 9 | `075e037`, all fixes since the merge | 0 | 1 | One fresh reviewer: nothing is lost or stuck; wrong advice in a text. Corrected, and not read again | The advice forgot that the name may be checked out |
 | 3 | `d54ad04` | 5 | 9 | A did not accept; Q accepted with two fixes | Each unusual way of keeping a repository was handled where it was met, and some were not |
 | 4 | `a292787` | 4 | 8 | The new structure held; A and Q accepted once the findings were fixed | Repositories that other worktrees share: undoing asked fewer questions than doing |
 | 5 | `b640405` | 0 | 4 | A and Q accepted once the findings were fixed | Which branches stay was decided twice when undoing, and one name stood for two ways of comparing |
+| 6 | `0a9d5d8`, only the fixes of round 5, after they were merged | 0 | 1 | One fresh reviewer: needs a fix | Whether someone had switched the folder to another branch was guessed from how it is now, instead of compared with what was written down before |
+| 7 | `8a4e256`, only the fix of round 6 | 0 | 1 | One fresh reviewer: needs a fix | git was asked which branch is checked out, and answered with the branch that one stands for. The move itself can change that |
+| 8 | `6369354`, only the fix of round 7 | 1 | 2 | One fresh reviewer: needs a fix | The same again elsewhere: a branch that only stands for another one means two things. The code was changed so that there is none where it matters |
 
 Each time the shared cause was changed instead of its cases:
 
 - After round 1, every step is saved before it starts and has one that undoes it, and nothing that arrives is asked when a move is given up.
 - After round 2, a repository is prepared as a copy beside the old one, and the two change places by renaming.
 - After round 3, `layout.rs` alone decides whether a repository is copied, stays where it is, or cannot move at all. Both ends ask it before anything changes. A copy is compared with its original.
+- After round 8, a branch that only stands for another one is such a layout too. Three rounds had each found one more place that read it differently.
 
 ## Findings that changed the design
 
@@ -37,6 +42,8 @@ Each time the shared cause was changed instead of its cases:
 | After a crash, the move went on over work done since | Fixed: what was there is put back and looked at again |
 | In a repository that stays where it is, staged files and commits on no branch were written over after a crash, or while git held a lock | Fixed: one question is asked before every such write, and "it cannot be told" counts as someone's work |
 | Giving up took a branch away from another worktree or from the folder itself, or failed for ever because of a new one | Fixed: such a branch is left alone, and what it was is kept |
+| After a move was given up, a folder that was on a branch without commits refused every later move | Fixed: compared with what was checked out before. The test fails at five steps, then gives up or goes on |
+| In a repository that stays where it is, a branch that only stands for another one led to wrong answers about what is checked out, in three places | Such a repository is refused before anything changes, by `layout.rs` like every other layout. Repositories that are swapped whole keep such names |
 | A worktree that had been renamed counted as deleted, and its branch moved under it | Fixed: refused until `git worktree prune` |
 | New branches at the source were not seen when its repository is kept outside the folder | Fixed: only other worktrees are a reason not to look |
 | Hooks and commits made in a repository that had just arrived were deleted by giving up | Fixed: everything in its `.git` is compared, not only what travels |
@@ -59,6 +66,8 @@ All on Linux with git 2.43 and Rust 1.97, debug builds, without network. The ver
 | Every command of `scripts/quality-gate.sh`, one by one | Passed, except `terminal_path_search_skips_a_non_executable_shadow_before_a_valid_program`, which fails as root, because root passes over file permissions. It passes as root without that right (`setpriv --bounding-set=-dac_override,-dac_read_search`). It is not part of this change |
 
 Tests that call `ssh` need its client installed.
+
+After the fixes of rounds 6 to 9, on the version that the state page names now: 120 tests under `moving::` as a user without special rights and the one on a small disk; seeds 6000 to 6500 on the version of round 9 and 7000 to 7100 on this one; the library's tests with all features; the test that kills the processes at both ends; `clippy` for three feature sets; the documentation build; and the model. Removing each new check made a test fail.
 
 ## Limits
 
