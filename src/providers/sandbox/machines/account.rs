@@ -105,7 +105,7 @@ impl Created {
 /// should stop and delete through [`crate::Machines`] or
 /// [`crate::OwnedWorkspace`].
 ///
-/// Every call but [`Self::create`]'s own request answers
+/// Every call, but [`Self::create`] once it asked for the VM, answers
 /// [`MachineFailure::Unauthorized`] when Boat refuses the credential and
 /// [`MachineFailure::Funds`] when the account's plan, limits or balance do not
 /// allow it. [`MachineFailure::Provider`] is every other failure of Boat, and
