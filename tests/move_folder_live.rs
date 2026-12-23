@@ -172,11 +172,12 @@ async fn there_and_back(remote: Remote, restart: Option<String>) {
         assert_eq!(remote.look().await, before);
     }
 
-    let work = "echo box > from-box; echo agreed > both; git add both from-box; \
-                git -c user.name=B -c user.email=b@example.invalid commit -q -m merged; \
-                echo more >> src/f3; rm src/f4";
+    let work = "echo box > from-box && echo agreed > both && git add both from-box && \
+                git -c user.name=B -c user.email=b@example.invalid -c commit.gpgsign=false \
+                commit -q -m merged && echo more >> src/f3 && rm src/f4";
     remote.ask(work).await;
     let after = remote.look().await;
+    assert!(!after.contains("UU both"), "the commit there: {after}");
     let (_line, there) = remote.serve().await;
     let there = there.unwrap();
     let started = Instant::now();
@@ -184,7 +185,6 @@ async fn there_and_back(remote: Remote, restart: Option<String>) {
     println!("back, a few files changed: {:?}", started.elapsed());
     assert_eq!(here(&project, LOOK).await, after);
     assert_eq!(fs::read(project.join("big")).unwrap(), big);
-    assert!(project.join(".env").exists());
     drop(there);
 
     // The line is cut again and again. One move goes on, the other is given up.
@@ -229,6 +229,8 @@ async fn there_and_back(remote: Remote, restart: Option<String>) {
             "{name}: {decision:?} after {cuts} cuts, {:?}",
             started.elapsed()
         );
+        assert!(cuts > 0, "the line was never cut");
+        assert_eq!(decision == Decision::Returned, give_up, "{name}");
         assert_eq!(here(&project, LOOK).await, source_now);
         if decision == Decision::Moved {
             assert_eq!(remote.look().await, source_now);
@@ -243,6 +245,10 @@ async fn there_and_back(remote: Remote, restart: Option<String>) {
             assert_eq!(remote.look().await, destination);
         }
         drop(local.work().unwrap());
+        assert_eq!(
+            fs::read(project.join(".env")).unwrap(),
+            b"TOKEN=not-a-real-one"
+        );
     }
 }
 

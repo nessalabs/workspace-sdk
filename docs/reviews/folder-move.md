@@ -87,9 +87,11 @@ On 2026-12-23 `tests/move_folder_live.rs` ran three times between a Mac (git 2.5
 | There, with the line cut 5 or 6 times | 22 to 25 s |
 | Cut once, then given up | about 5 s |
 
-Both sides were compared after every step and were what they should be. In one run the box was stopped for more than ten minutes and came back on another host; the project was still complete there. In another run it came back on the same live machine, which proves nothing about a restart. One more run was ended by the script that restarts the box, because it saw the same machine again; the move was not at fault.
+After every step both sides were compared: file contents, links, what may be run, branches, tags, the stash, staged changes and the merge. They were what they should be. Not compared: empty folders, other permissions and git settings. In one run the box was stopped for more than ten minutes and came back on another host; the project was still complete there. In another run it came back on the same live machine, which proves nothing about a restart. One more run was ended by the script that restarts the box, because it saw the same machine again; the move was not at fault.
 
 The box ran for about 9 minutes and was deleted afterwards. The connection was the `boat ssh` command, not this SDK's own SSH adapter. No agent was working in the folder.
+
+The move that was given up was cut so early that the box had probably changed nothing yet. Putting back what was there is shown by the tests on one machine, not by this trial. The checks that the commit in the box succeeded, and that `.env` kept its contents here, were added after these runs.
 
 What to know before repeating it:
 
