@@ -816,8 +816,8 @@ impl IContractCloud for StandInCloud {
         self.replace_template(&id);
         id
     }
-    fn unknown_template(&self) -> String {
-        "stand-in@none".into()
+    fn unknown_template(&self) -> Option<String> {
+        Some("stand-in@none".into())
     }
     fn given(&self, id: &str) -> Option<Given> {
         self.account().machine(id).map(|m| m.given.clone())

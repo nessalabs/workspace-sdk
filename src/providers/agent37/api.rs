@@ -1,11 +1,10 @@
 //! Agent37's Sandbox API (`https://api.agent37.com/v1`): the few calls the
 //! machines and the target make, each answer read strictly and bounded.
 use super::{config::Agent37Config, failure::Agent37Failure};
+use crate::providers::bounded_http;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 
-/// The most of one answer that is read.
-const MAX_ANSWER: usize = 4 * 1024 * 1024;
 /// An `exec` is answered only once its command ends; a supervisor request
 /// is short, so this bounds a machine that never answers.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(180);
@@ -178,14 +177,8 @@ impl std::fmt::Debug for Api {
 }
 impl Api {
     pub fn new(config: Agent37Config) -> Result<Self, Agent37Failure> {
-        // Nothing else installs one for a library caller.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| Agent37Failure::Provider)?;
+        let http =
+            bounded_http::client(Duration::from_secs(60)).map_err(|_| Agent37Failure::Provider)?;
         Ok(Self { http, config })
     }
     pub fn config(&self) -> &Agent37Config {
@@ -202,15 +195,9 @@ impl Api {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, Refusal> {
-        let mut response = request.send().await.map_err(|_| Refusal::Unknown)?;
-        let status = response.status();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Refusal::Unknown)? {
-            if body.len() + chunk.len() > MAX_ANSWER {
-                return Err(Refusal::Unknown);
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let (status, body) = bounded_http::answer(request)
+            .await
+            .ok_or(Refusal::Unknown)?;
         if status.is_success() {
             return serde_json::from_slice(&body).map_err(|_| Refusal::Unknown);
         }

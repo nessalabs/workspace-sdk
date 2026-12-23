@@ -4,7 +4,7 @@ use super::{Step, Trouble};
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -15,14 +15,46 @@ use std::{
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 
+/// How one service is spoken to.
+#[derive(Clone, Copy)]
+pub(crate) struct Wire {
+    /// The kind of a request, from its method, address and body.
+    pub step: fn(&Method, &Uri, &[u8]) -> Option<Step>,
+    /// How it refuses a credential.
+    pub refused: fn() -> Response,
+    /// How it refuses a malformed request.
+    pub rejected: fn() -> Response,
+}
+impl Default for Wire {
+    fn default() -> Self {
+        Self {
+            step,
+            refused: || problem(StatusCode::UNAUTHORIZED, "unauthorized"),
+            rejected: || problem(StatusCode::BAD_REQUEST, "invalid_request"),
+        }
+    }
+}
+fn problem(status: StatusCode, code: &str) -> Response {
+    let body = serde_json::json!({"error": {"code": code, "message": "no"}});
+    (status, Json(body)).into_response()
+}
+
 /// What goes wrong next, and what is still on its way.
 #[derive(Default)]
 pub(crate) struct HttpTrouble {
+    wire: Wire,
     waiting: Mutex<VecDeque<(Step, Trouble)>>,
     late: Mutex<Vec<(oneshot::Sender<()>, JoinHandle<()>)>>,
     asked: Mutex<usize>,
 }
 impl HttpTrouble {
+    #[cfg(feature = "ec2")]
+    pub fn on(wire: Wire) -> Self {
+        Self {
+            wire,
+            ..Self::default()
+        }
+    }
     pub fn next(&self, step: Step, trouble: Trouble) {
         self.waiting.lock().unwrap().push_back((step, trouble));
     }
@@ -45,12 +77,13 @@ impl HttpTrouble {
     }
 }
 
-/// The kind of request, read the same way for Agent37's `instances` and
-/// Boat's `sandboxes`.
-fn step(method: &Method, path: &str) -> Option<Step> {
-    let mut rest = path
+/// The kind of request, read the same way for Agent37's `instances`, Boat's
+/// `sandboxes` and Fly's `machines`.
+fn step(method: &Method, uri: &Uri, _: &[u8]) -> Option<Step> {
+    let mut rest = uri
+        .path()
         .split('/')
-        .skip_while(|part| !matches!(*part, "instances" | "sandboxes"))
+        .skip_while(|part| !matches!(*part, "instances" | "sandboxes" | "machines"))
         .skip(1);
     match (method.as_str(), rest.next(), rest.next()) {
         ("POST", None, _) => Some(Step::Create),
@@ -70,9 +103,11 @@ pub(crate) async fn layer(
     next: Next,
 ) -> Response {
     let lost = || (StatusCode::BAD_GATEWAY, "upstream gone").into_response();
-    let in_scope =
-        request.uri().path().contains("instances") || request.uri().path().contains("sandboxes");
-    let found = step(request.method(), request.uri().path()).filter(|_| in_scope);
+    // Read whole before anything is answered: the caller hangs up then.
+    let (head, body) = request.into_parts();
+    let body = to_bytes(body, 1024 * 1024).await.unwrap();
+    let found = (trouble.wire.step)(&head.method, &head.uri, &body);
+    let request = Request::from_parts(head, Body::from(body));
     match trouble.take(found) {
         None | Some(Trouble::Nothing) => next.run(request).await,
         Some(Trouble::Slow(by)) => {
@@ -80,16 +115,8 @@ pub(crate) async fn layer(
             next.run(request).await
         }
         Some(Trouble::Offline) => lost(),
-        Some(Trouble::Refuse) => (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": {"code": "unauthorized", "message": "no"}})),
-        )
-            .into_response(),
-        Some(Trouble::Reject) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": {"code": "invalid_request", "message": "no"}})),
-        )
-            .into_response(),
+        Some(Trouble::Refuse) => (trouble.wire.refused)(),
+        Some(Trouble::Reject) => (trouble.wire.rejected)(),
         Some(Trouble::AnswerBadly) => {
             next.run(request).await;
             (StatusCode::OK, "{").into_response()
@@ -99,13 +126,10 @@ pub(crate) async fn layer(
             lost()
         }
         Some(Trouble::Late) => {
-            // Read whole before answering: the caller hangs up then.
-            let (head, body) = request.into_parts();
-            let body = to_bytes(body, 1024 * 1024).await.unwrap();
             let (go, arrive) = oneshot::channel();
             let arriving = tokio::spawn(async move {
                 if arrive.await.is_ok() {
-                    next.run(Request::from_parts(head, Body::from(body))).await;
+                    next.run(request).await;
                 }
             });
             trouble.late.lock().unwrap().push((go, arriving));

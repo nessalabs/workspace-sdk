@@ -481,7 +481,8 @@ async fn wait_for_start(boat: &Boat, vm: &str, deadline: Instant) -> Result<(), 
     })?
 }
 
-async fn info(boat: &Boat, vm: &str) -> Result<Value, MachineFailure> {
+/// `vm`'s info receipt, as Boat sent it.
+pub(super) async fn info(boat: &Boat, vm: &str) -> Result<Value, MachineFailure> {
     let response = boat
         .request(reqwest::Method::GET, &format!("sandboxes/{vm}"))
         .send()

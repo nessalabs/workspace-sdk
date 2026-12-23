@@ -8,7 +8,8 @@
 //! [`IMachineEvents`] sink, so it can keep its own audit.
 //!
 //! [`BoatCloud`] offers them to [`crate::providers::CloudMachines`] as one of
-//! a caller's clouds.
+//! a caller's clouds, and does the same for the VMs of an organization, a
+//! [`BoatTeam`], which are made and judged by other rules.
 //!
 //! ```text
 //! create:  environment ─► POST /sandboxes (key) ─► wait for start ─► check
@@ -21,7 +22,9 @@ mod cloud;
 mod diagnostics;
 mod environment;
 mod events;
+mod person;
 mod spec;
+mod team;
 
 pub use account::{BoatMachines, Created, Disposition, PublicAddress};
 pub use cloud::BoatCloud;
@@ -33,3 +36,4 @@ pub use events::{IMachineEvents, MachineEvent, StopCause};
 pub use spec::{
     Budget, MachineFailure, MachineSpec, MAX_BUDGET, MAX_VARIABLES, MAX_VARIABLE_VALUE,
 };
+pub use team::BoatTeam;

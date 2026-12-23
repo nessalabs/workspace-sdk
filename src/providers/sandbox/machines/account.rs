@@ -14,8 +14,9 @@ use sandbox_client::{
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-/// The only billing scope the admission checks accept: a VM in any other
-/// scope has a team and shared access, so its receipt is always refused.
+/// The billing scope of a person's own VMs, and the only one the admission
+/// checks accept: a VM in any other scope has a team and shared access, so its
+/// receipt is always refused.
 const PERSONAL: &str = "personal";
 
 /// VMs read per page, and the most pages: 20,000 VMs.
@@ -120,18 +121,33 @@ impl Boat {
         let _ =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.events.record(event)));
     }
-    /// A request to Boat's `path` with the account's credential, in the
-    /// personal scope.
+    /// A request to Boat's `path` with the account's credential, in its
+    /// scope.
     pub(super) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let config = self.api.config();
-        self.http
+        let request = self
+            .http
             .request(
                 method,
                 format!("{}/{path}", config.base_path.trim_end_matches('/')),
             )
-            .bearer_auth(&config.access_token)
-            .header("X-Boat-Org", PERSONAL)
+            .bearer_auth(&config.access_token);
+        match &config.org {
+            Some(org) => request.header("X-Boat-Org", org),
+            None => request,
+        }
     }
+}
+
+/// A client for raw receipts, with `api`'s timeouts.
+fn raw_client(api: &Api) -> Result<reqwest::Client, MachineFailure> {
+    let config = api.config();
+    reqwest::Client::builder()
+        .connect_timeout(config.connect_timeout)
+        .timeout(config.request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| MachineFailure::Provider)
 }
 
 impl BoatMachines {
@@ -147,12 +163,12 @@ impl BoatMachines {
     /// [`BoatMachines::stop`]; creation and readiness are also bounded by
     /// the [`Budget`].
     pub fn new(api: Api, http: reqwest::Client, events: Arc<dyn IMachineEvents>) -> Self {
+        Self::scoped(api.with_org(Some(PERSONAL.into())), http, events)
+    }
+    /// The VMs of the scope `api` names.
+    fn scoped(api: Api, http: reqwest::Client, events: Arc<dyn IMachineEvents>) -> Self {
         Self {
-            boat: Arc::new(Boat {
-                api: api.with_org(Some(PERSONAL.into())),
-                http,
-                events,
-            }),
+            boat: Arc::new(Boat { api, http, events }),
             budget: Budget::default(),
         }
     }
@@ -165,14 +181,18 @@ impl BoatMachines {
     /// # Errors
     /// [`MachineFailure::Provider`] when the client cannot be built.
     pub fn for_account(api: Api, events: Arc<dyn IMachineEvents>) -> Result<Self, MachineFailure> {
-        let config = api.config();
-        let http = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| MachineFailure::Provider)?;
+        let http = raw_client(&api)?;
         Ok(Self::new(api, http, events))
+    }
+    /// The VMs of an organization, which `api` names or its key belongs to.
+    /// Only [`super::BoatCloud::for_team`] uses them: every check of the
+    /// public operations here is for a person's own VMs.
+    pub(super) fn for_team(
+        api: Api,
+        events: Arc<dyn IMachineEvents>,
+    ) -> Result<Self, MachineFailure> {
+        let http = raw_client(&api)?;
+        Ok(Self::scoped(api, http, events))
     }
     /// The same account with another budget for each creation and each
     /// readiness.
@@ -181,9 +201,12 @@ impl BoatMachines {
         self
     }
 
-    /// The account's client, in its personal scope.
+    /// The account's client, in its scope.
     pub(in crate::providers::sandbox) fn api(&self) -> &Api {
         &self.boat.api
+    }
+    pub(super) fn boat(&self) -> &Boat {
+        &self.boat
     }
 
     fn deadline(&self) -> Result<Instant, MachineFailure> {

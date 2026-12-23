@@ -75,6 +75,8 @@ terminals, read and write files, and open ports. Everything else is opt-in.
 | `container` | no | Docker and Podman containers. |
 | `space` | no | Attaching to an existing SPACE sandbox. |
 | `agent37` | no | Agent37 Cloud instances. |
+| `fly` | no | Fly Machines. |
+| `ec2` | no | Amazon EC2 instances. |
 | `testing` | no | In-memory stores, a stand-in cloud, and the tests every machine cloud passes. |
 
 Build the supervisor you deploy with `portability`, so it works with apps built

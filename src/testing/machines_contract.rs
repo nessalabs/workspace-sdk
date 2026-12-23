@@ -74,8 +74,9 @@ pub trait IContractCloud: Send + Sync {
     /// The same, of a machine that runs something else than
     /// [`Self::request`] asks for.
     fn plant_other(&self, key: &MachineKey) -> String;
-    /// A template the service can say it does not know.
-    fn unknown_template(&self) -> String;
+    /// A template the service can say it does not know, or `None` where it
+    /// only finds out while it makes a machine.
+    fn unknown_template(&self) -> Option<String>;
     /// What the service was told to give machine `id`.
     fn given(&self, id: &str) -> Option<Given>;
     /// The machines a connection was opened towards, in order.
@@ -303,9 +304,11 @@ pub async fn what_a_cloud_cannot_do_is_told_first(subject: &impl IContractCloud)
     assert_eq!(subject.asked(), before, "the cloud was asked");
 
     machines.prepare(&plain).await.unwrap();
-    let unknown = MachineRequest::builder(subject.unknown_template(), plain.lifetime());
-    let unknown = machines.prepare(&unknown.build().unwrap()).await;
-    assert_eq!(unknown, Err(MachineError::Missing));
+    if let Some(unknown) = subject.unknown_template() {
+        let unknown = MachineRequest::builder(unknown, plain.lifetime());
+        let unknown = machines.prepare(&unknown.build().unwrap()).await;
+        assert_eq!(unknown, Err(MachineError::Missing));
+    }
 }
 /// The name of a variable `request` holds.
 fn variable(request: &MachineRequest) -> String {

@@ -15,6 +15,10 @@ space = ["dep:reqwest"]
 # Agent37 Cloud instances: machines made, woken and stopped through its
 # Sandbox API, and connections over its authenticated SSH tunnel.
 agent37 = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:webpki-roots"]
+# Fly Machines of one app, made, woken and stopped through the Machines API.
+fly = ["dep:reqwest", "dep:rustls"]
+# EC2 instances, made, woken and stopped through the EC2 Query API.
+ec2 = ["dep:reqwest", "dep:rustls", "dep:hmac", "dep:roxmltree"]
 # Docker/Podman-compatible container provider.
 container = []
 # Workspace portability: checkpoints, sync, handoff, recovery, Git worktree
@@ -41,6 +45,8 @@ serde_json = "1"
 serde_path_to_error = { version = "0.1", optional = true }
 socket2 = "0.6"
 sha2 = "0.10"
+hmac = { version = "0.12", optional = true }
+roxmltree = { version = "0.21", optional = true }
 flate2 = { version = "1", optional = true }
 tempfile = "3"
 thiserror = "2"

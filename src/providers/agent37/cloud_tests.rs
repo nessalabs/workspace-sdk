@@ -66,8 +66,8 @@ impl IContractCloud for Server {
         self.set(&id, "template", json!("agent37-base"));
         id
     }
-    fn unknown_template(&self) -> String {
-        "nessa-runtime@none".into()
+    fn unknown_template(&self) -> Option<String> {
+        Some("nessa-runtime@none".into())
     }
     fn given(&self, id: &str) -> Option<Given> {
         let fake = self.fake.lock().unwrap();
