@@ -12,7 +12,7 @@ VARIABLES
   phase,        \* the caller's one attempt
   using,        \* the machine the last attempt handed out, 0 for none
   blind,        \* ghost: a search called the key free though it had a machine
-  guessed,      \* ghost: a machine was handed out while two carried the key
+  guessed,      \* ghost: a search that found several machines chose one
   late,         \* ghost: a machine was handed out after its key was retired
   removed       \* ghost: a deletion was asked under the key
 vars == <<retired, sent, live, labelled, made, phase, using, blind, guessed, late, removed>>

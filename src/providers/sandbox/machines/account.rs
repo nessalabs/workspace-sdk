@@ -211,7 +211,10 @@ impl BoatMachines {
         if !spec.image().starts_with("bsh_") {
             api.get_named_snapshot(spec.image())
                 .await
-                .map_err(|_| MachineFailure::Missing)?;
+                .map_err(|error| match error {
+                    sandbox_client::Error::Api { status: 404, .. } => MachineFailure::Missing,
+                    _ => MachineFailure::Provider,
+                })?;
         }
         let mut environments = api
             .environments()

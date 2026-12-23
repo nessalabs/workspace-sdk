@@ -44,4 +44,4 @@ MOVE-001 and MOVE-005 are the cloud adapter's to keep. A check in one request an
 
 ## Model coverage
 
-The model has one move, one source and one destination. Every request can be repeated, lost, or take effect at any later moment, and the source can be woken at any time by anyone. It does not model file contents beyond "older" and "newer", the transport of a checkpoint, or two moves of one chat at once. Eight controls remove one rule each, and the checker finds the failure for every one.
+The model has one move, one source and one destination. Every request can be repeated, lost, or take effect at any later moment, and the source can be woken at any time by anyone. It starts with a destination that rests, because `arrive` stops it: a new machine that already runs, but works on nothing yet, counts as resting here. It does not model file contents beyond "older" and "newer", the transport of a checkpoint, or two moves of one chat at once. Eight controls remove one rule each, and the checker finds the failure for every one.

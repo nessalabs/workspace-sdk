@@ -16,7 +16,7 @@
 use super::{
     api::{Instance, Status},
     failure::{AdmissionRefusal, Agent37Failure},
-    machines::{Admission, Agent37Machines, Created},
+    machines::{valid_instance, Admission, Agent37Machines, Created},
     provider::USER,
     spec::{MachineSpec, Size, IDLE, SHAPES},
     target, Agent37Identity,
@@ -137,11 +137,12 @@ impl IMachineCloud for Agent37Cloud {
         Ok(found)
     }
     async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
-        let found = self.machines.instance(id).await.map_err(error)?;
+        valid_instance(id).map_err(error)?;
+        let found = self.machines.instance(id).await.map_err(asked)?;
         Ok(found.and_then(seen))
     }
     async fn list(&self) -> Result<Vec<Seen>, MachineError> {
-        let all = self.machines.instances().await.map_err(error)?;
+        let all = self.machines.instances().await.map_err(asked)?;
         Ok(all.into_iter().filter_map(seen).collect())
     }
     async fn submit(
@@ -169,7 +170,7 @@ impl IMachineCloud for Agent37Cloud {
             .machines
             .adopt(&self.spec(request)?, key.as_str(), id)
             .await
-            .map_err(error)?;
+            .map_err(asked)?;
         Ok(made(&created, request, key))
     }
     async fn ready(
@@ -181,13 +182,13 @@ impl IMachineCloud for Agent37Cloud {
         self.machines
             .ready(id, &admission(proven)?)
             .await
-            .map_err(error)
+            .map_err(asked)
     }
     async fn stop(&self, id: &str, _reason: StopReason) -> Result<(), MachineError> {
-        self.machines.stop(id).await.map_err(error)
+        self.machines.stop(id).await.map_err(asked)
     }
     async fn delete(&self, id: &str) -> Result<(), MachineError> {
-        self.machines.delete(id).await.map_err(error)
+        self.machines.delete(id).await.map_err(asked)
     }
     async fn connect(
         &self,
@@ -304,6 +305,16 @@ fn refused(cause: AdmissionRefusal) -> Refused {
         AdmissionRefusal::Failed => (RefusalCause::Failed, "failed"),
     };
     Refused { cause, detail }
+}
+
+/// A failure of an operation on an instance Agent37 named. Agent37 refusing a
+/// request as malformed says nothing about the requests before it, so it is
+/// not the caller's invalid input.
+fn asked(failure: Agent37Failure) -> MachineError {
+    match failure {
+        Agent37Failure::InvalidInput => MachineError::Provider,
+        failure => error(failure),
+    }
 }
 
 fn error(failure: Agent37Failure) -> MachineError {

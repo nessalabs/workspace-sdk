@@ -74,7 +74,7 @@ pub(crate) async fn layer(
         request.uri().path().contains("instances") || request.uri().path().contains("sandboxes");
     let found = step(request.method(), request.uri().path()).filter(|_| in_scope);
     match trouble.take(found) {
-        None => next.run(request).await,
+        None | Some(Trouble::Nothing) => next.run(request).await,
         Some(Trouble::Slow(by)) => {
             tokio::time::sleep(by).await;
             next.run(request).await
@@ -83,6 +83,11 @@ pub(crate) async fn layer(
         Some(Trouble::Refuse) => (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": {"code": "unauthorized", "message": "no"}})),
+        )
+            .into_response(),
+        Some(Trouble::Reject) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {"code": "invalid_request", "message": "no"}})),
         )
             .into_response(),
         Some(Trouble::AnswerBadly) => {

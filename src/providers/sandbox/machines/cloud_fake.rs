@@ -185,6 +185,10 @@ impl FakeBoat {
                 "/api/v1/environments",
                 get(move || async move { Json(environments) }),
             )
+            .route(
+                "/api/v1/named-snapshots/{name}",
+                get(|| async { missing() }),
+            )
             .route("/api/v1/sandboxes", post(create).get(list))
             .route("/api/v1/sandboxes/{id}", get(one).delete(delete))
             .route("/api/v1/sandboxes/{id}/{action}", post(change))
@@ -273,10 +277,21 @@ impl IContractCloud for FakeBoat {
         let vm = self.account.lock().unwrap().add(labels, json!(3600));
         vm["id"].as_str().unwrap().to_owned()
     }
+    fn plant_other(&self, key: &MachineKey) -> String {
+        let id = self.plant(Some(key));
+        self.set(&id, "environment", json!("another"));
+        id
+    }
+    fn unknown_template(&self) -> String {
+        "no-such-image".into()
+    }
     fn given(&self, id: &str) -> Option<Given> {
         let account = self.account.lock().unwrap();
-        let env = account.made_from.get(id)?["env"].clone();
+        let body = account.made_from.get(id)?;
+        let env = body["env"].clone();
+        let seconds = body["ttlSeconds"].as_u64();
         Some(Given {
+            lifetime: seconds.map(|s| Lifetime::Hard(Duration::from_secs(s))),
             shown: serde_json::from_value(env).unwrap(),
             ..Given::default()
         })

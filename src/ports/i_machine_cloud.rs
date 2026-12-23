@@ -40,6 +40,10 @@ pub struct Seen {
 /// the request that would do it, when it takes effect: a check in an earlier
 /// request does not hold any more.
 ///
+/// An error whose [`MachineError::applied`] is `No` says that nothing
+/// changed and nothing will. Once a request that changes something was sent,
+/// answer one only if that request itself was refused with it.
+///
 /// The operations with a default are the optional ones. An adapter implements
 /// each one its [`Self::limits`] promises.
 #[async_trait]
@@ -58,7 +62,8 @@ pub trait IMachineCloud: Send + Sync {
     /// Every machine that carries `key`, in any state, except deleted ones.
     ///
     /// # Errors
-    /// Any failure to read all of them. Never fewer machines instead.
+    /// Any failure to read all of them, on every page. Never fewer machines
+    /// instead.
     async fn find(&self, key: &MachineKey) -> Result<Vec<Seen>, MachineError>;
 
     /// The machine `id` now, or `None` when it is deleted or the cloud does
@@ -72,12 +77,15 @@ pub trait IMachineCloud: Send + Sync {
     /// Every machine of the account, keyed or not, except deleted ones.
     ///
     /// # Errors
-    /// Any failure to read all of them. Never fewer machines instead.
+    /// Any failure to read all of them, on every page. Never fewer machines
+    /// instead.
     async fn list(&self) -> Result<Vec<Seen>, MachineError>;
 
     /// Ask for one machine, carrying `key` and the request's labels from the
     /// moment it exists, and with `key` as the cloud's own idempotency key
-    /// where it takes one.
+    /// where it takes one. A machine made from a snapshot holds exactly the one
+    /// the request names, by its id and checked against its digest, or is not
+    /// made.
     ///
     /// # Errors
     /// Only a refusal that rules out a machine, or a failure before anything

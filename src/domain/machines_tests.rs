@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 fn variables(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -177,6 +177,18 @@ fn a_cloud_offers_nothing_it_does_not_name() {
         unsold
     );
     assert_eq!(limits.meet(&of(size)), unsold);
+}
+
+#[test]
+fn a_cloud_without_a_backstop_takes_no_finite_lifetime() {
+    let limits = Limits::new(Backstop::None, Idempotency::Tagged);
+    let of = |lifetime| MachineRequest::builder("t", lifetime).build().unwrap();
+    assert_eq!(limits.meet(&of(Lifetime::Unlimited)), Ok(()));
+    let day = Duration::from_secs(86_400);
+    for lifetime in [Lifetime::Hard(day), Lifetime::Idle(day)] {
+        let refused = Err(MachineError::NotOffered(Need::Lifetime));
+        assert_eq!(limits.meet(&of(lifetime)), refused);
+    }
 }
 
 #[test]

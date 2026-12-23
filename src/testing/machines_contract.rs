@@ -8,11 +8,11 @@
 use super::{MemoryRetiredKeys, Step, Trouble};
 use crate::{
     domain::machines::{
-        Idempotency, Inventory, Labels, Lifetime, MachineError, MachineKey, MachineRef,
-        MachineRequest, MachineSize, MachineState, MachineView, Made, MoveKey, Need, Network,
-        NetworkControl, Proven, Removal, SnapshotKey, StopReason,
+        Applied, Idempotency, Inventory, Labels, Lifetime, MachineCheckpoint, MachineError,
+        MachineKey, MachineRef, MachineRequest, MachineSize, MachineState, MachineView, Made,
+        MoveKey, Need, Network, NetworkControl, Proven, Removal, Snapshot, SnapshotKey, StopReason,
     },
-    ports::{IMachineCloud, IMachines},
+    ports::{IMachineCloud, IMachines, IRetiredKeys},
     providers::CloudMachines,
 };
 use async_trait::async_trait;
@@ -33,6 +33,8 @@ const MANY: usize = 9;
 /// What a cloud's service was told to give one machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Given {
+    /// How long it lets the machine run, or rest unused.
+    pub lifetime: Option<Lifetime>,
     /// The variables it shows to whoever reads the account.
     pub shown: BTreeMap<String, String>,
     /// The variables it only gives to the machine.
@@ -68,6 +70,11 @@ pub trait IContractCloud: Send + Sync {
     /// Put a running machine in the account without the adapter, carrying
     /// `key` or none, and answer its id.
     fn plant(&self, key: Option<&MachineKey>) -> String;
+    /// The same, of a machine that runs something else than
+    /// [`Self::request`] asks for.
+    fn plant_other(&self, key: &MachineKey) -> String;
+    /// A template the service can say it does not know.
+    fn unknown_template(&self) -> String;
     /// What the service was told to give machine `id`.
     fn given(&self, id: &str) -> Option<Given>;
     /// The machines a connection was opened towards, in order.
@@ -97,6 +104,8 @@ macro_rules! machines_contract {
             what_a_cloud_cannot_do_is_told_first,
             a_machine_is_given_what_was_asked_for,
             a_connection_goes_to_the_machine_asked_for,
+            a_machine_that_is_not_what_was_asked_for_is_refused,
+            an_error_that_says_nothing_happened_is_true,
             a_key_names_one_machine,
             lost_answers_make_one_machine,
             several_machines_are_never_chosen_between,
@@ -244,7 +253,14 @@ pub async fn what_a_cloud_cannot_do_is_told_first(subject: &impl IContractCloud)
     }
     let snapshot = SnapshotKey::new("contract-snapshot").unwrap();
     if limits.snapshots.is_none() {
-        unmet.push((change().snapshot(snapshot.clone()), Need::Snapshots));
+        let never_taken = Snapshot {
+            key: snapshot.clone(),
+            machine: key("never-saved"),
+            id: "snapshot-1".into(),
+            bytes: None,
+            digest: None,
+        };
+        unmet.push((change().snapshot(never_taken), Need::Snapshots));
     }
     let made = app.make(subject, &key("first")).await;
     let before = subject.asked();
@@ -269,6 +285,14 @@ pub async fn what_a_cloud_cannot_do_is_told_first(subject: &impl IContractCloud)
         let refused = MachineError::NotOffered(Need::Moves);
         let left = machines.leave(machine, &moving).await;
         assert_eq!(left, Err(refused.clone()));
+        let checkpoint = MachineCheckpoint {
+            moving: moving.clone(),
+            from: key("elsewhere"),
+            location: "checkpoint-1".into(),
+            digest: "none".into(),
+        };
+        let arrived = machines.arrive(machine, &checkpoint).await;
+        assert_eq!(arrived, Err(refused.clone()));
         assert_eq!(machines.release(machine, &moving).await, Err(refused));
     }
     if !limits.connections {
@@ -278,6 +302,9 @@ pub async fn what_a_cloud_cannot_do_is_told_first(subject: &impl IContractCloud)
     assert_eq!(subject.asked(), before, "the cloud was asked");
 
     machines.prepare(&plain).await.unwrap();
+    let unknown = MachineRequest::builder(subject.unknown_template(), plain.lifetime());
+    let unknown = machines.prepare(&unknown.build().unwrap()).await;
+    assert_eq!(unknown, Err(MachineError::Missing));
 }
 /// The name of a variable `request` holds.
 fn variable(request: &MachineRequest) -> String {
@@ -320,6 +347,7 @@ pub async fn a_machine_is_given_what_was_asked_for(subject: &impl IContractCloud
             .unwrap();
         assert_eq!(made.refusal(), None);
         let given = subject.given(id(&made)).expect("it exists");
+        assert_eq!(given.lifetime, Some(request.lifetime()));
         let secret = |name: &String| request.secrets().contains(name);
         for (name, value) in request.variables() {
             let (told, hidden) = match secret(name) {
@@ -333,6 +361,98 @@ pub async fn a_machine_is_given_what_was_asked_for(subject: &impl IContractCloud
             assert_eq!(given.size, request.size());
         }
         assert_eq!(&given.network, request.network());
+    }
+}
+
+/// A machine that runs something else than was asked for is named and
+/// refused, whether it was found or is being asked for again.
+pub async fn a_machine_that_is_not_what_was_asked_for_is_refused(subject: &impl IContractCloud) {
+    let app = Application::new(subject);
+    let key = key("something-else");
+    let planted = subject.plant_other(&key);
+    for _ in 0..2 {
+        let made = app.machines.create(&subject.request(), &key).await.unwrap();
+        assert_eq!(id(&made), planted);
+        assert!(made.refusal().is_some(), "it was admitted");
+    }
+    app.remove(&MachineRef::new(key.clone())).await;
+    assert_eq!(under(subject, &key), Vec::<String>::new());
+}
+
+/// Everything about one machine that a caller could tell changed.
+async fn standing(app: &Application, subject: &impl IContractCloud, key: &MachineKey) -> String {
+    let retired = app.retired.retired(std::slice::from_ref(key)).await;
+    let view = app.view(&MachineRef::new(key.clone())).await;
+    format!("{retired:?} {view:?} {:?}", under(subject, key))
+}
+/// `failed` says that nothing happened only if nothing did.
+async fn truthful<T: std::fmt::Debug>(
+    app: &Application,
+    subject: &impl IContractCloud,
+    key: &MachineKey,
+    before: String,
+    failed: &Result<T, MachineError>,
+) {
+    if let Err(error) = failed {
+        if error.applied() == Applied::No {
+            let after = standing(app, subject, key).await;
+            assert_eq!(after, before, "{error:?} says that nothing happened");
+        }
+    }
+}
+/// Whatever goes wrong with one request of an operation, after others of it
+/// took effect: [`MachineError::applied`] never says `No` when something
+/// changed.
+pub async fn an_error_that_says_nothing_happened_is_true(subject: &impl IContractCloud) {
+    let app = Application::new(subject);
+    let machines = &app.machines;
+    let request = subject.request();
+    for (index, trouble) in Trouble::PASSING.into_iter().enumerate() {
+        let key = |name: &str| key(&format!("truth-{name}-{index}"));
+        // The machine was made without an answer, and is read after that.
+        for (name, first) in [("lost", Trouble::LoseAnswer), ("made", Trouble::Nothing)] {
+            let key = key(name);
+            let before = standing(&app, subject, &key).await;
+            subject.trouble(Step::Create, first);
+            subject.trouble(Step::Read, trouble);
+            let created = machines.create(&request, &key).await;
+            truthful(&app, subject, &key, before, &created).await;
+            app.make(subject, &key).await;
+        }
+
+        let made = app.make(subject, &key("lost")).await;
+        let (machine, key) = (made.machine(), made.machine().key());
+        for step in [Step::Read, Step::Stop] {
+            let before = standing(&app, subject, key).await;
+            subject.trouble(step, trouble);
+            let stopped = machines.stop(machine, StopReason::Idle).await;
+            truthful(&app, subject, key, before, &stopped).await;
+        }
+        again(|| machines.stop(machine, StopReason::Idle)).await;
+        app.reaches(machine, MachineState::Stopped).await;
+        for step in [Step::Read, Step::Start] {
+            let before = standing(&app, subject, key).await;
+            subject.trouble(step, trouble);
+            let ready = machines.ready(&request, machine, made.proven()).await;
+            truthful(&app, subject, key, before, &ready).await;
+        }
+        again(|| machines.ready(&request, machine, made.proven())).await;
+        if machines.limits().moves {
+            let moving = MoveKey::new(format!("contract-truth-{index}")).unwrap();
+            let before = standing(&app, subject, key).await;
+            subject.trouble(Step::Leave, trouble);
+            let left = machines.leave(machine, &moving).await;
+            truthful(&app, subject, key, before, &left).await;
+            again(|| machines.leave(machine, &moving)).await;
+        }
+
+        // The deletion is taken, and the read that would confirm it fails.
+        let before = standing(&app, subject, key).await;
+        subject.trouble(Step::Read, Trouble::Nothing);
+        subject.trouble(Step::Read, trouble);
+        let removed = machines.remove(machine).await;
+        truthful(&app, subject, key, before, &removed).await;
+        app.remove(machine).await;
     }
 }
 
@@ -561,7 +681,12 @@ pub async fn other_machines_are_never_touched(subject: &impl IContractCloud) {
         assert_eq!(app.view(&nothing).await, None);
         let ready = machines.ready(&request, &nothing, another.proven()).await;
         assert_eq!(ready, Err(missing));
-        assert_eq!(machines.remove(&nothing).await, Ok(Removal::NotFound));
+        // One with no key at all may be one the caller pays for.
+        let nothing_removed = match id == theirs {
+            true => Removal::Unkeyed,
+            false => Removal::NotFound,
+        };
+        assert_eq!(machines.remove(&nothing).await, Ok(nothing_removed));
 
         let mine = app.make(subject, &key(&format!("mine-{index}"))).await;
         let misnamed = MachineRef::new(mine.machine().key().clone()).with_id(id);
@@ -587,6 +712,7 @@ pub async fn a_failed_read_is_never_an_empty_answer(subject: &impl IContractClou
     for trouble in [
         Trouble::Offline,
         Trouble::Refuse,
+        Trouble::Reject,
         Trouble::AnswerBadly,
         Trouble::LoseAnswer,
     ] {
@@ -698,6 +824,21 @@ pub async fn every_machine_is_listed(subject: &impl IContractCloud) {
     let shown: BTreeMap<_, _> = keyed.chain(unkeyed).collect();
     assert_eq!(shown.len(), MANY);
     assert_eq!(shown, subject.billed().into_iter().collect());
+
+    // MACHINE-008: whichever page cannot be read, nothing is answered.
+    let before = subject.asked();
+    app.listed().await;
+    let pages = subject.asked() - before;
+    for page in 0..pages {
+        for trouble in [Trouble::Offline, Trouble::Refuse, Trouble::AnswerBadly] {
+            for _ in 0..page {
+                subject.trouble(Step::List, Trouble::Nothing);
+            }
+            subject.trouble(Step::List, trouble);
+            let listed = app.machines.list(&Labels::default()).await;
+            assert!(listed.is_err(), "page {page} {trouble:?}");
+        }
+    }
 }
 
 /// A group of machines is found again by the caller's labels, and a machine
@@ -748,15 +889,16 @@ pub async fn a_snapshot_is_taken_once(subject: &impl IContractCloud) {
             subject.trouble(step, trouble);
             let taken = again(|| machines.take_snapshot(machine, &name)).await;
             assert_eq!(&taken.machine, machine.key());
-            assert_eq!(machines.take_snapshot(machine, &name).await, Ok(taken));
-            let taken = machines.take_snapshot(other.machine(), &name).await;
-            assert_eq!(taken, Err(MachineError::KeyTaken));
+            let repeated = machines.take_snapshot(machine, &name).await;
+            assert_eq!(repeated.as_ref(), Ok(&taken));
+            let foreign = machines.take_snapshot(other.machine(), &name).await;
+            assert_eq!(foreign, Err(MachineError::KeyTaken));
             let kept = machines.snapshots().await.unwrap();
             let copies = kept.iter().filter(|s| s.key == name).count();
             assert_eq!(copies, 1, "{step:?} {trouble:?}");
 
             let restored = key(&format!("restored-{step:?}-{index}"));
-            let request = subject.request().into_builder().snapshot(name.clone());
+            let request = subject.request().into_builder().snapshot(taken.clone());
             let request = request.build().unwrap();
             let first = machines.create(&request, &restored).await.unwrap();
             assert_eq!(subject.files(id(&first)).as_ref(), Some(&files));
@@ -773,6 +915,28 @@ pub async fn a_snapshot_is_taken_once(subject: &impl IContractCloud) {
             assert_eq!(nothing, Err(MachineError::Missing));
         }
     }
+
+    // One that lands late lies beside the one that was answered. Neither is
+    // chosen, and the answer that was saved still means the same files.
+    let name = SnapshotKey::new("contract-late-snapshot").unwrap();
+    assert!(subject.work(id(&made), "before"));
+    subject.trouble(Step::TakeSnapshot, Trouble::Late);
+    let lost = machines.take_snapshot(machine, &name).await;
+    assert_eq!(lost, Err(MachineError::ProvisioningUncertain));
+    let taken = machines.take_snapshot(machine, &name).await.unwrap();
+    assert!(subject.work(id(&made), "after"));
+    subject.act_late().await;
+    let several = machines.take_snapshot(machine, &name).await;
+    assert_eq!(several, Err(MachineError::Ambiguous));
+    let request = subject.request().into_builder().snapshot(taken);
+    let restored = machines
+        .create(&request.build().unwrap(), &key("restored-late"))
+        .await
+        .unwrap();
+    assert_eq!(subject.files(id(&restored)).as_deref(), Some("before"));
+    machines.delete_snapshot(&name).await.unwrap();
+    let kept = machines.snapshots().await.unwrap();
+    assert!(kept.iter().all(|snapshot| snapshot.key != name));
 }
 
 /// MOVE-001, where moves are offered: a machine held for a move cannot be

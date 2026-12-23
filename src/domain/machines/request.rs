@@ -1,5 +1,5 @@
 //! What a caller asks a machine to be.
-use super::{Lifetime, MachineError, SnapshotKey};
+use super::{Lifetime, MachineError, Snapshot};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -122,7 +122,7 @@ pub struct MachineRequest {
     labels: Labels,
     size: Option<MachineSize>,
     network: Network,
-    snapshot: Option<SnapshotKey>,
+    snapshot: Option<Snapshot>,
 }
 
 /// A [`MachineRequest`] being put together. Nothing is checked before
@@ -159,9 +159,10 @@ impl MachineRequestBuilder {
         self.0.network = network;
         self
     }
-    /// Start from the files in `snapshot`. By default it starts from its
-    /// template's.
-    pub fn snapshot(mut self, snapshot: SnapshotKey) -> Self {
+    /// Start from the files in `snapshot`, as
+    /// [`crate::ports::IMachines::take_snapshot`] answered it. By default it
+    /// starts from its template's.
+    pub fn snapshot(mut self, snapshot: Snapshot) -> Self {
         self.0.snapshot = Some(snapshot);
         self
     }
@@ -260,7 +261,7 @@ impl MachineRequest {
         &self.network
     }
     /// The snapshot it starts from, if any.
-    pub fn snapshot(&self) -> Option<&SnapshotKey> {
+    pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
     }
 }

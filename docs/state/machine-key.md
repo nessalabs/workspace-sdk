@@ -65,14 +65,19 @@ stateDiagram-v2
 | MACHINE-005 | A machine that lands late, after its key was retired, is listed as retired, and `remove` takes it away. | `RetiredIsSwept`; `a_late_machine_is_swept` |
 | MACHINE-006 | A saved id is only a hint. A machine that does not carry the key is never stopped, changed or removed by its id, and one that does is found and removed even when the saved id is wrong or gone. | `OthersUntouched`; `other_machines_are_never_touched` |
 | MACHINE-007 | What a cloud cannot do is in `limits()`, and a request that needs it is refused before the cloud is asked. What it can do reaches the machine. | `what_a_cloud_cannot_do_is_told_first`, `a_machine_is_given_what_was_asked_for`, `a_connection_goes_to_the_machine_asked_for` |
-| MACHINE-008 | A failed read is an error, never an empty list or an absent machine. | `a_failed_read_is_never_an_empty_answer` |
+| MACHINE-008 | A failed read is an error, on whichever page, never a shorter list or an absent machine. | `a_failed_read_is_never_an_empty_answer`, `every_machine_is_listed` |
 | MACHINE-009 | Stopping, waking, removing and taking a snapshot can each be repeated after a lost answer. | `every_step_can_be_repeated`, `a_snapshot_is_taken_once` |
+| MACHINE-010 | A machine is restored from exactly the snapshot the caller saved. Several under one key, which a late attempt can leave, are `Ambiguous`. | `a_snapshot_is_taken_once` |
+| MACHINE-011 | A machine that runs something else than was asked for is named and refused. | `a_machine_that_is_not_what_was_asked_for_is_refused` |
+| MACHINE-012 | An error says that nothing changed only when nothing did, whichever request of the operation failed. | `an_error_that_says_nothing_happened_is_true` |
 
 ## Failure and retry
 
-`ProvisioningUncertain`, `Timeout`, `Provider` and `Records` say nothing about whether a machine exists. Repeat the same call. `MachineError::applied()` answers `No` only for the errors after which nothing changed and nothing will. `NotFound` from `remove` means nothing carries the key now; a creation the cloud has not acted on yet can still land, so an application that ever lost a creation's answer calls `list` from time to time and removes whatever it reports as retired or does not recognize. The SDK does not run that sweep by itself. A stop or a wake can land late in the same way; `state` tells where a machine stands.
+`ProvisioningUncertain`, `Timeout`, `Provider` and `Records` say nothing about whether a machine exists. Repeat the same call. `Ambiguous` and `KeyRetired` stay as they are: use a new key. `MachineError::applied()` answers `No` only for the errors after which nothing changed and nothing will. `NotFound` from `remove` means nothing carries the key now; a creation the cloud has not acted on yet can still land, so an application that ever lost a creation's answer calls `list` from time to time and removes whatever it reports as retired or does not recognize. The SDK does not run that sweep by itself. A stop or a wake can land late in the same way; `state` tells where a machine stands.
 
 `remove` first deletes the machine whose id was saved and then searches for others, so a search that fails keeps no known machine billing. It still answers the failure, because another machine may be left.
+
+`Unkeyed` means that nothing carries the key and the saved id names a machine with no key at all. Boat VMs made before this contract are like that: they carry no label, so `CloudMachines` neither finds nor changes them. Stop and delete those through the code that made them, or label them first; `list` shows them as `unkeyed`. Agent37 instances made before carry the key already.
 
 Attempts for one key are serialized by the caller. Where `limits().idempotency` is `Tagged`, two attempts at the same moment, or one that lands after a second was sent, can make two machines. One of them can then be handed out by the attempt that made it, before any search sees both. The next search does, and MACHINE-003 applies from there.
 

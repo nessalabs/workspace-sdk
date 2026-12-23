@@ -4,10 +4,10 @@ use crate::{
         Applied, Idempotency, Limits, MachineError, MachineKey, MachineRef, MachineRequest,
         MachineState, MoveKey, RefusalCause, SnapshotKey, SnapshotLimits, StopReason,
     },
-    ports::{IMachineCloud, IMachines},
+    ports::{IMachineCloud, IMachines, IRetiredKeys},
     providers::{CloudMachines, CloudMachinesBuilder},
 };
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 crate::machines_contract!(StandInCloud::new());
 
@@ -99,10 +99,11 @@ async fn a_snapshot_holds_the_files_and_is_refused_when_too_large() {
     let id = made.machine().id().unwrap();
     assert!(cloud.work(id, "first"));
     let saved = SnapshotKey::new("snapshot-one").unwrap();
-    machines
+    let saved = machines
         .take_snapshot(made.machine(), &saved)
         .await
         .unwrap();
+    let saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
     assert!(cloud.work(id, "second"));
     let from = request.clone().into_builder().snapshot(saved);
     let from = from.build().unwrap();
@@ -220,4 +221,48 @@ async fn a_removal_never_says_that_nothing_happened() {
         let failed = machines.remove(made.machine()).await.unwrap_err();
         assert_eq!(failed.applied(), Applied::Unknown);
     }
+}
+
+#[tokio::test]
+async fn a_machine_being_deleted_never_hides_the_one_that_replaced_it() {
+    let cloud = StandInCloud::new();
+    let machines = machines(&cloud);
+    let name = key("made-again");
+    let going = cloud.plant(Some(&name));
+    cloud.start_deleting(&going);
+    let old = MachineRef::new(name.clone()).with_id(&going);
+    let view = machines.state(&old).await.unwrap().unwrap();
+    assert_eq!(view.state, MachineState::Removing);
+    let made = machines.create(&cloud.request(), &name).await.unwrap();
+    for machine in [&old, &MachineRef::new(name.clone())] {
+        let view = machines.state(machine).await.unwrap().unwrap();
+        assert_eq!(&view.machine, made.machine());
+    }
+    machines
+        .ready(&cloud.request(), &old, made.proven())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_too_slow_to_retire_a_key_is_told_from_a_slow_cloud() {
+    struct Stuck;
+    #[async_trait::async_trait]
+    impl IRetiredKeys for Stuck {
+        async fn retire(&self, _: &MachineKey) -> Result<(), MachineError> {
+            std::future::pending().await
+        }
+        async fn retired(&self, _: &[MachineKey]) -> Result<BTreeSet<MachineKey>, MachineError> {
+            Ok(BTreeSet::new())
+        }
+    }
+    let cloud = StandInCloud::new();
+    let machines = CloudMachines::builder(cloud.clone(), Stuck)
+        .build()
+        .unwrap();
+    let removed = machines
+        .remove(&MachineRef::new(key("never-retired")))
+        .await;
+    assert_eq!(removed, Err(MachineError::Records));
+    assert_eq!(cloud.asked(), 0);
 }

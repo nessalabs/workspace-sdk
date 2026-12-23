@@ -61,10 +61,17 @@ pub enum Removal {
     /// its machine may still appear: [`crate::ports::IMachines::list`] then
     /// shows it as retired.
     NotFound,
+    /// Nothing carries the key now, but the saved id names a machine that
+    /// carries no key at all. It was not touched and still bills. It was made
+    /// without this contract, or its label was changed by hand:
+    /// [`Inventory::unkeyed`] shows it, for a person to look at.
+    Unkeyed,
 }
 
-/// A saved copy of a machine's files.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A saved copy of a machine's files. Save it: a machine is restored from
+/// exactly this one ([`super::MachineRequestBuilder::snapshot`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snapshot {
     /// The caller's name for it.
     pub key: SnapshotKey,
@@ -92,4 +99,37 @@ pub struct MachineCheckpoint {
     pub location: String,
     /// The digest of what it holds.
     pub digest: String,
+}
+
+/// Why a machine is being stopped, for its cloud's records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// Nothing used it for the caller's idle time.
+    Idle,
+    /// Its work was closed.
+    Closed,
+    /// It was woken to be checked or used and could not be.
+    NotReady,
+    /// It was refused, or its check did not finish.
+    NotAdmitted,
+}
+
+/// Where a machine stands as [`crate::providers`]' own machine types report
+/// it to a caller that does not use [`crate::ports::IMachines`], which answers
+/// a [`MachineState`] instead. It only answers whether anything of the
+/// caller's still runs, so it does not tell a failed machine apart, which
+/// [`MachineState::Failed`] does. Only [`Rest::Resting`] says a stop took
+/// effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rest {
+    /// Not at rest: it runs, starts, failed in a way the cloud may still
+    /// recover, or is in a state this SDK does not know.
+    Running,
+    /// A stop has been taken and is under way.
+    Stopping,
+    /// Stopped or asleep: nothing of the caller's runs on it. An Agent37
+    /// instance asleep wakes on its next request.
+    Resting,
+    /// Deleted, being deleted, or unknown to the cloud.
+    Gone,
 }

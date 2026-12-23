@@ -117,8 +117,16 @@ pub(super) enum Flaw {
     ForgetsEnded,
     /// A connection goes to some other machine.
     ConnectsElsewhere,
-    /// A search by key also answers machines with other keys. The SDK looks
-    /// again itself, so nothing goes wrong.
+    /// The lifetime asked for is not passed on.
+    IgnoresLifetime,
+    /// A machine that runs something else is admitted.
+    AdmitsAnything,
+    /// Any template is called known.
+    KnowsEverything,
+    /// A part of the move is done before it is refused, as if nothing was.
+    HoldsBeforeRefusing,
+    /// A search by key also answers machines with other keys, and each one
+    /// twice. The SDK looks again itself, so nothing goes wrong.
     FindsLoosely,
 }
 
@@ -128,18 +136,21 @@ enum Asked<T> {
     Lost,
     /// It took effect, and the answer made no sense.
     Garbled,
+    /// The cloud called it malformed.
+    Rejected,
 }
 impl<T> Asked<T> {
     fn known(self) -> Result<T, MachineError> {
         match self {
             Self::Answered(answer) => answer,
-            Self::Lost | Self::Garbled => Err(MachineError::Provider),
+            Self::Lost | Self::Garbled | Self::Rejected => Err(MachineError::Provider),
         }
     }
     fn submitted(self) -> Result<Submitted<T>, MachineError> {
         match self {
             Self::Answered(answer) => answer.map(Submitted::Named),
             Self::Lost | Self::Garbled => Ok(Submitted::Unknown),
+            Self::Rejected => Err(MachineError::InvalidInput),
         }
     }
 }
@@ -186,6 +197,12 @@ impl StandInCloud {
             machine.template = "stand-in@2".into();
         }
     }
+    /// Begin deleting machine `id`, which this cloud otherwise does at once.
+    pub fn start_deleting(&self, id: &str) {
+        if let Some(machine) = self.account().machine(id) {
+            machine.seen.state = MachineState::Removing;
+        }
+    }
     #[cfg(test)]
     pub(super) fn with_flaw(self, flaw: Flaw) -> Self {
         self.account().flaw = Some(flaw);
@@ -208,7 +225,8 @@ impl StandInCloud {
             waiting.and_then(|at| account.troubles.remove(at))
         };
         match trouble.map(|(_, trouble)| trouble) {
-            None => Asked::Answered(effect(&mut self.account())),
+            None | Some(Trouble::Nothing) => Asked::Answered(effect(&mut self.account())),
+            Some(Trouble::Reject) => Asked::Rejected,
             Some(Trouble::Slow(by)) => {
                 tokio::time::sleep(by).await;
                 Asked::Answered(effect(&mut self.account()))
@@ -237,6 +255,26 @@ impl Account {
     fn has(&self, flaw: Flaw) -> bool {
         self.flaw == Some(flaw)
     }
+    /// The answer for machine `id`, refused unless it runs what was asked for.
+    fn judged(
+        &mut self,
+        id: &str,
+        request: &MachineRequest,
+        key: &MachineKey,
+    ) -> Result<Made, MachineError> {
+        let any = self.has(Flaw::AdmitsAnything);
+        let machine = self.known(id)?;
+        let refusal = (machine.template != request.template() && !any).then_some(Refused {
+            cause: RefusalCause::WrongImage,
+            detail: "wrong_template",
+        });
+        Ok(Made::new(
+            key.clone(),
+            &machine.seen.id,
+            proof(&machine.template)?,
+            refusal,
+        ))
+    }
     /// What a machine made from `request` is given.
     fn give(&self, request: &MachineRequest) -> Given {
         let keeps = !self.has(Flaw::ShowsSecrets);
@@ -244,6 +282,7 @@ impl Account {
         let (secret, shown) =
             variables.partition(|(name, _)| keeps && request.secrets().contains(name));
         Given {
+            lifetime: (!self.has(Flaw::IgnoresLifetime)).then(|| request.lifetime()),
             shown,
             secret,
             size: request.size().filter(|_| !self.has(Flaw::IgnoresSize)),
@@ -297,24 +336,6 @@ fn proof(template: &str) -> Result<Proven, MachineError> {
 fn digest(files: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(files))
 }
-/// The answer for `machine`, refused unless it runs what was asked for.
-fn judged(
-    machine: &Machine,
-    request: &MachineRequest,
-    key: &MachineKey,
-) -> Result<Made, MachineError> {
-    let refusal = (machine.template != request.template()).then_some(Refused {
-        cause: RefusalCause::WrongImage,
-        detail: "wrong_template",
-    });
-    Ok(Made::new(
-        key.clone(),
-        &machine.seen.id,
-        proof(&machine.template)?,
-        refusal,
-    ))
-}
-
 #[async_trait]
 impl IMachineCloud for StandInCloud {
     fn limits(&self) -> Limits {
@@ -322,8 +343,10 @@ impl IMachineCloud for StandInCloud {
     }
     async fn prepare(&self, request: &MachineRequest) -> Result<(), MachineError> {
         let known = request.template() == TEMPLATE;
-        self.ask(Step::List, move |_| {
-            known.then_some(()).ok_or(MachineError::Missing)
+        self.ask(Step::List, move |account| {
+            (known || account.has(Flaw::KnowsEverything))
+                .then_some(())
+                .ok_or(MachineError::Missing)
         })
         .await
         .known()
@@ -332,6 +355,9 @@ impl IMachineCloud for StandInCloud {
         let mut found = self.list().await?;
         let loose = self.account().has(Flaw::FindsLoosely);
         found.retain(|seen| loose || seen.key.as_ref() == Some(key));
+        if loose {
+            found.extend(found.clone());
+        }
         Ok(found)
     }
     async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
@@ -376,15 +402,15 @@ impl IMachineCloud for StandInCloud {
                 move |account| {
                     let mut before = account.machines.iter();
                     let before = before.find(|m| m.seen.key.as_ref() == Some(&key));
-                    if let (true, Some(machine)) = (native, before) {
-                        return judged(machine, &request, &key);
+                    if let (true, Some(id)) = (native, before.map(|m| m.seen.id.clone())) {
+                        return account.judged(&id, &request, &key);
                     }
                     let files = match request.snapshot() {
                         None => String::new(),
                         Some(from) => account
                             .snapshots
                             .iter()
-                            .find(|(snapshot, _)| &snapshot.key == from)
+                            .find(|(snapshot, _)| snapshot == from)
                             .map(|(_, files)| files.clone())
                             .ok_or(MachineError::Missing)?,
                     };
@@ -402,7 +428,7 @@ impl IMachineCloud for StandInCloud {
                         given,
                         files,
                     );
-                    judged(account.known(&id)?, &request, &key)
+                    account.judged(&id, &request, &key)
                 }
             })
             .await;
@@ -427,7 +453,7 @@ impl IMachineCloud for StandInCloud {
     ) -> Result<Made, MachineError> {
         let (request, key, id) = (request.clone(), key.clone(), id.to_owned());
         self.ask(Step::Read, move |account| {
-            judged(account.known(&id)?, &request, &key)
+            account.judged(&id, &request, &key)
         })
         .await
         .known()
@@ -565,10 +591,14 @@ impl IMachineCloud for StandInCloud {
         let (id, moving) = (id.to_owned(), moving.clone());
         self.ask(Step::Leave, move |account| {
             let taken = account.checkpoints.len();
+            let careless = account.has(Flaw::HoldsBeforeRefusing);
             let forgetful = account.has(Flaw::ForgetsEnded);
             let machine = account.known(&id)?;
             let from = machine.seen.key.clone().ok_or(MachineError::Missing)?;
             machine.hold(&moving, forgetful)?;
+            if careless {
+                return Err(MachineError::NotRunning);
+            }
             let files = machine.files.clone();
             // The machine was stopped and held first, so what an earlier
             // attempt saved is still all of it.
@@ -708,6 +738,14 @@ impl IContractCloud for StandInCloud {
             Given::default(),
             String::new(),
         )
+    }
+    fn plant_other(&self, key: &MachineKey) -> String {
+        let id = self.plant(Some(key));
+        self.replace_template(&id);
+        id
+    }
+    fn unknown_template(&self) -> String {
+        "stand-in@none".into()
     }
     fn given(&self, id: &str) -> Option<Given> {
         self.account().machine(id).map(|m| m.given.clone())

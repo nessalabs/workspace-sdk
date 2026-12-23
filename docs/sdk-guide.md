@@ -81,7 +81,7 @@ Build a `CreateRequest` with `CreateRequest::new` or `with_options` and then set
 
 `IMachines` gets a machine from any cloud and gives it back. It is not the `Machines` above: that one keeps workspaces' machines awake while they are used, and this one works before there is a workspace, on nothing but a key.
 
-Make a `MachineKey`, save it, then call `create`; after a lost answer, call `create` again with the same key and request. Save the `MachineRef` and `Proven` it answers and pass them to `ready` before each use. To give a machine up, call `remove` until it answers `Removed` or `NotFound`: the key is retired first, so a retry that is still running cannot bring the machine back.
+Make a `MachineKey`, save it, then call `create`; after a lost answer, call `create` again with the same key and request. Save the `MachineRef` and `Proven` it answers and pass them to `ready` before each use. To give a machine up, call `remove` until it answers anything but `Pending`: the key is retired first, so a retry that is still running cannot bring the machine back.
 
 ```rust,ignore
 let cloud = BoatCloud::new(boat_machines, "agents", "small")?;
@@ -98,7 +98,7 @@ if made.refusal().is_some() {
 }
 ```
 
-Read `limits()` to choose a cloud: a request it cannot meet is refused with `NotOffered` before the cloud is asked. When an operation fails, `MachineError::applied()` answers `No` only when nothing changed; after anything else, ask again. The application supplies `IRetiredKeys`, a durable record of the keys it gave up. It also decides when a machine starts, stops and is given up, and removes the machines `list` reports as retired. The rules and their checks are in [Get a machine once and find it again](state/machine-key.md).
+Read `limits()` to choose a cloud: a request it cannot meet is refused with `NotOffered` before the cloud is asked. When an operation fails, `MachineError::applied()` answers `No` only when nothing changed. `ProvisioningUncertain`, `Timeout`, `Provider` and `Records` are worth asking again after; `Ambiguous` and `KeyRetired` are not, and need a new key; the others need something fixed first, such as the credential, the balance or the request. The application supplies `IRetiredKeys`, a durable record of the keys it gave up. It also decides when a machine starts, stops and is given up, and removes the machines `list` reports as retired. The rules and their checks are in [Get a machine once and find it again](state/machine-key.md).
 
 A new cloud implements `IMachineCloud` and runs `machines_contract!` against a stand-in for its service. `testing::StandInCloud` is a whole cloud in memory for an application's own tests.
 

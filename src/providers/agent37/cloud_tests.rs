@@ -61,11 +61,22 @@ impl IContractCloud for Server {
         self.add(instance(&id, "running", key.map(MachineKey::as_str)));
         id
     }
+    fn plant_other(&self, key: &MachineKey) -> String {
+        let id = self.plant(Some(key));
+        self.set(&id, "template", json!("agent37-base"));
+        id
+    }
+    fn unknown_template(&self) -> String {
+        "nessa-runtime@none".into()
+    }
     fn given(&self, id: &str) -> Option<Given> {
         let fake = self.fake.lock().unwrap();
         let body = fake.made_from.get(id)?;
         let gb = |field: &str| body["resources"][field].as_u64().map(|n| n as u32);
+        assert_eq!(body["auto_sleep"], true);
+        let idle = Duration::from_secs(body["idle_timeout_seconds"].as_u64().unwrap());
         Some(Given {
+            lifetime: Some(Lifetime::Idle(idle)),
             shown: serde_json::from_value(body["env"].clone()).unwrap(),
             size: gb("cpu").map(|cpu| MachineSize {
                 milli_cpus: cpu * 1000,

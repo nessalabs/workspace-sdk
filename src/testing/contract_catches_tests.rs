@@ -43,6 +43,10 @@ caught! {
     a_held_machine_that_can_be_woken: WakesHeld by a_held_machine_stays_stopped;
     a_held_machine_that_a_late_wake_reaches: WakesHeld by a_late_step_never_undoes_a_move;
     an_ended_move_that_starts_again: ForgetsEnded by a_late_step_never_undoes_a_move;
+    a_lifetime_that_is_not_passed_on: IgnoresLifetime by a_machine_is_given_what_was_asked_for;
+    a_machine_of_another_template_that_is_admitted: AdmitsAnything by a_machine_that_is_not_what_was_asked_for_is_refused;
+    an_unknown_template_that_is_called_known: KnowsEverything by what_a_cloud_cannot_do_is_told_first;
+    a_change_reported_as_none: HoldsBeforeRefusing by an_error_that_says_nothing_happened_is_true;
 }
 
 #[tokio::test(start_paused = true)]

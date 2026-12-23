@@ -39,6 +39,8 @@ pub enum Trouble {
     Offline,
     /// The cloud refuses the caller's credential, and does nothing.
     Refuse,
+    /// The cloud calls the request malformed, and does nothing.
+    Reject,
     /// It takes effect, and the answer makes no sense.
     AnswerBadly,
     /// It takes effect, and there is no answer.
@@ -46,13 +48,17 @@ pub enum Trouble {
     /// There is no answer, and it takes effect only when the test says so:
     /// a request still on its way.
     Late,
+    /// Nothing goes wrong. It lets one request of its kind pass, so that a
+    /// later one can be given trouble.
+    Nothing,
 }
 impl Trouble {
     /// Every trouble after which the caller only has to ask again.
-    pub const PASSING: [Self; 5] = [
+    pub const PASSING: [Self; 6] = [
         Self::Slow(Duration::from_millis(20)),
         Self::Offline,
         Self::Refuse,
+        Self::Reject,
         Self::AnswerBadly,
         Self::LoseAnswer,
     ];

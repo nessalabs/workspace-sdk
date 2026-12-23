@@ -21,13 +21,15 @@ use std::sync::Arc;
 ///
 /// Every operation can be repeated after any error, or after the caller
 /// itself stopped waiting: only [`MachineError::applied`] says when nothing
-/// happened. The caller sends the operations on one key one
+/// happened. [`MachineError::Records`] ends any of them that has to know
+/// whether the key was given up. The caller sends the operations on one key one
 /// after another. Operations on different keys are independent.
 ///
 /// An operation acts on a machine only if it carries the key it was asked
 /// by. The id in a [`MachineRef`] only saves a search: when it names nothing,
-/// or a machine without the key, the key alone decides. It does not check which process made it, so hand one only to code
-/// that owns the account.
+/// or a machine without the key, the key alone decides. No
+/// operation checks which process made the machine, so hand an `IMachines`
+/// only to code that owns the account.
 #[async_trait]
 pub trait IMachines: Send + Sync {
     /// What this cloud can do. Asks nothing. Whatever it says the cloud
@@ -40,13 +42,13 @@ pub trait IMachines: Send + Sync {
     /// where a cloud must make an environment once.
     ///
     /// # Errors
-    /// [`MachineError::Missing`] for an unknown template;
-    /// [`MachineError::Unauthorized`] for a refused credential.
+    /// [`MachineError::Missing`] for a template the cloud says it does not
+    /// know, where it can tell before a machine is made.
     async fn prepare(&self, request: &MachineRequest) -> Result<(), MachineError>;
 
     /// The machine made from `request` under `key`: one an earlier attempt
     /// with `key` made, or a new one. A machine found or made that is not
-    /// what `request` asks for is answered with [`Made::refusal`] set, not as
+    /// what `request` asks for, as far as its cloud reports what it runs, is answered with [`Made::refusal`] set, not as
     /// an error: never use it, and remove it.
     ///
     /// The answer means the machine was admitted, not that it runs:
@@ -102,7 +104,7 @@ pub trait IMachines: Send + Sync {
 
     /// Give up `machine`'s key for good, then delete every machine that
     /// carries it, with everything on it. Repeat it until it answers
-    /// [`Removal::Removed`] or [`Removal::NotFound`].
+    /// anything but [`Removal::Pending`].
     ///
     /// # Errors
     /// [`MachineError::Records`] when the key may not have been retired;
@@ -135,7 +137,9 @@ pub trait IMachines: Send + Sync {
     ///
     /// # Errors
     /// [`MachineError::KeyTaken`] when `key` names a snapshot of another
-    /// machine.
+    /// machine; [`MachineError::Ambiguous`] when it names several, because an
+    /// attempt that got no answer landed later. The one already answered is
+    /// still good.
     /// [`MachineError::ProvisioningUncertain`] when one may have been taken:
     /// ask again with the same key. [`MachineError::TooLarge`] past the
     /// limit; [`MachineError::NotRunning`] when the cloud needs it running.
@@ -145,8 +149,9 @@ pub trait IMachines: Send + Sync {
         key: &SnapshotKey,
     ) -> Result<Snapshot, MachineError>;
 
-    /// Delete the snapshot kept under `key`. One already gone is accepted.
-    /// Machines made from it are not affected.
+    /// Delete every snapshot kept under `key`. One already gone is accepted.
+    /// Machines made from it are not affected. One whose taking never
+    /// answered can still land afterwards: [`Self::snapshots`] shows it.
     ///
     /// # Errors
     /// Any failure after which it may still exist.
