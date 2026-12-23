@@ -2,15 +2,37 @@
 id: "folder-move"
 title: "Move the files of a piece of work"
 kind: "statechart"
-sourceRevision: "8b2345efc39acd7e439fbb485b77becc208fe6a1"
+sourceRevision: "e8de2e579db2f62b21909c7d5d380e2f7441b0b3"
 status: "implemented"
 summary: "A project's folder is held on both machines, copied, compared, and
   then opened on one of them. Nothing is lost or mixed when a step fails."
 parent: "workspace-sdk"
-sources: [ "src/moving/domain/ledger.rs", "src/moving/application/mover.rs",
-  "src/moving/infrastructure/folder.rs", "src/moving/infrastructure/place.rs" ]
+sources:
+  [
+    "src/moving/domain/ledger.rs",
+    "src/moving/application/mover.rs",
+    "src/moving/infrastructure/folder.rs",
+    "src/moving/infrastructure/place.rs"
+  ]
 diagramLinks: { Decided: "machine-move" }
 model: { "spec": "tla/folder-move.tla", "config": "tla/folder-move.cfg" }
+modelCheck:
+  sourceRevision: "e8de2e579db2f62b21909c7d5d380e2f7441b0b3"
+  checker: tlc-1.7.4
+  date: 2026-12-23T11:01:18.154Z
+  config: tla/folder-move.cfg
+  modelDigest: 19f791126fa6147eb3de8871eb040e72ef87cee5ce6130e6ade820ab041cffb3
+  states: 322
+  held:
+    - OnlyOneWorks
+    - WorksOnTheLatest
+    - NothingReplaced
+    - NothingLeftBehind
+    - NeverStuck
+    - SomewhereToWork
+    - PutBackWhole
+  broke: []
+  unchecked: []
 ---
 `moving` takes the files of one piece of work from one machine to another, and back. A `Mover` holds the project's folder on both sides, copies what the other side lacks, compares, saves one decision, and opens the folder on one side only.
 
@@ -104,6 +126,6 @@ Refused before anything changes: names that are not UTF-8, names the destination
 
 ## Model coverage
 
-The model has two folders and one or two moves one after another, where the second starts at any point after the first was decided. Every request can be lost, repeated or take effect at any later moment. A program can work, stop or die at any time, and an editor can save without asking. The saved check has one move and 1,078 states at most two versions of the work. `tla/folder-move-wide.cfg` has two moves and three versions: 12,688 states, run by hand with TLC 1.7.4 because Nessa Docs takes at most 2,000. Ten controls remove one rule each, and the checker finds the failure for every one.
+The model has two folders and one or two moves one after another, where the second starts at any point after the first was decided. Every request can be lost, repeated or take effect at any later moment. A program can work, stop or die at any time, and an editor can save without asking. The saved check has one move, at most two versions of the work, and 322 states. `tla/folder-move-wide.cfg` has two moves and three versions: 12,688 states, run by hand with TLC 1.7.4 because Nessa Docs takes at most 2,000. Ten controls remove one rule each, and the checker finds the failure for every one.
 
 The model does not know files. `random_folders_arrive_whole_or_not_at_all` does: random folders with repositories, merges under way, links, odd names and read-only folders are moved up to three times, while requests and answers are lost, bytes damaged and disk steps fail. What arrived is compared by listing files and asking git, not by the code under test. `MOVE_SEEDS=0..1000` runs a thousand of them.
