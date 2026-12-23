@@ -2,7 +2,7 @@
 id: "machine-wake"
 title: "Wake a cloud machine and know it is ready"
 kind: "statechart"
-sourceRevision: "8b2345efc39acd7e439fbb485b77becc208fe6a1"
+sourceRevision: "1416754b8ea6ade81dd73dc24dc5e49afe888be4"
 status: "implemented"
 summary: "A machine is called ready only from one read that shows it running
   what was proven, and a wake that fails is put back."
@@ -17,9 +17,9 @@ sources:
 diagramLinks: {}
 model: { "spec": "tla/machine-wake.tla", "config": "tla/machine-wake.cfg" }
 modelCheck:
-  sourceRevision: "8b2345efc39acd7e439fbb485b77becc208fe6a1"
+  sourceRevision: "1416754b8ea6ade81dd73dc24dc5e49afe888be4"
   checker: tlc-1.7.4
-  date: 2026-12-23T11:30:58.811Z
+  date: 2026-12-23T12:16:36.338Z
   config: tla/machine-wake.cfg
   modelDigest: aa84795bd904fee87ece71554e67618e6eaa47b9862ed8cee59dc6e51944278c
   states: 482
