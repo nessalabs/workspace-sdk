@@ -2,14 +2,30 @@
 id: "machine-move"
 title: "Keep one machine working during a move"
 kind: "statechart"
+sourceRevision: "9ee6b6490f1d780a90743083a02a589205c8c79d"
 status: "proposed"
-summary: "The shape a move between machines uses: both machines are held until the move is decided."
+summary: "The shape a move between machines uses: both machines are held until
+  the move is decided."
 parent: "workspace-sdk"
-sources: ["src/ports/i_machine_cloud.rs", "src/testing/stand_in_cloud.rs"]
+sources: [ "src/ports/i_machine_cloud.rs", "src/testing/stand_in_cloud.rs" ]
 diagramLinks: {}
 model: { "spec": "tla/machine-move.tla", "config": "tla/machine-move.cfg" }
+modelCheck:
+  sourceRevision: "9ee6b6490f1d780a90743083a02a589205c8c79d"
+  checker: tlc-1.7.4
+  date: 2026-12-23T09:47:13.796Z
+  config: tla/machine-move.cfg
+  modelDigest: 4c9f828d554306e9e92e569cbd5dc0286a6fc8bd96dfbb7859b68e645c7e2904
+  states: 292
+  held:
+    - NeverBoth
+    - NothingLeftBehind
+    - SomewhereToGo
+    - NewWorkIsKept
+    - NeverStuck
+  broke: []
+  unchecked: []
 ---
-
 Moving work from one machine to another must never leave both working on the same chat. The later "Moving files" work builds this. What exists today is the shape on `IMachines` (`leave`, `arrive`, `release`), the rules below that a cloud keeps, and a stand-in cloud that follows them. No real cloud offers moves yet: `limits().moves` is false on Boat and Agent37.
 
 ## Example: the network drops halfway

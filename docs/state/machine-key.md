@@ -2,8 +2,10 @@
 id: "machine-key"
 title: "Get a machine once and find it again"
 kind: "statechart"
+sourceRevision: "9ee6b6490f1d780a90743083a02a589205c8c79d"
 status: "implemented"
-summary: "One key names one machine from before it is asked for until after it is removed, on every cloud."
+summary: "One key names one machine from before it is asked for until after it
+  is removed, on every cloud."
 parent: "workspace-sdk"
 sources:
   [
@@ -11,12 +13,27 @@ sources:
     "src/ports/i_machine_cloud.rs",
     "src/providers/cloud_machines.rs",
     "src/providers/creation.rs",
-    "src/testing/machines_contract.rs",
+    "src/testing/machines_contract.rs"
   ]
 diagramLinks: { Moving: machine-move }
 model: { "spec": "tla/machine-key.tla", "config": "tla/machine-key.cfg" }
+modelCheck:
+  sourceRevision: "9ee6b6490f1d780a90743083a02a589205c8c79d"
+  checker: tlc-1.7.4
+  date: 2026-12-23T09:47:13.088Z
+  config: tla/machine-key.cfg
+  modelDigest: 1d3430c4ebe3331e7f9e212db9704fb5358d111110134187496267b0da1607ea
+  states: 89
+  held:
+    - AlwaysFindable
+    - NoSecondOverAKnownOne
+    - NeverChosen
+    - RemovedStaysRemoved
+    - OthersUntouched
+    - RetiredIsSwept
+  broke: []
+  unchecked: []
 ---
-
 A cloud machine costs money from the moment it exists, even when the answer that named it was lost. The caller makes a key and saves it before asking. From then on the key names that machine: asking again finds it, and removing it retires the key for good.
 
 `IMachines` is what an application uses. `CloudMachines` is its one implementation and owns every rule on this page. A cloud adapter implements `IMachineCloud`, which only reports and changes what the cloud has, so a new cloud gets the same rules without writing them again.
