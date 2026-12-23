@@ -19,7 +19,7 @@ mod space;
 mod ssh;
 mod supervisor_deployment;
 mod system_command_runner;
-pub use cloud_machines::CloudMachines;
+pub use cloud_machines::{CloudMachines, CloudMachinesBuilder};
 #[cfg(feature = "container")]
 pub use container::{ContainerAttachOptions, ContainerConfig, ContainerProvider};
 pub use creation::{find_or_create, CreationFailure, CreationOrigin};

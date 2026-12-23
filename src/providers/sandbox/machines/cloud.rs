@@ -20,8 +20,8 @@ use super::{
 };
 use crate::{
     domain::machines::{
-        Backstop, Idempotency, Labels, Lifetime, Limits, MachineError, MachineKey, MachineRef,
-        MachineRequest, MachineState, Made, Proven, RefusalCause, Refused, StopReason, KEY_LABEL,
+        Backstop, Idempotency, Labels, Lifetime, Limits, MachineError, MachineKey, MachineRequest,
+        MachineState, Made, Proven, RefusalCause, Refused, StopReason, KEY_LABEL,
     },
     ports::{IConnection, IMachineCloud, Seen, SocketForward, Submitted},
     providers::{openssh::SshConnection, sandbox::ssh_route},
@@ -167,7 +167,8 @@ impl IMachineCloud for BoatCloud {
         let made = made(&created, key)?;
         Ok(match (state, made.refusal()) {
             (MachineState::Failed, None) => Made::new(
-                made.machine().clone(),
+                key.clone(),
+                id,
                 made.proven().clone(),
                 Some(Refused {
                     cause: RefusalCause::Failed,
@@ -267,7 +268,8 @@ fn seen(vm: Sandbox) -> Seen {
 /// A creation's answer.
 fn made(created: &Created, key: &MachineKey) -> Result<Made, MachineError> {
     Ok(Made::new(
-        MachineRef::new(key.clone()).with_id(created.vm()),
+        key.clone(),
+        created.vm(),
         proven(created.admission())?,
         created.refusal().map(refused),
     ))

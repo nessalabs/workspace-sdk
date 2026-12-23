@@ -10,7 +10,7 @@ diagramLinks: {}
 model: { "spec": "tla/machine-move.tla", "config": "tla/machine-move.cfg" }
 ---
 
-Moving work from one machine to another must never leave both working on the same chat. The later "Moving files" work builds this. What exists today is the shape on `IMachines` (`leave`, `arrive`, `release`), the rule that a held machine cannot be made ready, and a stand-in cloud that follows it. No real cloud offers moves yet: `limits().moves` is false on Boat and Agent37.
+Moving work from one machine to another must never leave both working on the same chat. The later "Moving files" work builds this. What exists today is the shape on `IMachines` (`leave`, `arrive`, `release`), the rules below that a cloud keeps, and a stand-in cloud that follows them. No real cloud offers moves yet: `limits().moves` is false on Boat and Agent37.
 
 ## Example: the network drops halfway
 
@@ -32,13 +32,16 @@ stateDiagram-v2
 
 | Rule | What it promises | Checked by |
 | --- | --- | --- |
-| MOVE-001 | A held machine answers `Held` to `ready`, whoever asks, until the same move releases it. | `NeverBoth`; contract `a_held_machine_stays_stopped` |
-| MOVE-002 | The checkpoint is taken after the source stopped, so nothing written later is lost. | `NothingLeftBehind` |
-| MOVE-003 | Which side is released is decided once and saved by the application before either is released. | `NeverBoth` (control `decide-twice`) |
+| MOVE-001 | A held machine answers `Held` to `ready`, whoever asks, until the same move releases it. The cloud refuses the wake itself, when it takes effect, so a late one cannot wake it either. | `NeverBoth`; contract `a_held_machine_stays_stopped`, `a_late_step_never_undoes_a_move` |
+| MOVE-002 | The checkpoint is taken after the source was held and stopped, so nothing written later is lost. | `NothingLeftBehind`; `a_held_machine_stays_stopped` |
+| MOVE-003 | Which side is released is decided once and saved by the application before either is released, and the destination is first made ready after that. | `NeverBoth` (controls `decide-twice`, `wake-the-destination-before-deciding`) |
 | MOVE-004 | The source is removed only after the destination has the checkpoint and the move was decided for it. | `SomewhereToGo` |
+| MOVE-005 | A release ends the move on its machine for good, held or not. A `leave` or `arrive` that lands afterwards answers `MoveEnded` and changes nothing, so new work is never replaced and a machine is never held by a move that is over. | `NewWorkIsKept`, `NeverStuck`; `a_late_step_never_undoes_a_move` |
 
 MOVE-003 and MOVE-004 are the application's to keep: the SDK sees one machine at a time and cannot tell that both sides were released. The piece that builds moving files decides whether the SDK records the decision too.
 
+MOVE-001 and MOVE-005 are the cloud adapter's to keep. A check in one request and the act in another would leave a gap for a late request, so the hold and the ended moves have to be read by the request that acts. An adapter that cannot do that must not offer moves. The ended moves are kept with the machine: one key for each move it took part in.
+
 ## Model coverage
 
-The model has one move, one source and one destination, with every step repeatable and readiness asked of either machine at any time. It does not model file contents, the transport of a checkpoint, or two moves of one chat at once.
+The model has one move, one source and one destination. Every request can be repeated, lost, or take effect at any later moment, and the source can be woken at any time by anyone. It does not model file contents beyond "older" and "newer", the transport of a checkpoint, or two moves of one chat at once. Eight controls remove one rule each, and the checker finds the failure for every one.

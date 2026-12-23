@@ -9,7 +9,7 @@ sources:
   [
     "src/ports/i_machines.rs",
     "src/ports/i_machine_cloud.rs",
-    "src/application/cloud_machines.rs",
+    "src/providers/cloud_machines.rs",
     "src/providers/creation.rs",
     "src/testing/machines_contract.rs",
   ]
@@ -32,7 +32,7 @@ stateDiagram-v2
     [*] --> Looking: caller saves the key / create
     Looking --> Asking: nothing carries the key
     Looking --> Named: one machine carries it
-    Looking --> Ambiguous: several carry it
+    Looking --> Ambiguous: a search finds several
     Asking --> Named: answered
     Asking --> Looking: answer lost, ask again
     Named --> InUse: key not retired
@@ -58,25 +58,27 @@ stateDiagram-v2
 
 | Rule | What it promises | Checked by |
 | --- | --- | --- |
-| MACHINE-001 | Every machine carries its key's label from creation, so `list` shows it even if the caller lost its id. | `AlwaysFindable`; contract `lost_answers_make_one_machine` |
-| MACHINE-002 | A request to make one is sent only after a search by key found none. | `NoSecondOverAKnownOne`; `lost_answers_make_one_machine` |
-| MACHINE-003 | Several machines under one key are `Ambiguous`: all are listed, none is chosen, and `remove` removes all. | `NeverChosen`; `several_machines_are_never_chosen_between` |
+| MACHINE-001 | Every machine carries its key's label from creation, so `list` shows it, running or stopped, even if the caller lost its id. | `AlwaysFindable`; contract `lost_answers_make_one_machine`, `every_machine_is_listed` |
+| MACHINE-002 | A request to make one is sent only after a search by key found none. | `NoSecondOverAKnownOne`; `lost_answers_make_one_machine`, `a_key_names_one_machine` |
+| MACHINE-003 | A search that finds several machines under one key answers `Ambiguous`: all are listed, none is chosen, and `remove` removes all. | `NeverChosen`; `several_machines_are_never_chosen_between` |
 | MACHINE-004 | The key is retired before anything is deleted, and read again after a creation is answered. A retired key never hands out a machine. | `RemovedStaysRemoved`; `a_removed_machine_stays_removed` |
 | MACHINE-005 | A machine that lands late, after its key was retired, is listed as retired, and `remove` takes it away. | `RetiredIsSwept`; `a_late_machine_is_swept` |
-| MACHINE-006 | A machine that does not carry the key is never stopped, changed or removed, even when its id is given. | `OthersUntouched`; `other_machines_are_never_touched` |
-| MACHINE-007 | What a cloud cannot do is in `limits()`, and a request that needs it is refused before the cloud is asked. | `what_a_cloud_cannot_do_is_told_first` |
+| MACHINE-006 | A saved id is only a hint. A machine that does not carry the key is never stopped, changed or removed by its id, and one that does is found and removed even when the saved id is wrong or gone. | `OthersUntouched`; `other_machines_are_never_touched` |
+| MACHINE-007 | What a cloud cannot do is in `limits()`, and a request that needs it is refused before the cloud is asked. What it can do reaches the machine. | `what_a_cloud_cannot_do_is_told_first`, `a_machine_is_given_what_was_asked_for`, `a_connection_goes_to_the_machine_asked_for` |
 | MACHINE-008 | A failed read is an error, never an empty list or an absent machine. | `a_failed_read_is_never_an_empty_answer` |
 | MACHINE-009 | Stopping, waking, removing and taking a snapshot can each be repeated after a lost answer. | `every_step_can_be_repeated`, `a_snapshot_is_taken_once` |
 
 ## Failure and retry
 
-`ProvisioningUncertain`, `Timeout`, `Provider` and `Records` say nothing about whether a machine exists. Repeat the same call. `NotFound` from `remove` means nothing carries the key now; a creation the cloud has not acted on yet can still land, so an application that ever lost a creation's answer calls `list` from time to time and removes whatever it reports as retired or does not recognize. The SDK does not run that sweep by itself.
+`ProvisioningUncertain`, `Timeout`, `Provider` and `Records` say nothing about whether a machine exists. Repeat the same call. `MachineError::applied()` answers `No` only for the errors after which nothing changed and nothing will. `NotFound` from `remove` means nothing carries the key now; a creation the cloud has not acted on yet can still land, so an application that ever lost a creation's answer calls `list` from time to time and removes whatever it reports as retired or does not recognize. The SDK does not run that sweep by itself. A stop or a wake can land late in the same way; `state` tells where a machine stands.
 
-Attempts for one key are serialized by the caller. Where `limits().idempotency` is `Tagged`, two attempts at the same moment, or one that lands after a second was sent, can make two machines. They are both found, and MACHINE-003 applies.
+`remove` first deletes the machine whose id was saved and then searches for others, so a search that fails keeps no known machine billing. It still answers the failure, because another machine may be left.
+
+Attempts for one key are serialized by the caller. Where `limits().idempotency` is `Tagged`, two attempts at the same moment, or one that lands after a second was sent, can make two machines. One of them can then be handed out by the attempt that made it, before any search sees both. The next search does, and MACHINE-003 applies from there.
 
 ## Cost
 
-An operation on a machine whose id is known makes a constant number of requests. Without the id it searches by key: one filtered request on Boat, and one read of the account's whole list on Agent37, which has no filter. `list` reads every machine of the account once, page by page. One retired key is kept for each machine ever removed.
+Reading, stopping, waking or connecting to a machine whose id is known makes a constant number of requests. `create` and `remove` always search by key, and the others do when the id is missing or gone: one filtered request on Boat, and one read of the account's whole list on Agent37, which has no filter. `list` reads every machine of the account once, page by page. One retired key is kept for each machine ever removed.
 
 ## Model coverage
 

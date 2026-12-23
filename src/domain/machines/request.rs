@@ -15,6 +15,11 @@ pub const MAX_LABELS: usize = 16;
 pub const MAX_LABEL: usize = 256;
 /// The most destinations one machine may be allowed.
 pub const MAX_NETWORK_HOSTS: usize = 256;
+/// The longest template, in bytes: long enough for an image named by its
+/// registry, repository and digest.
+pub const MAX_TEMPLATE: usize = 384;
+/// The longest network destination, in bytes: a host name, `:` and a port.
+const MAX_DESTINATION: usize = 260;
 /// What the SDK's own label names start with.
 const RESERVED: &str = "workspace_sdk";
 
@@ -87,12 +92,25 @@ pub enum Network {
     /// Anywhere. Nothing is asked of the cloud.
     #[default]
     Open,
-    /// Only to these host names or address ranges; to none when empty.
+    /// Only to these destinations; to none when empty. Each is a host name,
+    /// `*.` and a host name, or an address range, and may end in `:` and one
+    /// port.
     Only(BTreeSet<String>),
 }
 
 /// What one machine is made from, on whichever cloud. Every attempt under
 /// one key sends the same request.
+///
+/// ```
+/// # use std::{collections::BTreeMap, time::Duration};
+/// # use workspace_sdk::domain::machines::{Lifetime, MachineRequest};
+/// # fn main() -> Result<(), workspace_sdk::domain::machines::MachineError> {
+/// let request = MachineRequest::builder("nessa-runtime@3", Lifetime::Idle(Duration::from_secs(900)))
+///     .variables(BTreeMap::from([("ROOM".into(), "17".into())]))
+///     .build()?;
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// Its `Debug` shows variable names only, never their values.
 #[derive(Clone, PartialEq, Eq)]
@@ -106,45 +124,102 @@ pub struct MachineRequest {
     network: Network,
     snapshot: Option<SnapshotKey>,
 }
-impl MachineRequest {
-    /// A machine made from `template` (the cloud's image or pinned
-    /// template), stopped by its cloud as `lifetime` says, holding
-    /// `variables` in its environment. Each cloud checks the template's
+
+/// A [`MachineRequest`] being put together. Nothing is checked before
+/// [`Self::build`].
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct MachineRequestBuilder(MachineRequest);
+impl MachineRequestBuilder {
+    /// Set `variables` in the machine's environment. None by default.
+    pub fn variables(mut self, variables: BTreeMap<String, String>) -> Self {
+        self.0.variables = variables;
+        self
+    }
+    /// The variables named here must reach the machine without its cloud
+    /// showing them back to anyone who can read the account. None by default.
+    pub fn secrets(mut self, secrets: BTreeSet<String>) -> Self {
+        self.0.secrets = secrets;
+        self
+    }
+    /// Carry `labels`, so that a group of machines is found again. None by
+    /// default.
+    pub fn labels(mut self, labels: Labels) -> Self {
+        self.0.labels = labels;
+        self
+    }
+    /// Have this shape. By default it has the one its cloud was configured
+    /// with.
+    pub fn size(mut self, size: MachineSize) -> Self {
+        self.0.size = Some(size);
+        self
+    }
+    /// Be held to `network` by its cloud. [`Network::Open`] by default.
+    pub fn network(mut self, network: Network) -> Self {
+        self.0.network = network;
+        self
+    }
+    /// Start from the files in `snapshot`. By default it starts from its
+    /// template's.
+    pub fn snapshot(mut self, snapshot: SnapshotKey) -> Self {
+        self.0.snapshot = Some(snapshot);
+        self
+    }
+    /// The request, checked. Whether a cloud can meet it is
+    /// [`super::Limits::meet`]'s answer, and each cloud checks the template's
     /// form.
     ///
     /// # Errors
-    /// [`MachineError::InvalidInput`] for an empty template or one over 128
-    /// bytes or with anything but printable ASCII, a zero lifetime, more than
-    /// [`MAX_MACHINE_VARIABLES`] variables, a variable not named like a
-    /// shell variable (at most 128 bytes), or a value over
-    /// [`MAX_MACHINE_VARIABLE`] bytes or holding NUL.
-    pub fn new(
-        template: impl Into<String>,
-        lifetime: Lifetime,
-        variables: BTreeMap<String, String>,
-    ) -> Result<Self, MachineError> {
-        let template = template.into();
-        let named = |name: &str| {
-            !name.is_empty()
-                && name.len() <= 128
-                && !name.as_bytes()[0].is_ascii_digit()
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        };
-        if template.is_empty()
-            || template.len() > 128
-            || !template.bytes().all(|b| b.is_ascii_graphic())
-            || lifetime.duration().is_some_and(|d| d.is_zero())
-            || variables.len() > MAX_MACHINE_VARIABLES
-            || variables.iter().any(|(name, value)| {
-                !named(name) || value.len() > MAX_MACHINE_VARIABLE || value.contains('\0')
+    /// [`MachineError::InvalidInput`] for an empty template or one over
+    /// [`MAX_TEMPLATE`] bytes or with anything but printable ASCII; a zero
+    /// lifetime; more than [`MAX_MACHINE_VARIABLES`] variables, one not named
+    /// like a shell variable (at most 128 bytes), or a value over
+    /// [`MAX_MACHINE_VARIABLE`] bytes or holding NUL; a secret that names no
+    /// variable; more than [`MAX_NETWORK_HOSTS`] destinations, or one that is
+    /// not 1 to 260 letters, digits, `.`, `-`, `*`, `:` or `/`.
+    pub fn build(self) -> Result<MachineRequest, MachineError> {
+        let request = self.0;
+        let template = &request.template;
+        let sound = (1..=MAX_TEMPLATE).contains(&template.len())
+            && template.bytes().all(|b| b.is_ascii_graphic())
+            && !request.lifetime.duration().is_some_and(|d| d.is_zero())
+            && request.variables.len() <= MAX_MACHINE_VARIABLES
+            && request.variables.iter().all(|(name, value)| {
+                variable(name) && value.len() <= MAX_MACHINE_VARIABLE && !value.contains('\0')
             })
-        {
-            return Err(MachineError::InvalidInput);
-        }
-        Ok(Self {
-            template,
+            && request
+                .secrets
+                .iter()
+                .all(|name| request.variables.contains_key(name))
+            && match &request.network {
+                Network::Open => true,
+                Network::Only(hosts) => {
+                    hosts.len() <= MAX_NETWORK_HOSTS && hosts.iter().all(|host| destination(host))
+                }
+            };
+        sound.then_some(request).ok_or(MachineError::InvalidInput)
+    }
+}
+fn variable(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+fn destination(host: &str) -> bool {
+    (1..=MAX_DESTINATION).contains(&host.len())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-*:/".contains(&b))
+}
+
+impl MachineRequest {
+    /// A machine made from `template` (the cloud's image or pinned template)
+    /// and stopped by its cloud as `lifetime` says.
+    pub fn builder(template: impl Into<String>, lifetime: Lifetime) -> MachineRequestBuilder {
+        MachineRequestBuilder(Self {
+            template: template.into(),
             lifetime,
-            variables,
+            variables: BTreeMap::new(),
             secrets: BTreeSet::new(),
             labels: Labels::default(),
             size: None,
@@ -152,57 +227,9 @@ impl MachineRequest {
             snapshot: None,
         })
     }
-    /// The same machine carrying `labels`.
-    pub fn with_labels(mut self, labels: Labels) -> Self {
-        self.labels = labels;
-        self
-    }
-    /// The same machine in this shape. Without one, its cloud's configured
-    /// shape is used.
-    pub fn with_size(mut self, size: MachineSize) -> Self {
-        self.size = Some(size);
-        self
-    }
-    /// The same machine, whose variables named in `secrets` must reach it
-    /// without its cloud showing them back to anyone who can read the
-    /// account.
-    ///
-    /// # Errors
-    /// [`MachineError::InvalidInput`] for a name that is not one of its
-    /// variables.
-    pub fn with_secrets(mut self, secrets: BTreeSet<String>) -> Result<Self, MachineError> {
-        if !secrets.iter().all(|name| self.variables.contains_key(name)) {
-            return Err(MachineError::InvalidInput);
-        }
-        self.secrets = secrets;
-        Ok(self)
-    }
-    /// The same machine, held to `network` by its cloud.
-    ///
-    /// # Errors
-    /// [`MachineError::InvalidInput`] for more than [`MAX_NETWORK_HOSTS`]
-    /// hosts, or one that is not 1 to 253 letters, digits, `.`, `-`, `*`,
-    /// `:` or `/`.
-    pub fn with_network(mut self, network: Network) -> Result<Self, MachineError> {
-        if let Network::Only(hosts) = &network {
-            let plain = |host: &String| {
-                (1..=253).contains(&host.len())
-                    && host
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-*:/".contains(&b))
-            };
-            if hosts.len() > MAX_NETWORK_HOSTS || !hosts.iter().all(plain) {
-                return Err(MachineError::InvalidInput);
-            }
-        }
-        self.network = network;
-        Ok(self)
-    }
-    /// The same machine, starting from the files in `snapshot` instead of its
-    /// template's.
-    pub fn from_snapshot(mut self, snapshot: SnapshotKey) -> Self {
-        self.snapshot = Some(snapshot);
-        self
+    /// A request that differs from this one in what is set next.
+    pub fn into_builder(self) -> MachineRequestBuilder {
+        MachineRequestBuilder(self)
     }
     /// The image or pinned template.
     pub fn template(&self) -> &str {

@@ -10,7 +10,7 @@ use crate::{
     domain::machines::{
         Idempotency, Inventory, Labels, Lifetime, MachineError, MachineKey, MachineRef,
         MachineRequest, MachineSize, MachineState, MachineView, Made, MoveKey, Need, Network,
-        Proven, Removal, SnapshotKey, StopReason,
+        NetworkControl, Proven, Removal, SnapshotKey, StopReason,
     },
     ports::{IMachineCloud, IMachines},
     providers::CloudMachines,
@@ -27,13 +27,31 @@ use std::{
 /// help, and how long it waits in between.
 const ATTEMPTS: usize = 20;
 const PAUSE: Duration = Duration::from_millis(50);
+/// More machines than a stand-in service should answer on one page.
+const MANY: usize = 9;
+
+/// What a cloud's service was told to give one machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Given {
+    /// The variables it shows to whoever reads the account.
+    pub shown: BTreeMap<String, String>,
+    /// The variables it only gives to the machine.
+    pub secret: BTreeMap<String, String>,
+    /// The shape, if one was named.
+    pub size: Option<MachineSize>,
+    /// Where it lets the machine connect to.
+    pub network: Network,
+}
 
 /// An adapter under test, and the stand-in service behind it.
 #[async_trait]
 pub trait IContractCloud: Send + Sync {
+    /// The adapter.
+    type Cloud: IMachineCloud + 'static;
     /// The adapter. Asked for twice, both reach the same account.
-    fn cloud(&self) -> Arc<dyn IMachineCloud>;
-    /// What an admitted machine is made from here.
+    fn cloud(&self) -> Self::Cloud;
+    /// What an admitted machine is made from here, with at least one
+    /// variable.
     fn request(&self) -> MachineRequest;
     /// A lifetime this cloud does not enforce.
     fn unenforced(&self) -> Lifetime;
@@ -50,15 +68,35 @@ pub trait IContractCloud: Send + Sync {
     /// Put a running machine in the account without the adapter, carrying
     /// `key` or none, and answer its id.
     fn plant(&self, key: Option<&MachineKey>) -> String;
+    /// What the service was told to give machine `id`.
+    fn given(&self, id: &str) -> Option<Given>;
+    /// The machines a connection was opened towards, in order.
+    fn dialed(&self) -> Vec<String>;
+    /// What machine `id` holds. Asked only where snapshots or moves are
+    /// offered.
+    fn files(&self, _id: &str) -> Option<String> {
+        None
+    }
+    /// Work in machine `id`, so that it holds `files`, and answer whether it
+    /// ran. Asked only where snapshots or moves are offered.
+    fn work(&self, _id: &str, _files: &str) -> bool {
+        false
+    }
 }
 
 /// Run every test of the contract, each as a `#[tokio::test]` of its own, on
 /// what the expression answers: an [`IContractCloud`] with an empty account.
+///
+/// The crate that uses it needs the `testing` feature, `tokio` with `macros`
+/// and `rt` among its test dependencies, and `async-trait` to implement
+/// [`IContractCloud`]. The expression may `.await`.
 #[macro_export]
 macro_rules! machines_contract {
     ($fresh:expr) => {
         $crate::machines_contract!(@each $fresh;
             what_a_cloud_cannot_do_is_told_first,
+            a_machine_is_given_what_was_asked_for,
+            a_connection_goes_to_the_machine_asked_for,
             a_key_names_one_machine,
             lost_answers_make_one_machine,
             several_machines_are_never_chosen_between,
@@ -70,9 +108,11 @@ macro_rules! machines_contract {
             nothing_happens_without_the_record_of_retired_keys,
             a_machine_is_held_to_its_proof,
             every_step_can_be_repeated,
+            every_machine_is_listed,
             machines_are_found_by_label,
             a_snapshot_is_taken_once,
             a_held_machine_stays_stopped,
+            a_late_step_never_undoes_a_move,
         );
     };
     (@each $fresh:expr; $($case:ident,)*) => {
@@ -89,27 +129,35 @@ macro_rules! machines_contract {
 fn key(name: &str) -> MachineKey {
     MachineKey::new(format!("contract-{name}")).expect("a valid key")
 }
+fn client(subject: &impl IContractCloud, retired: &Arc<MemoryRetiredKeys>) -> CloudMachines {
+    CloudMachines::builder(subject.cloud(), retired.clone())
+        .build()
+        .expect("a valid budget")
+}
+fn id(made: &Made) -> &str {
+    made.machine().id().expect("a made machine has an id")
+}
 /// The application's side: its record of retired keys, and one client.
 struct Application {
     retired: Arc<MemoryRetiredKeys>,
     machines: CloudMachines,
 }
 impl Application {
-    fn new(subject: &dyn IContractCloud) -> Self {
+    fn new(subject: &impl IContractCloud) -> Self {
         let retired = Arc::new(MemoryRetiredKeys::default());
         Self {
-            machines: CloudMachines::new(subject.cloud(), retired.clone()),
+            machines: client(subject, &retired),
             retired,
         }
     }
     /// The same application after a restart.
-    fn restarted(&self, subject: &dyn IContractCloud) -> Self {
+    fn restarted(&self, subject: &impl IContractCloud) -> Self {
         Self {
-            machines: CloudMachines::new(subject.cloud(), self.retired.clone()),
+            machines: client(subject, &self.retired),
             retired: self.retired.clone(),
         }
     }
-    async fn make(&self, subject: &dyn IContractCloud, key: &MachineKey) -> Made {
+    async fn make(&self, subject: &impl IContractCloud, key: &MachineKey) -> Made {
         let request = subject.request();
         let made = again(|| self.machines.create(&request, key)).await;
         assert_eq!(made.refusal(), None);
@@ -157,7 +205,7 @@ async fn again<T, F: Future<Output = Result<T, MachineError>>>(ask: impl Fn() ->
     panic!("asking again never helped: {last:?}");
 }
 /// The machines that bill under `key`.
-fn under(subject: &dyn IContractCloud, key: &MachineKey) -> Vec<String> {
+fn under(subject: &impl IContractCloud, key: &MachineKey) -> Vec<String> {
     subject
         .billed()
         .into_iter()
@@ -168,19 +216,17 @@ fn under(subject: &dyn IContractCloud, key: &MachineKey) -> Vec<String> {
 
 /// MACHINE-007: a request the cloud cannot meet is refused before it is
 /// asked, and one it says it can is met.
-pub async fn what_a_cloud_cannot_do_is_told_first(subject: &dyn IContractCloud) {
+pub async fn what_a_cloud_cannot_do_is_told_first(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let machines = &app.machines;
     let limits = machines.limits();
     let plain = subject.request();
-    let copy = |lifetime| {
-        MachineRequest::new(plain.template(), lifetime, plain.variables().clone()).unwrap()
-    };
-    let name = plain.variables().keys().next().cloned();
+    let change = || plain.clone().into_builder();
+    let otherwise = MachineRequest::builder(plain.template(), subject.unenforced());
     let mut unmet = vec![
-        (copy(subject.unenforced()), Need::Lifetime),
+        (otherwise, Need::Lifetime),
         (
-            plain.clone().with_size(MachineSize {
+            change().size(MachineSize {
                 milli_cpus: 1,
                 memory_mib: 1,
                 disk_gib: 1,
@@ -188,25 +234,23 @@ pub async fn what_a_cloud_cannot_do_is_told_first(subject: &dyn IContractCloud) 
             Need::Size,
         ),
     ];
-    if let (false, Some(name)) = (limits.secrets, name) {
-        let secret = plain.clone().with_secrets(BTreeSet::from([name])).unwrap();
+    if !limits.secrets {
+        let secret = change().secrets(BTreeSet::from([variable(&plain)]));
         unmet.push((secret, Need::Secrets));
     }
-    if !limits.network {
+    if limits.network != NetworkControl::Outside {
         let closed = Network::Only(BTreeSet::new());
-        unmet.push((plain.clone().with_network(closed).unwrap(), Need::Network));
+        unmet.push((change().network(closed), Need::Network));
     }
     let snapshot = SnapshotKey::new("contract-snapshot").unwrap();
     if limits.snapshots.is_none() {
-        unmet.push((
-            plain.clone().from_snapshot(snapshot.clone()),
-            Need::Snapshots,
-        ));
+        unmet.push((change().snapshot(snapshot.clone()), Need::Snapshots));
     }
     let made = app.make(subject, &key("first")).await;
     let before = subject.asked();
-    for (request, need) in &unmet {
-        let refused = MachineError::NotOffered(*need);
+    for (request, need) in unmet {
+        let request = &request.build().unwrap();
+        let refused = MachineError::NotOffered(need);
         assert_eq!(machines.prepare(request).await, Err(refused.clone()));
         let create = machines.create(request, &key("unmet")).await;
         assert_eq!(create, Err(refused.clone()));
@@ -234,23 +278,93 @@ pub async fn what_a_cloud_cannot_do_is_told_first(subject: &dyn IContractCloud) 
     assert_eq!(subject.asked(), before, "the cloud was asked");
 
     machines.prepare(&plain).await.unwrap();
-    for (index, offer) in limits.sizes.iter().enumerate() {
-        let sized = plain.clone().with_size(MachineSize {
-            milli_cpus: offer.milli_cpus,
-            memory_mib: offer.memory_mib,
-            disk_gib: offer.max_disk_gib,
-        });
-        let made = machines
-            .create(&sized, &key(&format!("size-{index}")))
+}
+/// The name of a variable `request` holds.
+fn variable(request: &MachineRequest) -> String {
+    let name = request.variables().keys().next();
+    name.expect("the contract's request holds a variable")
+        .clone()
+}
+
+/// MACHINE-007: whatever a cloud says it can do reaches the machine: its
+/// variables, each size, a secret nobody is shown, a network rule.
+pub async fn a_machine_is_given_what_was_asked_for(subject: &impl IContractCloud) {
+    let app = Application::new(subject);
+    let limits = app.machines.limits();
+    let plain = subject.request();
+    let change = || plain.clone().into_builder();
+    let mut requests = vec![change()];
+    for offer in &limits.sizes {
+        for disk_gib in [offer.min_disk_gib, offer.max_disk_gib] {
+            requests.push(change().size(MachineSize {
+                milli_cpus: offer.milli_cpus,
+                memory_mib: offer.memory_mib,
+                disk_gib,
+            }));
+        }
+    }
+    if limits.secrets {
+        requests.push(change().secrets(BTreeSet::from([variable(&plain)])));
+    }
+    if limits.network == NetworkControl::Outside {
+        requests.push(change().network(Network::Only(BTreeSet::new())));
+        let one = BTreeSet::from(["example.com:443".to_owned()]);
+        requests.push(change().network(Network::Only(one)));
+    }
+    for (index, request) in requests.into_iter().enumerate() {
+        let request = request.build().unwrap();
+        let made = app
+            .machines
+            .create(&request, &key(&format!("given-{index}")))
             .await
             .unwrap();
         assert_eq!(made.refusal(), None);
+        let given = subject.given(id(&made)).expect("it exists");
+        let secret = |name: &String| request.secrets().contains(name);
+        for (name, value) in request.variables() {
+            let (told, hidden) = match secret(name) {
+                true => (&given.secret, &given.shown),
+                false => (&given.shown, &given.secret),
+            };
+            assert_eq!(told.get(name), Some(value), "{name}");
+            assert_eq!(hidden.get(name), None, "{name}");
+        }
+        if request.size().is_some() {
+            assert_eq!(given.size, request.size());
+        }
+        assert_eq!(&given.network, request.network());
     }
+}
+
+/// Where connections are offered, one goes to the machine asked for, and
+/// none to a machine that rests or was given up. Signing in is not part of
+/// the contract: a stand-in service has nothing to sign in to.
+pub async fn a_connection_goes_to_the_machine_asked_for(subject: &impl IContractCloud) {
+    let app = Application::new(subject);
+    let machines = &app.machines;
+    if !machines.limits().connections {
+        return;
+    }
+    let (one, other) = (
+        app.make(subject, &key("reached")).await,
+        app.make(subject, &key("not-reached")).await,
+    );
+    let _ = machines.connect(one.machine(), None).await;
+    assert_eq!(subject.dialed(), [id(&one)]);
+
+    again(|| machines.stop(other.machine(), StopReason::Idle)).await;
+    app.reaches(other.machine(), MachineState::Stopped).await;
+    let resting = machines.connect(other.machine(), None).await;
+    assert_eq!(resting.err(), Some(MachineError::NotRunning));
+    app.remove(one.machine()).await;
+    let gone = machines.connect(one.machine(), None).await;
+    assert_eq!(gone.err(), Some(MachineError::KeyRetired));
+    assert_eq!(subject.dialed(), [id(&one)]);
 }
 
 /// MACHINE-001, MACHINE-002: a key names one machine, on every attempt and
 /// after a restart, whether or not its id was kept.
-pub async fn a_key_names_one_machine(subject: &dyn IContractCloud) {
+pub async fn a_key_names_one_machine(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let key = key("one-machine");
     let unknown = MachineRef::new(key.clone());
@@ -267,6 +381,15 @@ pub async fn a_key_names_one_machine(subject: &dyn IContractCloud) {
     assert_eq!(app.view(made.machine()).await, Some(by_key.clone()));
     assert_eq!(app.listed().await.machines, [by_key]);
 
+    // A machine at rest is as much the key's as one that runs.
+    again(|| app.machines.stop(&unknown, StopReason::Idle)).await;
+    app.reaches(made.machine(), MachineState::Stopped).await;
+    app.reaches(&unknown, MachineState::Stopped).await;
+    assert_eq!(app.listed().await.machines.len(), 1);
+    let found = app.make(subject, &key).await;
+    assert_eq!(found.machine(), made.machine());
+    assert_eq!(under(subject, &key).len(), 1);
+
     if app.machines.limits().idempotency == Idempotency::Native {
         let other = self::key("at-once");
         let request = subject.request();
@@ -281,7 +404,7 @@ pub async fn a_key_names_one_machine(subject: &dyn IContractCloud) {
 
 /// MACHINE-001, MACHINE-002: whatever goes wrong while a machine is asked
 /// for, asking again answers the one machine there is.
-pub async fn lost_answers_make_one_machine(subject: &dyn IContractCloud) {
+pub async fn lost_answers_make_one_machine(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     for step in [Step::List, Step::Create, Step::Read] {
         for (index, trouble) in Trouble::PASSING.into_iter().enumerate() {
@@ -307,7 +430,7 @@ pub async fn lost_answers_make_one_machine(subject: &dyn IContractCloud) {
 
 /// MACHINE-003: several machines under one key are all shown, none is
 /// chosen, and all are removed.
-pub async fn several_machines_are_never_chosen_between(subject: &dyn IContractCloud) {
+pub async fn several_machines_are_never_chosen_between(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let key = key("several");
     let twins = BTreeSet::from([subject.plant(Some(&key)), subject.plant(Some(&key))]);
@@ -334,7 +457,7 @@ pub async fn several_machines_are_never_chosen_between(subject: &dyn IContractCl
 
 /// MACHINE-004: a removed machine stays removed, whoever asks for it again
 /// and whatever went wrong while it was removed.
-pub async fn a_removed_machine_stays_removed(subject: &dyn IContractCloud) {
+pub async fn a_removed_machine_stays_removed(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let request = subject.request();
     for step in [Step::Delete, Step::List, Step::Read] {
@@ -343,6 +466,10 @@ pub async fn a_removed_machine_stays_removed(subject: &dyn IContractCloud) {
             let made = app.make(subject, &key).await;
             subject.trouble(step, trouble);
             let _ = app.machines.remove(made.machine()).await;
+            // A search that failed keeps no machine whose id is known.
+            if step == Step::List {
+                assert_eq!(under(subject, &key), Vec::<String>::new());
+            }
             // Given up from the first ask, whatever it answered.
             let app = app.restarted(subject);
             let retired = MachineError::KeyRetired;
@@ -364,7 +491,7 @@ pub async fn a_removed_machine_stays_removed(subject: &dyn IContractCloud) {
 
 /// MACHINE-004: a machine given up while it was still being made is never
 /// handed out, and does not stay.
-pub async fn a_machine_given_up_while_it_is_made_is_removed(subject: &dyn IContractCloud) {
+pub async fn a_machine_given_up_while_it_is_made_is_removed(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let key = key("given-up");
     let machine = MachineRef::new(key.clone());
@@ -383,7 +510,7 @@ pub async fn a_machine_given_up_while_it_is_made_is_removed(subject: &dyn IContr
 /// MACHINE-005: a machine that appears after its key was given up is shown
 /// as retired, and can be removed by whoever finds it. One that appears
 /// beside another is shown too.
-pub async fn a_late_machine_is_swept(subject: &dyn IContractCloud) {
+pub async fn a_late_machine_is_swept(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let key = key("late");
     let machine = MachineRef::new(key.clone());
@@ -414,44 +541,46 @@ pub async fn a_late_machine_is_swept(subject: &dyn IContractCloud) {
     assert_eq!(under(subject, &beside), Vec::<String>::new());
 }
 
-/// MACHINE-006: a machine that does not carry the key is never changed, even
-/// by its id.
-pub async fn other_machines_are_never_touched(subject: &dyn IContractCloud) {
+/// MACHINE-006: an id is only a hint. A machine that does not carry the key
+/// is never changed by it, and one that does is still found and removed when
+/// the saved id is wrong, gone or no id at all.
+pub async fn other_machines_are_never_touched(subject: &impl IContractCloud) {
     let app = Application::new(subject);
-    let theirs = subject.plant(None);
-    let other = key("another");
-    let another = app.make(subject, &other).await;
+    let machines = &app.machines;
     let request = subject.request();
-    for id in [theirs.as_str(), another.machine().id().unwrap()] {
-        let wrong = MachineRef::new(key("wrong-id")).with_id(id);
-        let refused = |answer: Result<(), MachineError>| {
-            assert!(
-                matches!(answer, Err(MachineError::AdmissionRejected(_))),
-                "{answer:?}"
-            );
-        };
-        refused(app.machines.stop(&wrong, StopReason::Closed).await);
-        refused(app.machines.state(&wrong).await.map(drop));
-        refused(app.machines.ready(&request, &wrong, another.proven()).await);
-    }
-    for id in [theirs.as_str(), another.machine().id().unwrap()] {
-        let wrong = MachineRef::new(key("wrong-removal")).with_id(id);
-        let removed = app.machines.remove(&wrong).await;
-        assert!(
-            matches!(removed, Err(MachineError::AdmissionRejected(_))),
-            "{removed:?}"
-        );
+    let theirs = subject.plant(None);
+    let another = app.make(subject, &key("another")).await;
+    let gone = app.make(subject, &key("gone-before")).await;
+    app.remove(gone.machine()).await;
+    let ids = [theirs.as_str(), id(&another), id(&gone), "../nobody's"];
+    for (index, id) in ids.into_iter().enumerate() {
+        let nothing = MachineRef::new(key(&format!("nothing-{index}"))).with_id(id);
+        let missing = MachineError::Missing;
+        let stopped = machines.stop(&nothing, StopReason::Closed).await;
+        assert_eq!(stopped, Err(missing.clone()));
+        assert_eq!(app.view(&nothing).await, None);
+        let ready = machines.ready(&request, &nothing, another.proven()).await;
+        assert_eq!(ready, Err(missing));
+        assert_eq!(machines.remove(&nothing).await, Ok(Removal::NotFound));
+
+        let mine = app.make(subject, &key(&format!("mine-{index}"))).await;
+        let misnamed = MachineRef::new(mine.machine().key().clone()).with_id(id);
+        let view = app.view(&misnamed).await.expect("found by its key");
+        assert_eq!(&view.machine, mine.machine());
+        app.remove(&misnamed).await;
+        assert_eq!(under(subject, mine.machine().key()), Vec::<String>::new());
     }
     let listed = app.listed().await;
     assert_eq!(listed.unkeyed, [theirs]);
     assert_eq!(listed.machines.len(), 1);
+    assert_eq!(&listed.machines[0].machine, another.machine());
     assert_eq!(listed.machines[0].state, MachineState::Running);
     assert!(!listed.machines[0].retired);
 }
 
 /// MACHINE-008: a cloud that cannot be read is never answered as one with
 /// nothing in it.
-pub async fn a_failed_read_is_never_an_empty_answer(subject: &dyn IContractCloud) {
+pub async fn a_failed_read_is_never_an_empty_answer(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let key = key("unread");
     let made = app.make(subject, &key).await;
@@ -475,7 +604,7 @@ pub async fn a_failed_read_is_never_an_empty_answer(subject: &dyn IContractCloud
 
 /// MACHINE-004: with the application's own record down, no machine is made,
 /// used or deleted, and none is shown as if it were not retired.
-pub async fn nothing_happens_without_the_record_of_retired_keys(subject: &dyn IContractCloud) {
+pub async fn nothing_happens_without_the_record_of_retired_keys(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let made = app.make(subject, &key("recorded")).await;
     let billed = subject.billed();
@@ -502,7 +631,7 @@ pub async fn nothing_happens_without_the_record_of_retired_keys(subject: &dyn IC
 
 /// A machine is ready only when it still runs exactly what it was proven to,
 /// and a proof survives being saved.
-pub async fn a_machine_is_held_to_its_proof(subject: &dyn IContractCloud) {
+pub async fn a_machine_is_held_to_its_proof(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let made = app.make(subject, &key("proven")).await;
     let request = subject.request();
@@ -524,7 +653,7 @@ pub async fn a_machine_is_held_to_its_proof(subject: &dyn IContractCloud) {
 
 /// MACHINE-009: stopping and waking can be asked again after anything, and
 /// asked twice.
-pub async fn every_step_can_be_repeated(subject: &dyn IContractCloud) {
+pub async fn every_step_can_be_repeated(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let made = app.make(subject, &key("repeated")).await;
     let (machine, request) = (made.machine(), subject.request());
@@ -553,9 +682,27 @@ pub async fn every_step_can_be_repeated(subject: &dyn IContractCloud) {
     assert_eq!(under(subject, machine.key()).len(), 1);
 }
 
+/// MACHINE-001: every machine that bills is listed, however many there are.
+pub async fn every_machine_is_listed(subject: &impl IContractCloud) {
+    let app = Application::new(subject);
+    for index in 0..MANY {
+        let key = key(&format!("many-{index}"));
+        subject.plant((index % 2 == 0).then_some(&key));
+    }
+    let listed = app.listed().await;
+    let keyed = listed.machines.iter().map(|view| {
+        let id = view.machine.id().expect("a listed machine has an id");
+        (id.to_owned(), Some(view.machine.key().clone()))
+    });
+    let unkeyed = listed.unkeyed.iter().map(|id| (id.clone(), None));
+    let shown: BTreeMap<_, _> = keyed.chain(unkeyed).collect();
+    assert_eq!(shown.len(), MANY);
+    assert_eq!(shown, subject.billed().into_iter().collect());
+}
+
 /// A group of machines is found again by the caller's labels, and a machine
 /// with no key is shown apart.
-pub async fn machines_are_found_by_label(subject: &dyn IContractCloud) {
+pub async fn machines_are_found_by_label(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let group = |name: &str| {
         Labels::new(BTreeMap::from([
@@ -565,7 +712,8 @@ pub async fn machines_are_found_by_label(subject: &dyn IContractCloud) {
         .unwrap()
     };
     for name in ["blue", "green"] {
-        let request = subject.request().with_labels(group(name));
+        let request = subject.request().into_builder().labels(group(name));
+        let request = request.build().unwrap();
         app.machines.create(&request, &key(name)).await.unwrap();
     }
     let theirs = subject.plant(None);
@@ -581,28 +729,37 @@ pub async fn machines_are_found_by_label(subject: &dyn IContractCloud) {
 }
 
 /// MACHINE-009, where snapshots are offered: a snapshot is taken once,
-/// restored under a key like any machine, and gone once deleted.
-pub async fn a_snapshot_is_taken_once(subject: &dyn IContractCloud) {
+/// names the machine it is of, is restored under a key like any machine, and
+/// is gone once deleted.
+pub async fn a_snapshot_is_taken_once(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let machines = &app.machines;
     if machines.limits().snapshots.is_none() {
         return;
     }
     let made = app.make(subject, &key("saved")).await;
+    let other = app.make(subject, &key("not-saved")).await;
     let machine = made.machine();
     for step in [Step::TakeSnapshot, Step::ListSnapshots] {
         for (index, trouble) in Trouble::PASSING.into_iter().enumerate() {
             let name = SnapshotKey::new(format!("contract-{step:?}-{index}")).unwrap();
+            let files = format!("{step:?} {index}");
+            assert!(subject.work(id(&made), &files));
             subject.trouble(step, trouble);
             let taken = again(|| machines.take_snapshot(machine, &name)).await;
+            assert_eq!(&taken.machine, machine.key());
             assert_eq!(machines.take_snapshot(machine, &name).await, Ok(taken));
+            let taken = machines.take_snapshot(other.machine(), &name).await;
+            assert_eq!(taken, Err(MachineError::KeyTaken));
             let kept = machines.snapshots().await.unwrap();
             let copies = kept.iter().filter(|s| s.key == name).count();
             assert_eq!(copies, 1, "{step:?} {trouble:?}");
 
             let restored = key(&format!("restored-{step:?}-{index}"));
-            let request = subject.request().from_snapshot(name.clone());
+            let request = subject.request().into_builder().snapshot(name.clone());
+            let request = request.build().unwrap();
             let first = machines.create(&request, &restored).await.unwrap();
+            assert_eq!(subject.files(id(&first)).as_ref(), Some(&files));
             subject.trouble(Step::DeleteSnapshot, trouble);
             again(|| machines.delete_snapshot(&name)).await;
             machines.delete_snapshot(&name).await.unwrap();
@@ -621,7 +778,7 @@ pub async fn a_snapshot_is_taken_once(subject: &dyn IContractCloud) {
 /// MOVE-001, where moves are offered: a machine held for a move cannot be
 /// made ready or connected to by anyone until that move releases it, and each
 /// step can be repeated.
-pub async fn a_held_machine_stays_stopped(subject: &dyn IContractCloud) {
+pub async fn a_held_machine_stays_stopped(subject: &impl IContractCloud) {
     let app = Application::new(subject);
     let machines = &app.machines;
     if !machines.limits().moves {
@@ -635,6 +792,7 @@ pub async fn a_held_machine_stays_stopped(subject: &dyn IContractCloud) {
         let other = MoveKey::new(format!("contract-other-{index}")).unwrap();
         let held = MachineError::Held;
 
+        assert!(subject.work(id(&source), "all the work"));
         subject.trouble(Step::Leave, trouble);
         let checkpoint = again(|| machines.leave(source.machine(), &moving)).await;
         let repeated = machines.leave(source.machine(), &moving).await;
@@ -647,6 +805,7 @@ pub async fn a_held_machine_stays_stopped(subject: &dyn IContractCloud) {
             .arrive(target.machine(), &checkpoint)
             .await
             .unwrap();
+        assert_eq!(subject.files(id(&target)).as_deref(), Some("all the work"));
         for made in [&source, &target] {
             // Whoever asks, also after a restart.
             let app = app.restarted(subject);
@@ -681,4 +840,63 @@ pub async fn a_held_machine_stays_stopped(subject: &dyn IContractCloud) {
         app.remove(source.machine()).await;
         assert_eq!(under(subject, source.machine().key()), Vec::<String>::new());
     }
+}
+
+/// MOVE-001, MOVE-005, where moves are offered: a step that takes effect long
+/// after it was asked never wakes a machine that was left since, and never
+/// stops or overwrites one that was released since.
+pub async fn a_late_step_never_undoes_a_move(subject: &impl IContractCloud) {
+    let app = Application::new(subject);
+    let machines = &app.machines;
+    if !machines.limits().moves {
+        return;
+    }
+    let request = subject.request();
+    let source = app.make(subject, &key("late-source")).await;
+    let target = app.make(subject, &key("late-target")).await;
+    let moving = MoveKey::new("contract-late-move").unwrap();
+    let ended = MachineError::MoveEnded;
+
+    again(|| machines.stop(source.machine(), StopReason::Idle)).await;
+    app.reaches(source.machine(), MachineState::Stopped).await;
+    subject.trouble(Step::Start, Trouble::Late);
+    let woken = machines
+        .ready(&request, source.machine(), source.proven())
+        .await;
+    assert!(woken.is_err());
+    let checkpoint = machines.leave(source.machine(), &moving).await.unwrap();
+    subject.act_late().await;
+    let view = app.view(source.machine()).await.unwrap();
+    assert_eq!(view.state, MachineState::Stopped);
+    assert_eq!(view.hold.as_ref(), Some(&moving));
+
+    subject.trouble(Step::Arrive, Trouble::Late);
+    let arrived = machines.arrive(target.machine(), &checkpoint).await;
+    assert!(arrived.is_err());
+    machines
+        .arrive(target.machine(), &checkpoint)
+        .await
+        .unwrap();
+    machines.release(target.machine(), &moving).await.unwrap();
+    machines
+        .ready(&request, target.machine(), target.proven())
+        .await
+        .unwrap();
+    assert!(subject.work(id(&target), "new work"));
+    subject.act_late().await;
+    let arrived = machines.arrive(target.machine(), &checkpoint).await;
+    assert_eq!(arrived, Err(ended.clone()));
+    app.reaches(target.machine(), MachineState::Running).await;
+    assert_eq!(subject.files(id(&target)).as_deref(), Some("new work"));
+
+    // Given up before the first step was answered.
+    let kept = app.make(subject, &key("late-kept")).await;
+    subject.trouble(Step::Leave, Trouble::Late);
+    assert!(machines.leave(kept.machine(), &moving).await.is_err());
+    machines.release(kept.machine(), &moving).await.unwrap();
+    subject.act_late().await;
+    let left = machines.leave(kept.machine(), &moving).await;
+    assert_eq!(left, Err(ended));
+    let view = app.view(kept.machine()).await.unwrap();
+    assert_eq!((view.state, view.hold), (MachineState::Running, None));
 }

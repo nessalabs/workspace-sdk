@@ -5,7 +5,7 @@ use super::super::super::account::tests::{environment, sandbox, Events};
 use super::super::*;
 use crate::testing::{
     http_trouble::{layer, HttpTrouble},
-    IContractCloud, Step, Trouble,
+    Given, IContractCloud, Step, Trouble,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -31,6 +31,9 @@ struct Account {
     vms: Vec<Value>,
     keys: HashMap<String, (String, Value)>,
     next: usize,
+    /// The body each VM was made from.
+    made_from: HashMap<String, Value>,
+    dialed: Vec<String>,
 }
 impl Account {
     /// A VM as Boat describes one, ready to use.
@@ -81,6 +84,7 @@ async fn create(
         None => {
             let vm = account.add(request["labels"].clone(), request["ttlSeconds"].clone());
             let id = vm["id"].as_str().unwrap().to_owned();
+            account.made_from.insert(id.clone(), request.clone());
             account.keys.insert(key, (id, request));
             (vm, "provisioning")
         }
@@ -134,6 +138,11 @@ async fn change(
     Path((id, action)): Path<(String, String)>,
 ) -> Response {
     let mut account = account.lock().unwrap();
+    // Nothing here to sign in to: the connection fails after this.
+    if action == "sshkey" {
+        account.dialed.push(id);
+        return missing();
+    }
     let Some(vm) = account.vm(&id) else {
         return missing();
     };
@@ -215,16 +224,12 @@ impl FakeBoat {
 
 #[async_trait]
 impl IContractCloud for FakeBoat {
-    fn cloud(&self) -> Arc<dyn IMachineCloud> {
-        Arc::new(self.cloud.clone())
+    type Cloud = BoatCloud;
+    fn cloud(&self) -> BoatCloud {
+        self.cloud.clone()
     }
     fn request(&self) -> MachineRequest {
-        MachineRequest::new(
-            "bsh_fixture",
-            Lifetime::Hard(Duration::from_secs(3600)),
-            BTreeMap::from([("WORKSPACE".into(), "fixture-workspace".into())]),
-        )
-        .unwrap()
+        super::request(Lifetime::Hard(Duration::from_secs(3600)))
     }
     fn unenforced(&self) -> Lifetime {
         Lifetime::Idle(Duration::from_secs(600))
@@ -267,5 +272,16 @@ impl IContractCloud for FakeBoat {
         };
         let vm = self.account.lock().unwrap().add(labels, json!(3600));
         vm["id"].as_str().unwrap().to_owned()
+    }
+    fn given(&self, id: &str) -> Option<Given> {
+        let account = self.account.lock().unwrap();
+        let env = account.made_from.get(id)?["env"].clone();
+        Some(Given {
+            shown: serde_json::from_value(env).unwrap(),
+            ..Given::default()
+        })
+    }
+    fn dialed(&self) -> Vec<String> {
+        self.account.lock().unwrap().dialed.clone()
     }
 }

@@ -1,28 +1,28 @@
 use super::*;
 use crate::{
-    domain::machines::Removal,
+    domain::machines::{MachineRef, Removal},
     ports::IMachines,
     providers::{
         agent37::machines::tests::{instance, Server, DIGEST, KEY, TEMPLATE},
         CloudMachines,
     },
-    testing::{IContractCloud, MemoryRetiredKeys, Step, Trouble},
+    testing::{Given, IContractCloud, MemoryRetiredKeys, Step, Trouble},
 };
+use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
 
 fn request(lifetime: Lifetime) -> MachineRequest {
-    MachineRequest::new(
-        TEMPLATE,
-        lifetime,
-        BTreeMap::from([("NESSA_THREAD_ID".into(), "0001".into())]),
-    )
-    .unwrap()
+    MachineRequest::builder(TEMPLATE, lifetime)
+        .variables(BTreeMap::from([("NESSA_THREAD_ID".into(), "0001".into())]))
+        .build()
+        .unwrap()
 }
 
 #[async_trait]
 impl IContractCloud for Server {
-    fn cloud(&self) -> Arc<dyn IMachineCloud> {
-        Arc::new(Agent37Cloud::new(self.machines.clone()))
+    type Cloud = Agent37Cloud;
+    fn cloud(&self) -> Agent37Cloud {
+        Agent37Cloud::new(self.machines.clone()).with_identity(self.identity.clone())
     }
     fn request(&self) -> MachineRequest {
         request(Lifetime::Idle(Duration::from_secs(900)))
@@ -61,11 +61,30 @@ impl IContractCloud for Server {
         self.add(instance(&id, "running", key.map(MachineKey::as_str)));
         id
     }
+    fn given(&self, id: &str) -> Option<Given> {
+        let fake = self.fake.lock().unwrap();
+        let body = fake.made_from.get(id)?;
+        let gb = |field: &str| body["resources"][field].as_u64().map(|n| n as u32);
+        Some(Given {
+            shown: serde_json::from_value(body["env"].clone()).unwrap(),
+            size: gb("cpu").map(|cpu| MachineSize {
+                milli_cpus: cpu * 1000,
+                memory_mib: gb("memory").unwrap() * 1024,
+                disk_gib: gb("disk").unwrap(),
+            }),
+            ..Given::default()
+        })
+    }
+    fn dialed(&self) -> Vec<String> {
+        self.fake.lock().unwrap().dialed.clone()
+    }
 }
 crate::machines_contract!(Server::start().await);
 
 fn application(server: &Server) -> CloudMachines {
-    CloudMachines::new(server.cloud(), Arc::new(MemoryRetiredKeys::default()))
+    CloudMachines::builder(server.cloud(), MemoryRetiredKeys::default())
+        .build()
+        .unwrap()
 }
 fn key() -> MachineKey {
     MachineKey::new(KEY).unwrap()
@@ -205,4 +224,27 @@ fn an_agent37_proof_round_trips_and_nothing_else_is_agent37s() {
 
 fn proof_of(identity: &str, digest: Option<&str>) -> Proven {
     Proven::new(identity.into(), digest.map(Into::into)).unwrap()
+}
+
+#[tokio::test]
+async fn a_list_that_says_there_is_more_is_refused() {
+    for more in [json!({"has_more": true}), json!({"next_cursor": "abc"})] {
+        let server = Server::start().await;
+        server.fake.lock().unwrap().more = more;
+        let listed = application(&server).list(&Labels::default()).await;
+        assert_eq!(listed, Err(MachineError::Provider));
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_agent37_refuses_never_reads_as_nothing_happened() {
+    let server = Server::start().await;
+    server.plant(Some(&key()));
+    server.fake.lock().unwrap().refuses_deletion = true;
+    let machines = application(&server);
+    // The key is retired by now, and the machine still bills.
+    let refused = machines.remove(&MachineRef::new(key())).await;
+    assert_eq!(refused, Err(MachineError::Provider));
+    let listed = machines.list(&Labels::default()).await.unwrap();
+    assert!(listed.machines[0].retired);
 }

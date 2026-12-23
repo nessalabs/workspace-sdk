@@ -20,12 +20,13 @@ use std::sync::Arc;
 /// given up; nothing here does so by itself.
 ///
 /// Every operation can be repeated after any error, or after the caller
-/// itself stopped waiting: an error never proves that nothing happened,
-/// except where it says so. The caller sends the operations on one key one
+/// itself stopped waiting: only [`MachineError::applied`] says when nothing
+/// happened. The caller sends the operations on one key one
 /// after another. Operations on different keys are independent.
 ///
 /// An operation acts on a machine only if it carries the key it was asked
-/// by. It does not check which process made it, so hand one only to code
+/// by. The id in a [`MachineRef`] only saves a search: when it names nothing,
+/// or a machine without the key, the key alone decides. It does not check which process made it, so hand one only to code
 /// that owns the account.
 #[async_trait]
 pub trait IMachines: Send + Sync {
@@ -89,8 +90,9 @@ pub trait IMachines: Send + Sync {
     /// id says which.
     async fn state(&self, machine: &MachineRef) -> Result<Option<MachineView>, MachineError>;
 
-    /// Stop `machine`, keeping its disk. One already stopped is accepted. The
-    /// cloud may still be stopping it when this answers: [`Self::state`]
+    /// Stop `machine`, keeping its disk. One already stopped is accepted, and
+    /// so is one its cloud calls failed, which may bill until it is removed.
+    /// The cloud may still be stopping it when this answers: [`Self::state`]
     /// tells.
     ///
     /// # Errors
@@ -104,9 +106,8 @@ pub trait IMachines: Send + Sync {
     ///
     /// # Errors
     /// [`MachineError::Records`] when the key may not have been retired;
-    /// nothing was deleted then. Any other error comes after the key was
-    /// retired, unless the time limit cut it short, and a machine may be
-    /// left.
+    /// nothing was deleted then. After any other error a machine may be left,
+    /// though what was found was deleted.
     async fn remove(&self, machine: &MachineRef) -> Result<Removal, MachineError>;
 
     /// Every machine of the account that carries all of `labels`, retired
@@ -133,6 +134,8 @@ pub trait IMachines: Send + Sync {
     /// attempt with `key` took. The caller saves `key` first.
     ///
     /// # Errors
+    /// [`MachineError::KeyTaken`] when `key` names a snapshot of another
+    /// machine.
     /// [`MachineError::ProvisioningUncertain`] when one may have been taken:
     /// ask again with the same key. [`MachineError::TooLarge`] past the
     /// limit; [`MachineError::NotRunning`] when the cloud needs it running.
@@ -155,16 +158,17 @@ pub trait IMachines: Send + Sync {
     /// Any failure to read all of them.
     async fn snapshots(&self) -> Result<Vec<Snapshot>, MachineError>;
 
-    /// Start moving `machine`'s work away: stop it, hold it for `moving`, and
+    /// Start moving `machine`'s work away: hold it for `moving`, stop it, and
     /// then save its files. From the moment it is held, [`Self::ready`]
-    /// refuses it, whoever asks.
+    /// refuses it, whoever asks and however late the wake arrives.
     ///
     /// Moves are a shape only: no cloud offers them yet. The order that keeps
     /// two machines from working on one chat is in `docs/state/machine-move.md`.
     ///
     /// # Errors
-    /// [`MachineError::Held`] when it is held for another move. After any
-    /// other error it may be stopped and held: ask again, or release it.
+    /// [`MachineError::Held`] when it is held for another move;
+    /// [`MachineError::MoveEnded`] once it was released from this one. After
+    /// any other error it may be stopped and held: ask again, or release it.
     async fn leave(
         &self,
         machine: &MachineRef,
@@ -176,21 +180,21 @@ pub trait IMachines: Send + Sync {
     ///
     /// # Errors
     /// [`MachineError::Held`] when it is held for another move;
-    /// [`MachineError::InvalidInput`] for the machine the checkpoint came
-    /// from. After any other error, ask again or remove it.
+    /// [`MachineError::MoveEnded`] once it was released from this one: its new
+    /// work is never replaced; [`MachineError::InvalidInput`] for the machine
+    /// the checkpoint came from. After any other error, ask again or remove it.
     async fn arrive(
         &self,
         machine: &MachineRef,
         checkpoint: &MachineCheckpoint,
     ) -> Result<(), MachineError>;
 
-    /// End `machine`'s hold for `moving`. It stays stopped until
-    /// [`Self::ready`]. The caller first decides, and saves, which one of the
+    /// End `moving` on `machine` for good, whether or not it was held. It stays
+    /// stopped until [`Self::ready`]. The caller first decides, and saves, which one of the
     /// two machines goes on working, and releases only that one.
     ///
     /// # Errors
-    /// [`MachineError::Held`] when it is held for another move. A machine
-    /// that is not held is accepted.
+    /// [`MachineError::Held`] when it is held for another move.
     async fn release(&self, machine: &MachineRef, moving: &MoveKey) -> Result<(), MachineError>;
 }
 

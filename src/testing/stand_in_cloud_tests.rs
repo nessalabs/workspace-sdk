@@ -1,13 +1,13 @@
 use super::{IContractCloud, MemoryRetiredKeys, StandInCloud, Step, Trouble};
 use crate::{
     domain::machines::{
-        Limits, MachineError, MachineKey, MachineRef, MachineRequest, MachineState, MoveKey,
-        RefusalCause, SnapshotKey, SnapshotLimits, StopReason,
+        Applied, Idempotency, Limits, MachineError, MachineKey, MachineRef, MachineRequest,
+        MachineState, MoveKey, RefusalCause, SnapshotKey, SnapshotLimits, StopReason,
     },
     ports::{IMachineCloud, IMachines},
-    providers::CloudMachines,
+    providers::{CloudMachines, CloudMachinesBuilder},
 };
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 crate::machines_contract!(StandInCloud::new());
 
@@ -20,11 +20,21 @@ mod with_nothing_extra {
     });
 }
 
+mod taking_the_key_itself {
+    use super::*;
+    crate::machines_contract!({
+        let cloud = StandInCloud::new();
+        let mut limits = cloud.limits();
+        limits.idempotency = Idempotency::Native;
+        cloud.with_limits(limits)
+    });
+}
+
+fn builder(cloud: &StandInCloud) -> CloudMachinesBuilder {
+    CloudMachines::builder(cloud.clone(), MemoryRetiredKeys::default())
+}
 fn machines(cloud: &StandInCloud) -> CloudMachines {
-    CloudMachines::new(
-        Arc::new(cloud.clone()),
-        Arc::new(MemoryRetiredKeys::default()),
-    )
+    builder(cloud).build().unwrap()
 }
 fn key(name: &str) -> MachineKey {
     MachineKey::new(name).unwrap()
@@ -33,25 +43,28 @@ fn key(name: &str) -> MachineKey {
 #[tokio::test(start_paused = true)]
 async fn a_creation_slower_than_the_budget_is_uncertain_and_found_again() {
     let cloud = StandInCloud::new();
-    let machines = machines(&cloud).with_budget(Duration::from_secs(60));
-    cloud.trouble_next(Step::Read, Trouble::Slow(Duration::from_secs(61)));
+    let machines = builder(&cloud)
+        .budget(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    cloud.trouble(Step::Read, Trouble::Slow(Duration::from_secs(61)));
     let request = cloud.request();
     let late = machines.create(&request, &key("slow-machine")).await;
     assert_eq!(late, Err(MachineError::ProvisioningUncertain));
-    assert_eq!(cloud.bill().len(), 1);
+    assert_eq!(cloud.billed().len(), 1);
     let made = machines
         .create(&request, &key("slow-machine"))
         .await
         .unwrap();
-    assert_eq!(made.machine().id(), Some(cloud.bill()[0].0.as_str()));
-    assert_eq!(cloud.bill().len(), 1);
+    assert_eq!(made.machine().id(), Some(cloud.billed()[0].0.as_str()));
+    assert_eq!(cloud.billed().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_caller_that_stops_waiting_finds_its_machine_again() {
     let cloud = StandInCloud::new();
     let machines = machines(&cloud);
-    cloud.trouble_next(Step::Read, Trouble::Slow(Duration::from_secs(5)));
+    cloud.trouble(Step::Read, Trouble::Slow(Duration::from_secs(5)));
     let (request, name) = (cloud.request(), key("left-behind"));
     let waiting = tokio::time::timeout(Duration::from_secs(1), machines.create(&request, &name));
     assert!(waiting.await.is_err());
@@ -60,7 +73,7 @@ async fn a_caller_that_stops_waiting_finds_its_machine_again() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(found.machine.id(), Some(cloud.bill()[0].0.as_str()));
+    assert_eq!(found.machine.id(), Some(cloud.billed()[0].0.as_str()));
 }
 
 #[tokio::test]
@@ -68,13 +81,13 @@ async fn a_machine_that_is_not_what_was_asked_for_is_named_and_refused() {
     let cloud = StandInCloud::new();
     let machines = machines(&cloud);
     let name = key("another-image");
-    let id = cloud.plant(Some(name.clone()));
+    let id = cloud.plant(Some(&name));
     cloud.replace_template(&id);
     let made = machines.create(&cloud.request(), &name).await.unwrap();
     assert_eq!(made.refusal().unwrap().cause, RefusalCause::WrongImage);
     assert_eq!(made.machine().id(), Some(id.as_str()));
     machines.remove(made.machine()).await.unwrap();
-    assert_eq!(cloud.bill(), []);
+    assert_eq!(cloud.billed(), []);
 }
 
 #[tokio::test]
@@ -84,14 +97,15 @@ async fn a_snapshot_holds_the_files_and_is_refused_when_too_large() {
     let request = cloud.request();
     let made = machines.create(&request, &key("with-files")).await.unwrap();
     let id = made.machine().id().unwrap();
-    assert!(cloud.write_files(id, "first"));
+    assert!(cloud.work(id, "first"));
     let saved = SnapshotKey::new("snapshot-one").unwrap();
     machines
         .take_snapshot(made.machine(), &saved)
         .await
         .unwrap();
-    assert!(cloud.write_files(id, "second"));
-    let from = request.clone().from_snapshot(saved);
+    assert!(cloud.work(id, "second"));
+    let from = request.clone().into_builder().snapshot(saved);
+    let from = from.build().unwrap();
     let restored = machines
         .create(&from, &key("restored-files"))
         .await
@@ -99,7 +113,7 @@ async fn a_snapshot_holds_the_files_and_is_refused_when_too_large() {
     let files = cloud.files(restored.machine().id().unwrap());
     assert_eq!(files.as_deref(), Some("first"));
 
-    cloud.write_files(id, &"x".repeat(2000));
+    cloud.work(id, &"x".repeat(2000));
     let big = SnapshotKey::new("snapshot-big").unwrap();
     let refused = machines.take_snapshot(made.machine(), &big).await;
     assert_eq!(refused, Err(MachineError::TooLarge));
@@ -151,15 +165,15 @@ async fn a_move_carries_everything_written_and_only_one_side_works_on() {
         source.machine().id().unwrap(),
         target.machine().id().unwrap(),
     );
-    cloud.write_files(ids.0, "all the work");
+    cloud.work(ids.0, "all the work");
     let moving = MoveKey::new("one-chats-move").unwrap();
     let checkpoint = machines.leave(source.machine(), &moving).await.unwrap();
-    assert!(!cloud.write_files(ids.0, "written too late"));
+    assert!(!cloud.work(ids.0, "written too late"));
     machines
         .arrive(target.machine(), &checkpoint)
         .await
         .unwrap();
-    assert!(!cloud.write_files(ids.1, "written too early"));
+    assert!(!cloud.work(ids.1, "written too early"));
     assert_eq!(cloud.files(ids.1).as_deref(), Some("all the work"));
 
     // Given up instead: the destination goes, the source works on.
@@ -171,7 +185,7 @@ async fn a_move_carries_everything_written_and_only_one_side_works_on() {
         .ready(&request, source.machine(), source.proven())
         .await
         .unwrap();
-    assert!(cloud.write_files(ids.0, "more work"));
+    assert!(cloud.work(ids.0, "more work"));
 }
 
 #[tokio::test]
@@ -182,13 +196,28 @@ async fn a_malformed_name_never_reaches_the_cloud() {
         assert!(serde_json::from_str::<MachineRef>(&saved).is_err());
     }
     assert!(MachineKey::new("x".repeat(129)).is_err());
-    let request: Result<MachineRequest, _> = MachineRequest::new(
-        "stand-in@1",
-        StandInCloud::new().request().lifetime(),
-        Default::default(),
-    );
-    assert!(request
-        .unwrap()
-        .with_secrets(["ABSENT".to_owned()].into())
-        .is_err());
+    let lifetime = StandInCloud::new().request().lifetime();
+    let absent = MachineRequest::builder("stand-in@1", lifetime)
+        .secrets(["ABSENT".to_owned()].into())
+        .build();
+    assert_eq!(absent, Err(MachineError::InvalidInput));
+}
+
+#[test]
+fn a_client_needs_a_time_limit() {
+    let none = builder(&StandInCloud::new()).budget(Duration::ZERO).build();
+    assert_eq!(none.err(), Some(MachineError::InvalidInput));
+}
+
+#[tokio::test]
+async fn a_removal_never_says_that_nothing_happened() {
+    let cloud = StandInCloud::new();
+    let machines = machines(&cloud);
+    for step in [Step::Read, Step::List, Step::Delete] {
+        let name = key(&format!("half-removed-{step:?}"));
+        let made = machines.create(&cloud.request(), &name).await.unwrap();
+        cloud.trouble(step, Trouble::Refuse);
+        let failed = machines.remove(made.machine()).await.unwrap_err();
+        assert_eq!(failed.applied(), Applied::Unknown);
+    }
 }

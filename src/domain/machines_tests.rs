@@ -8,45 +8,50 @@ fn variables(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn holding(pairs: &[(&str, &str)]) -> MachineRequestBuilder {
+    MachineRequest::builder("t", Lifetime::Unlimited).variables(variables(pairs))
+}
+
 #[test]
-fn a_request_is_checked_when_made() {
-    let ok = MachineRequest::new(
-        "nessa-runtime@3",
-        Lifetime::Unlimited,
-        variables(&[("A_1", "x")]),
-    );
-    assert!(ok.is_ok());
-    for bad in [
-        MachineRequest::new("", Lifetime::Unlimited, BTreeMap::new()),
-        MachineRequest::new("has space", Lifetime::Unlimited, BTreeMap::new()),
-        MachineRequest::new("x".repeat(129), Lifetime::Unlimited, BTreeMap::new()),
-        MachineRequest::new("t", Lifetime::Hard(Duration::ZERO), BTreeMap::new()),
-        MachineRequest::new("t", Lifetime::Unlimited, variables(&[("1A", "x")])),
-        MachineRequest::new("t", Lifetime::Unlimited, variables(&[("A-B", "x")])),
-        MachineRequest::new("t", Lifetime::Unlimited, variables(&[("A", "x\0")])),
-        MachineRequest::new(
-            "t",
-            Lifetime::Unlimited,
-            variables(&[("A", &"x".repeat(MAX_MACHINE_VARIABLE + 1))]),
-        ),
-    ] {
-        assert_eq!(bad, Err(MachineError::InvalidInput));
+fn a_request_is_checked_when_built() {
+    let on = |template: &str| MachineRequest::builder(template, Lifetime::Unlimited);
+    let digest = "a".repeat(64);
+    let image =
+        format!("123456789012.dkr.ecr.eu-central-1.amazonaws.com/team/runtime@sha256:{digest}");
+    for good in [on("nessa-runtime@3"), on(&image), holding(&[("A_1", "x")])] {
+        assert!(good.build().is_ok());
     }
-    let many = (0..=MAX_MACHINE_VARIABLES)
-        .map(|i| (format!("V{i}"), String::new()))
-        .collect();
-    assert!(MachineRequest::new("t", Lifetime::Unlimited, many).is_err());
+    let long = "x".repeat(MAX_MACHINE_VARIABLE + 1);
+    let many = (0..=MAX_MACHINE_VARIABLES).map(|i| (format!("V{i}"), String::new()));
+    let to = |host: &str| on("t").network(Network::Only([host.to_owned()].into()));
+    let everywhere = (0..=MAX_NETWORK_HOSTS).map(|i| format!("{i}.example.com"));
+    for bad in [
+        on(""),
+        on("has space"),
+        on(&"x".repeat(MAX_TEMPLATE + 1)),
+        MachineRequest::builder("t", Lifetime::Hard(Duration::ZERO)),
+        holding(&[("1A", "x")]),
+        holding(&[("A-B", "x")]),
+        holding(&[("A", "x\0")]),
+        holding(&[("A", &long)]),
+        on("t").variables(many.collect()),
+        holding(&[("TOKEN", "x")]).secrets(["OTHER".to_owned()].into()),
+        to(""),
+        to("two hosts"),
+        to("a\nb"),
+        on("t").network(Network::Only(everywhere.collect())),
+    ] {
+        assert_eq!(bad.build(), Err(MachineError::InvalidInput));
+    }
+    let only = ["*.example.com:443", "10.0.0.0/8"].map(String::from);
+    let only = on("t").network(Network::Only(only.into()));
+    assert!(only.build().is_ok());
 }
 
 #[test]
 fn a_requests_debug_never_shows_variable_values() {
-    let request = MachineRequest::new(
-        "t",
-        Lifetime::Unlimited,
-        variables(&[("TOKEN", "hidden-value")]),
-    )
-    .unwrap();
-    let shown = format!("{request:?}");
+    let builder = holding(&[("TOKEN", "hidden-value")]).secrets(["TOKEN".to_owned()].into());
+    let shown = format!("{builder:?} {:?}", builder.clone().build());
     assert!(shown.contains("TOKEN"));
     assert!(!shown.contains("hidden-value"));
 }
@@ -130,29 +135,10 @@ fn labels_are_plain_bounded_and_never_the_sdks_own() {
 }
 
 #[test]
-fn a_requests_extras_are_checked_and_secrets_are_named_only() {
-    let request = MachineRequest::new(
-        "t",
-        Lifetime::Unlimited,
-        variables(&[("TOKEN", "hidden-value")]),
-    )
-    .unwrap();
-    let absent = request.clone().with_secrets(["OTHER".to_owned()].into());
-    assert_eq!(absent, Err(MachineError::InvalidInput));
-    let secret = request.clone().with_secrets(["TOKEN".to_owned()].into());
-    assert!(!format!("{secret:?}").contains("hidden-value"));
-    for host in ["", "two hosts", "a\nb"] {
-        let only = Network::Only([host.to_owned()].into());
-        assert!(request.clone().with_network(only).is_err(), "{host:?}");
-    }
-    let only = Network::Only(["*.example.com".to_owned(), "10.0.0.0/8".to_owned()].into());
-    assert!(request.with_network(only).is_ok());
-}
-
-#[test]
 fn a_cloud_offers_nothing_it_does_not_name() {
     let limits = Limits::new(Backstop::HardLifetime, Idempotency::Tagged);
-    let request = MachineRequest::new("t", Lifetime::Unlimited, variables(&[("A", "x")])).unwrap();
+    let request = holding(&[("A", "x")]).build().unwrap();
+    let of = |size| request.clone().into_builder().size(size).build().unwrap();
     assert_eq!(limits.meet(&request), Ok(()));
     let size = MachineSize {
         milli_cpus: 2000,
@@ -166,7 +152,7 @@ fn a_cloud_offers_nothing_it_does_not_name() {
         min_disk_gib: 2,
         max_disk_gib: 8,
     }];
-    let asked = |size| sized.meet(&request.clone().with_size(size));
+    let asked = |size| sized.meet(&of(size));
     assert_eq!(asked(size), Ok(()));
     let unsold = Err(MachineError::NotOffered(Need::Size));
     assert_eq!(
@@ -190,5 +176,21 @@ fn a_cloud_offers_nothing_it_does_not_name() {
         }),
         unsold
     );
-    assert_eq!(limits.meet(&request.with_size(size)), unsold);
+    assert_eq!(limits.meet(&of(size)), unsold);
+}
+
+#[test]
+fn a_network_rule_is_taken_only_by_a_cloud_that_enforces_it_from_outside() {
+    let closed = holding(&[]).network(Network::Only(Default::default()));
+    let closed = closed.build().unwrap();
+    let mut limits = Limits::new(Backstop::HardLifetime, Idempotency::Tagged);
+    let refused = Err(MachineError::NotOffered(Need::Network));
+    for (control, expected) in [
+        (NetworkControl::None, refused.clone()),
+        (NetworkControl::InsideOnly, refused),
+        (NetworkControl::Outside, Ok(())),
+    ] {
+        limits.network = control;
+        assert_eq!(limits.meet(&closed), expected, "{control:?}");
+    }
 }

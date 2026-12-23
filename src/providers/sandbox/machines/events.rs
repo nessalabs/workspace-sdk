@@ -45,7 +45,17 @@ pub enum MachineEvent {
         cause: StopCause,
         failure: Option<&'static str>,
     },
-    /// The deletion of a VM was asked; `confirmed` is true only when Boat no
+    /// A VM is about to be deleted, with everything on it.
+    DeletionRequested { vm: String },
+    /// What Boat answered that deletion. `gone` is true only when Boat no
+    /// longer knew the VM: its acceptance is not the end of it. `failure` is a
+    /// [`MachineFailure::kind`](super::MachineFailure::kind).
+    DeletionAnswered {
+        vm: String,
+        gone: bool,
+        failure: Option<&'static str>,
+    },
+    /// The roll back of a VM was asked; `confirmed` is true only when Boat no
     /// longer knew the VM. Its acceptance of a deletion confirms nothing.
     RollbackObserved { vm: String, confirmed: bool },
 }

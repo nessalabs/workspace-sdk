@@ -35,6 +35,11 @@ pub struct Seen {
 /// have taken effect without an answer says so with an error; repeating it
 /// finishes it. Errors never carry the cloud's own words or a credential.
 ///
+/// A request can take effect long after its caller stopped waiting. So
+/// whatever may not happen to a machine in the state it is in is refused by
+/// the request that would do it, when it takes effect: a check in an earlier
+/// request does not hold any more.
+///
 /// The operations with a default are the optional ones. An adapter implements
 /// each one its [`Self::limits`] promises.
 #[async_trait]
@@ -88,7 +93,7 @@ pub trait IMachineCloud: Send + Sync {
     ///
     /// # Errors
     /// [`MachineError::ProvisioningUncertain`] when it is still being made
-    /// and cannot be judged yet.
+    /// and cannot be judged yet; [`MachineError::Missing`] when it is gone.
     async fn adopt(
         &self,
         request: &MachineRequest,
@@ -96,7 +101,9 @@ pub trait IMachineCloud: Send + Sync {
         id: &str,
     ) -> Result<Made, MachineError>;
 
-    /// Make machine `id` ready, as [`super::IMachines::ready`].
+    /// Make machine `id` ready, as [`super::IMachines::ready`]. Where moves
+    /// are offered, the wake itself is refused while the machine is held, so
+    /// one that arrives late cannot wake a machine whose work has moved.
     ///
     /// # Errors
     /// See [`super::IMachines::ready`].
@@ -132,7 +139,8 @@ pub trait IMachineCloud: Send + Sync {
         Err(MachineError::NotOffered(Need::Connections))
     }
 
-    /// Save the files of machine `id` under `key`.
+    /// Save the files of machine `id` under `key`, with the machine's own key
+    /// kept beside them.
     ///
     /// # Errors
     /// [`MachineError::TooLarge`], with nothing kept; or a refusal that rules
@@ -159,28 +167,36 @@ pub trait IMachineCloud: Send + Sync {
         Err(MachineError::NotOffered(Need::Snapshots))
     }
 
-    /// Stop machine `id`, hold it for `moving` where every process sees the
-    /// hold, and only then save its files. Asked again for the same move, it
-    /// answers the same checkpoint.
+    /// Hold machine `id` for `moving` where every process sees the hold, stop
+    /// it, and only then save its files. Asked again for the same move, it
+    /// answers the same checkpoint. The refusals below are the hold's own,
+    /// made when it takes effect.
     ///
     /// # Errors
-    /// Any failure. The machine may be stopped and held.
+    /// [`MachineError::Held`] when it is held for another move;
+    /// [`MachineError::MoveEnded`] once [`Self::release`] ended this one. After
+    /// any other failure the machine may be stopped and held.
     async fn leave(&self, _id: &str, _moving: &MoveKey) -> Result<MachineCheckpoint, MachineError> {
         Err(MachineError::NotOffered(Need::Moves))
     }
-    /// Stop machine `id`, hold it for the checkpoint's move, and replace its
-    /// files with `checkpoint`'s.
+    /// Hold machine `id` for the checkpoint's move, stop it, and replace its
+    /// files with `checkpoint`'s, checked against its digest. The refusals
+    /// below hold for the replacing too, however late it takes effect: new
+    /// work on the machine is never replaced.
     ///
     /// # Errors
-    /// Any failure. The machine may be stopped and held, with only some files
-    /// in place.
+    /// As for [`Self::leave`]. After any failure but a refusal the machine may
+    /// have only some files in place.
     async fn arrive(&self, _id: &str, _checkpoint: &MachineCheckpoint) -> Result<(), MachineError> {
         Err(MachineError::NotOffered(Need::Moves))
     }
-    /// End machine `id`'s hold for `moving`. It stays stopped.
+    /// End `moving` on machine `id`: it is no longer held for it, and is never
+    /// held or written for it again. The ending is kept with the machine for
+    /// as long as it exists, also when it was not held. It stays stopped.
     ///
     /// # Errors
-    /// Any failure after which it may still be held.
+    /// [`MachineError::Held`] when it is held for another move. After any
+    /// other failure it may still be held.
     async fn release(&self, _id: &str, _moving: &MoveKey) -> Result<(), MachineError> {
         Err(MachineError::NotOffered(Need::Moves))
     }

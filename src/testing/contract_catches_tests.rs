@@ -33,4 +33,20 @@ caught! {
     a_stop_that_never_happens: NeverStops by every_step_can_be_repeated;
     a_proof_that_is_not_compared: AnyProof by a_machine_is_held_to_its_proof;
     a_snapshot_that_is_not_listed: HidesSnapshots by a_snapshot_is_taken_once;
+    a_restored_machine_that_starts_empty: RestoresNothing by a_snapshot_is_taken_once;
+    a_list_that_stops_after_a_page: ListsOnePage by every_machine_is_listed;
+    a_stopped_machine_that_is_not_listed: HidesStopped by a_key_names_one_machine;
+    a_size_that_is_not_given: IgnoresSize by a_machine_is_given_what_was_asked_for;
+    a_secret_that_is_shown: ShowsSecrets by a_machine_is_given_what_was_asked_for;
+    a_network_rule_that_is_not_enforced: IgnoresNetwork by a_machine_is_given_what_was_asked_for;
+    a_connection_to_another_machine: ConnectsElsewhere by a_connection_goes_to_the_machine_asked_for;
+    a_held_machine_that_can_be_woken: WakesHeld by a_held_machine_stays_stopped;
+    a_held_machine_that_a_late_wake_reaches: WakesHeld by a_late_step_never_undoes_a_move;
+    an_ended_move_that_starts_again: ForgetsEnded by a_late_step_never_undoes_a_move;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_search_that_answers_too_much_reaches_no_other_machine() {
+    let loose = StandInCloud::new().with_flaw(Flaw::FindsLoosely);
+    contract::other_machines_are_never_touched(&loose).await;
 }

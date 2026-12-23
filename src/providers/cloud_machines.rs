@@ -8,17 +8,21 @@
 //!                                                            └► retired meanwhile?
 //!                                                                 no ─► Made
 //!                                                                 yes ─► delete, KeyRetired
-//! remove:  retire the key ─► find by key and by id ─► delete each ─► read each
+//! remove:  retire the key ─► delete the named one ─► find by key ─► delete each ─► read each
 //! others:  retired? ─► the one machine that carries the key ─► act by its id
 //! ```
+//!
+//! An id is only a hint: the key decides which machine is meant. Whether a
+//! machine may be woken or written while it is held for a move is the
+//! adapter's to refuse, in the request that would do it.
 //!
 //! The states and the model are in `docs/state/machine-key.md`.
 use super::{find_or_create, CreationFailure};
 use crate::{
     domain::machines::{
-        Idempotency, Inventory, Labels, Limits, MachineCheckpoint, MachineError, MachineKey,
-        MachineRef, MachineRequest, MachineState, MachineView, Made, MoveKey, Need, Proven,
-        RefusalCause, Refused, Removal, Snapshot, SnapshotKey, StopReason,
+        Applied, Idempotency, Inventory, Labels, Limits, MachineCheckpoint, MachineError,
+        MachineKey, MachineRef, MachineRequest, MachineState, MachineView, Made, MoveKey, Need,
+        Proven, RefusalCause, Removal, Snapshot, SnapshotKey, StopReason,
     },
     ports::{
         IConnection, ICreationSite, IMachineCloud, IMachines, IRetiredKeys, Seen, SocketForward,
@@ -26,10 +30,11 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
-/// The longest one whole operation may take by default: above every
-/// adapter's own limits, so it ends only an adapter that forgot to.
+/// The longest one whole operation may take by default. An adapter ends its
+/// own requests sooner; one configured to wait longer than this needs a
+/// larger limit here too.
 const BUDGET: Duration = Duration::from_secs(15 * 60);
 
 /// One cloud's machines as [`IMachines`]: the application's one entry to any
@@ -37,35 +42,64 @@ const BUDGET: Duration = Duration::from_secs(15 * 60);
 ///
 /// ```no_run
 /// # use std::sync::Arc;
-/// # use workspace_sdk::{ports::{IMachineCloud, IMachines, IRetiredKeys}, providers::CloudMachines};
-/// # fn choose(cloud: Arc<dyn IMachineCloud>, retired: Arc<dyn IRetiredKeys>) {
-/// let machines: Arc<dyn IMachines> = Arc::new(CloudMachines::new(cloud, retired));
+/// # use workspace_sdk::{
+/// #     domain::machines::MachineError,
+/// #     ports::{IMachineCloud, IMachines, IRetiredKeys},
+/// #     providers::CloudMachines,
+/// # };
+/// # fn choose(
+/// #     cloud: impl IMachineCloud + 'static,
+/// #     retired: impl IRetiredKeys + 'static,
+/// # ) -> Result<(), MachineError> {
+/// let machines: Arc<dyn IMachines> = Arc::new(CloudMachines::builder(cloud, retired).build()?);
+/// # Ok(())
 /// # }
 /// ```
 ///
 /// It keeps nothing itself: every answer is read from the cloud and from
 /// `retired`, so any number of them, in any number of processes, may serve
-/// one account.
+/// one account. Clones share the cloud and the record.
 #[derive(Clone)]
 pub struct CloudMachines {
     cloud: Arc<dyn IMachineCloud>,
     retired: Arc<dyn IRetiredKeys>,
     budget: Duration,
 }
-impl CloudMachines {
-    /// `cloud`'s machines, whose given-up keys are recorded in `retired`.
-    pub fn new(cloud: Arc<dyn IMachineCloud>, retired: Arc<dyn IRetiredKeys>) -> Self {
-        Self {
-            cloud,
-            retired,
-            budget: BUDGET,
+
+/// [`CloudMachines`] being put together.
+#[must_use]
+pub struct CloudMachinesBuilder(CloudMachines);
+impl CloudMachinesBuilder {
+    /// The limit on each whole operation, 15 minutes by default. Running out
+    /// is like losing the cloud's answer. It must be above the longest wait
+    /// the cloud's adapter was configured with, or it ends that wait early.
+    pub fn budget(mut self, budget: Duration) -> Self {
+        self.0.budget = budget;
+        self
+    }
+    /// The machines.
+    ///
+    /// # Errors
+    /// [`MachineError::InvalidInput`] for a zero budget.
+    pub fn build(self) -> Result<CloudMachines, MachineError> {
+        match self.0.budget.is_zero() {
+            true => Err(MachineError::InvalidInput),
+            false => Ok(self.0),
         }
     }
-    /// The same machines with another limit on each whole operation, instead
-    /// of 15 minutes. Running out is like losing the cloud's answer.
-    pub fn with_budget(mut self, budget: Duration) -> Self {
-        self.budget = budget;
-        self
+}
+
+impl CloudMachines {
+    /// `cloud`'s machines, whose given-up keys are recorded in `retired`.
+    pub fn builder(
+        cloud: impl IMachineCloud + 'static,
+        retired: impl IRetiredKeys + 'static,
+    ) -> CloudMachinesBuilder {
+        CloudMachinesBuilder(Self {
+            cloud: Arc::new(cloud),
+            retired: Arc::new(retired),
+            budget: BUDGET,
+        })
     }
 
     async fn within<T>(
@@ -97,14 +131,22 @@ impl CloudMachines {
         found.retain(|seen| seen.key.as_ref() == Some(key));
         Ok(found)
     }
+    /// The machine with `machine`'s id, if it exists and carries its key. An
+    /// id that is gone, someone else's or no id at all is no answer.
+    async fn named(&self, machine: &MachineRef) -> Result<Option<Seen>, MachineError> {
+        let Some(id) = machine.id() else {
+            return Ok(None);
+        };
+        match self.cloud.read(id).await {
+            Ok(seen) => Ok(seen.filter(|seen| seen.key.as_ref() == Some(machine.key()))),
+            Err(MachineError::InvalidInput) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     /// The one machine `machine` names, if it exists and carries the key.
     async fn one(&self, machine: &MachineRef) -> Result<Option<Seen>, MachineError> {
-        if let Some(id) = machine.id() {
-            return match self.cloud.read(id).await? {
-                Some(seen) if seen.key.as_ref() == Some(machine.key()) => Ok(Some(seen)),
-                Some(_) => Err(MachineError::AdmissionRejected(WRONG_OWNER)),
-                None => Ok(None),
-            };
+        if let Some(seen) = self.named(machine).await? {
+            return Ok(Some(seen));
         }
         let mut found = self.keyed(machine.key()).await?;
         match found.len() {
@@ -120,22 +162,11 @@ impl CloudMachines {
             _ => Err(MachineError::Missing),
         }
     }
-    fn offered(&self, offered: bool, need: Need) -> Result<(), MachineError> {
-        offered.then_some(()).ok_or(MachineError::NotOffered(need))
-    }
 }
 
-const WRONG_OWNER: Refused = Refused {
-    cause: RefusalCause::WrongOwner,
-    detail: "no_such_key",
-};
-
-/// An error unless `seen` is free, or held for `moving` itself.
-fn unheld(seen: &Seen, moving: Option<&MoveKey>) -> Result<(), MachineError> {
-    match &seen.hold {
-        Some(hold) if Some(hold) != moving => Err(MachineError::Held),
-        _ => Ok(()),
-    }
+/// An error unless `offered`.
+fn needs(offered: bool, need: Need) -> Result<(), MachineError> {
+    offered.then_some(()).ok_or(MachineError::NotOffered(need))
 }
 
 fn view(seen: Seen, key: MachineKey, retired: bool) -> MachineView {
@@ -191,6 +222,7 @@ struct SnapshotSite<'a> {
     cloud: &'a dyn IMachineCloud,
     id: &'a str,
     key: &'a SnapshotKey,
+    machine: &'a MachineKey,
 }
 #[async_trait]
 impl ICreationSite for SnapshotSite<'_> {
@@ -202,6 +234,9 @@ impl ICreationSite for SnapshotSite<'_> {
     async fn find(&self, _key: &str) -> Result<Vec<Snapshot>, MachineError> {
         let mut found = self.cloud.snapshots().await?;
         found.retain(|snapshot| &snapshot.key == self.key);
+        if found.iter().any(|kept| &kept.machine != self.machine) {
+            return Err(MachineError::KeyTaken);
+        }
         // Copies under one key are all of it, taken by attempts that each
         // lost its answer: the first by id is answered every time.
         found.sort_by(|a, b| a.id.cmp(&b.id));
@@ -233,62 +268,52 @@ impl CloudMachines {
             Target::Found(id) => self.cloud.adopt(request, key, &id).await?,
             Target::Answered(made) => self.answered(made, key).await?,
         };
+        // Its label changed since it was found: it is not the caller's now.
+        if made
+            .refusal()
+            .is_some_and(|refused| refused.cause == RefusalCause::WrongOwner)
+        {
+            return Err(MachineError::ProvisioningUncertain);
+        }
         // It may have been given up while the cloud was making it. Deleting
         // it here saves the caller a sweep; if this fails, `list` shows it.
         if self.is_retired(key).await? {
-            if let (Some(id), true) = (made.machine().id(), owned(&made)) {
+            if let Some(id) = made.machine().id() {
                 let _ = self.cloud.delete(id).await;
             }
             return Err(MachineError::KeyRetired);
         }
         Ok(made)
     }
-    /// The machine a creation's answer named, read again: a cloud can answer
-    /// a retried key with a machine that is already deleted, or name one that
-    /// is not the caller's.
+    /// The machine a creation's answer named, once it was read carrying the
+    /// key: a cloud can answer a retried key with a machine that is already
+    /// deleted, or name one that is not the caller's.
     async fn answered(&self, made: Made, key: &MachineKey) -> Result<Made, MachineError> {
-        let id = made
-            .machine()
-            .id()
-            .ok_or(MachineError::ProvisioningUncertain)?;
-        match self.cloud.read(id).await {
+        match self.named(made.machine()).await {
             Ok(Some(seen)) if seen.key.as_ref() == Some(key) => Ok(made),
-            Ok(Some(_)) => Ok(Made::new(
-                made.machine().clone(),
-                made.proven().clone(),
-                Some(WRONG_OWNER),
-            )),
-            // Deleted, not listed yet, or no answer: the caller has a machine
-            // to look for either way.
-            Ok(None) | Err(_) => Err(MachineError::ProvisioningUncertain),
+            // Deleted, not listed yet, someone else's, or no answer: the
+            // caller has a machine to look for either way.
+            _ => Err(MachineError::ProvisioningUncertain),
         }
     }
     async fn delete_all(&self, machine: &MachineRef) -> Result<Removal, MachineError> {
         self.retired.retire(machine.key()).await?;
-        let mut found = BTreeMap::new();
-        // Read by id first: a cloud's search may not show it yet.
-        if machine.id().is_some() {
-            if let Some(seen) = self.one(machine).await? {
-                found.insert(seen.id.clone(), seen);
-            }
+        let mut sweep = Sweep::default();
+        // The named one first: a search may not show it yet, or fail.
+        let named = self.named(machine).await;
+        sweep.delete(self, named.map(Vec::from_iter)).await;
+        sweep.delete(self, self.keyed(machine.key()).await).await;
+        if let Some(failure) = sweep.failure {
+            return Err(match failure.applied() {
+                // The key was retired, whatever the cloud then said.
+                Applied::No => MachineError::Provider,
+                Applied::Unknown => failure,
+            });
         }
-        for seen in self.keyed(machine.key()).await? {
-            found.insert(seen.id.clone(), seen);
-        }
-        if found.is_empty() {
+        if sweep.asked.is_empty() {
             return Ok(Removal::NotFound);
         }
-        // One failure does not keep the others running.
-        let mut failure = None;
-        for seen in found.values() {
-            if seen.state != MachineState::Removing {
-                failure = self.cloud.delete(&seen.id).await.err().or(failure);
-            }
-        }
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        for id in found.keys() {
+        for id in &sweep.asked {
             if self.cloud.read(id).await?.is_some() {
                 return Ok(Removal::Pending);
             }
@@ -297,10 +322,27 @@ impl CloudMachines {
     }
 }
 
-/// Whether a creation's answer is known to be the caller's.
-fn owned(made: &Made) -> bool {
-    made.refusal()
-        .is_none_or(|refused| refused.cause != RefusalCause::WrongOwner)
+/// The deletions of one removal. One failure keeps no other machine running.
+#[derive(Default)]
+struct Sweep {
+    asked: BTreeSet<String>,
+    failure: Option<MachineError>,
+}
+impl Sweep {
+    /// Delete what was `found`, except what was already asked for.
+    async fn delete(&mut self, machines: &CloudMachines, found: Result<Vec<Seen>, MachineError>) {
+        for seen in found.unwrap_or_else(|failure| {
+            self.failure = Some(failure);
+            Vec::new()
+        }) {
+            let new = self.asked.insert(seen.id.clone());
+            if new && seen.state != MachineState::Removing {
+                if let Err(failure) = machines.cloud.delete(&seen.id).await {
+                    self.failure = Some(failure);
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -331,7 +373,6 @@ impl IMachines for CloudMachines {
         self.limits().meet(request)?;
         self.within(MachineError::Timeout, async {
             let seen = self.usable(machine).await?;
-            unheld(&seen, None)?;
             self.cloud.ready(request, &seen.id, proven).await
         })
         .await
@@ -390,10 +431,12 @@ impl IMachines for CloudMachines {
         machine: &MachineRef,
         forward: Option<SocketForward>,
     ) -> Result<Arc<dyn IConnection>, MachineError> {
-        self.offered(self.limits().connections, Need::Connections)?;
+        needs(self.limits().connections, Need::Connections)?;
         self.within(MachineError::Timeout, async {
             let seen = self.usable(machine).await?;
-            unheld(&seen, None)?;
+            if seen.hold.is_some() {
+                return Err(MachineError::Held);
+            }
             if seen.state != MachineState::Running {
                 return Err(MachineError::NotRunning);
             }
@@ -416,6 +459,7 @@ impl IMachines for CloudMachines {
                 cloud: self.cloud.as_ref(),
                 id: &seen.id,
                 key,
+                machine: machine.key(),
             };
             // Asked again after the machine stopped, one already taken is
             // still the answer.
@@ -429,12 +473,12 @@ impl IMachines for CloudMachines {
         .await
     }
     async fn delete_snapshot(&self, key: &SnapshotKey) -> Result<(), MachineError> {
-        self.offered(self.limits().snapshots.is_some(), Need::Snapshots)?;
+        needs(self.limits().snapshots.is_some(), Need::Snapshots)?;
         self.within(MachineError::Timeout, self.cloud.delete_snapshot(key))
             .await
     }
     async fn snapshots(&self) -> Result<Vec<Snapshot>, MachineError> {
-        self.offered(self.limits().snapshots.is_some(), Need::Snapshots)?;
+        needs(self.limits().snapshots.is_some(), Need::Snapshots)?;
         self.within(MachineError::Timeout, self.cloud.snapshots())
             .await
     }
@@ -443,10 +487,9 @@ impl IMachines for CloudMachines {
         machine: &MachineRef,
         moving: &MoveKey,
     ) -> Result<MachineCheckpoint, MachineError> {
-        self.offered(self.limits().moves, Need::Moves)?;
+        needs(self.limits().moves, Need::Moves)?;
         self.within(MachineError::Timeout, async {
             let seen = self.usable(machine).await?;
-            unheld(&seen, Some(moving))?;
             self.cloud.leave(&seen.id, moving).await
         })
         .await
@@ -456,26 +499,22 @@ impl IMachines for CloudMachines {
         machine: &MachineRef,
         checkpoint: &MachineCheckpoint,
     ) -> Result<(), MachineError> {
-        self.offered(self.limits().moves, Need::Moves)?;
+        needs(self.limits().moves, Need::Moves)?;
         if &checkpoint.from == machine.key() {
             return Err(MachineError::InvalidInput);
         }
         self.within(MachineError::Timeout, async {
             let seen = self.usable(machine).await?;
-            unheld(&seen, Some(&checkpoint.moving))?;
             self.cloud.arrive(&seen.id, checkpoint).await
         })
         .await
     }
     async fn release(&self, machine: &MachineRef, moving: &MoveKey) -> Result<(), MachineError> {
-        self.offered(self.limits().moves, Need::Moves)?;
+        needs(self.limits().moves, Need::Moves)?;
         self.within(MachineError::Timeout, async {
             let seen = self.usable(machine).await?;
-            unheld(&seen, Some(moving))?;
-            match seen.hold {
-                Some(_) => self.cloud.release(&seen.id, moving).await,
-                None => Ok(()),
-            }
+            // Also when it is not held: an earlier step may still arrive.
+            self.cloud.release(&seen.id, moving).await
         })
         .await
     }

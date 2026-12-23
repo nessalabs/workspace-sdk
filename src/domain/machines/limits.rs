@@ -3,6 +3,7 @@ use super::{Backstop, MachineError, MachineRequest, MachineSize, Network};
 
 /// Something a caller may need of a cloud.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Need {
     /// The request's [`super::Lifetime`], enforced by the cloud.
     Lifetime,
@@ -32,6 +33,20 @@ pub enum Idempotency {
     Tagged,
 }
 
+/// Who holds a machine to a [`Network`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkControl {
+    /// The cloud, from outside the machine, where nothing in it can undo the
+    /// rule. Only then may a request name a rule.
+    Outside,
+    /// Not the cloud, but a program the caller runs as root in the machine
+    /// can. A request that names a rule is refused, so that nobody takes it
+    /// for the cloud's; the caller decides whether its own program is enough.
+    InsideOnly,
+    /// Nobody, as far as the adapter knows.
+    None,
+}
+
 /// One shape a cloud sells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SizeOffer {
@@ -55,6 +70,11 @@ impl SizeOffer {
 }
 
 /// How a cloud takes snapshots.
+///
+/// Where a cloud keeps none itself, its adapter is built with the place to
+/// put them and uploads there from inside the machine. The caller of
+/// [`crate::ports::IMachines`] never passes an address or a credential for it,
+/// and sees only that the machine must be running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotLimits {
     /// The most one may hold, in bytes, if there is a limit.
@@ -77,8 +97,8 @@ pub struct Limits {
     pub sizes: Vec<SizeOffer>,
     /// Whether it keeps secret variables from being shown back.
     pub secrets: bool,
-    /// Whether it enforces a [`Network`] other than [`Network::Open`].
-    pub network: bool,
+    /// Who enforces a [`Network`] other than [`Network::Open`].
+    pub network: NetworkControl,
     /// How it takes snapshots, if it does.
     pub snapshots: Option<SnapshotLimits>,
     /// Whether it opens connections to a machine.
@@ -96,7 +116,7 @@ impl Limits {
             idempotency,
             sizes: Vec::new(),
             secrets: false,
-            network: false,
+            network: NetworkControl::None,
             snapshots: None,
             connections: false,
             moves: false,
@@ -120,7 +140,7 @@ impl Limits {
                 Need::Secrets,
             ),
             (
-                request.network() != &Network::Open && !self.network,
+                request.network() != &Network::Open && self.network != NetworkControl::Outside,
                 Need::Network,
             ),
             (

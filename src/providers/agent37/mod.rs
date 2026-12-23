@@ -2,9 +2,10 @@
 //! made from pinned templates, reached over an authenticated SSH tunnel.
 //!
 //! [`Agent37Machines`] makes, admits, wakes, stops and deletes a caller's
-//! instances, and [`Agent37Cloud`] offers them as a provider-neutral
-//! [`crate::ports::IMachines`]; [`Agent37Provider`] attaches a ready one as a workspace and
-//! opens live connections into it.
+//! instances, and [`Agent37Cloud`] offers them to
+//! [`crate::providers::CloudMachines`] as one of a caller's clouds;
+//! [`Agent37Provider`] attaches a ready one as a workspace and opens live
+//! connections into it.
 mod api;
 mod cloud;
 mod config;

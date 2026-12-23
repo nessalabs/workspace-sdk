@@ -23,9 +23,9 @@ use super::{
 };
 use crate::{
     domain::machines::{
-        Backstop, Idempotency, Labels, Lifetime, Limits, MachineError, MachineKey, MachineRef,
-        MachineRequest, MachineSize, MachineState, Made, Need, Proven, RefusalCause, Refused,
-        SizeOffer, StopReason, KEY_LABEL,
+        Backstop, Idempotency, Labels, Lifetime, Limits, MachineError, MachineKey, MachineRequest,
+        MachineSize, MachineState, Made, Need, Proven, RefusalCause, Refused, SizeOffer,
+        StopReason, KEY_LABEL,
     },
     ports::{IConnection, IMachineCloud, Seen, SocketForward, Submitted},
 };
@@ -255,7 +255,8 @@ fn made(created: &Created, request: &MachineRequest, key: &MachineKey) -> Made {
         }
     };
     Made::new(
-        MachineRef::new(key.clone()).with_id(created.instance()),
+        key.clone(),
+        created.instance(),
         proven,
         refusal.map(refused),
     )

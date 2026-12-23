@@ -7,7 +7,8 @@
 //! image, environment, lifetime and variables, and events go to the caller's
 //! [`IMachineEvents`] sink, so it can keep its own audit.
 //!
-//! [`BoatCloud`] offers them as a provider-neutral [`crate::ports::IMachines`].
+//! [`BoatCloud`] offers them to [`crate::providers::CloudMachines`] as one of
+//! a caller's clouds.
 //!
 //! ```text
 //! create:  environment ─► POST /sandboxes (key) ─► wait for start ─► check

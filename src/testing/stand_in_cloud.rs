@@ -1,13 +1,14 @@
 //! A cloud in memory.
 use super::{
+    machines_contract::{Given, IContractCloud},
     trouble::{Step, Trouble},
-    IContractCloud,
 };
 use crate::{
     domain::machines::{
         Backstop, Idempotency, Labels, Lifetime, Limits, MachineCheckpoint, MachineError,
-        MachineKey, MachineRef, MachineRequest, MachineState, Made, MoveKey, Proven, RefusalCause,
-        Refused, SizeOffer, Snapshot, SnapshotKey, SnapshotLimits, StopReason,
+        MachineKey, MachineRequest, MachineState, Made, MoveKey, Need, Network, NetworkControl,
+        Proven, RefusalCause, Refused, SizeOffer, Snapshot, SnapshotKey, SnapshotLimits,
+        StopReason,
     },
     ports::{
         ConnectionStream, FileChannel, IConnection, IMachineCloud, RunOutput, Seen, SocketForward,
@@ -16,8 +17,9 @@ use crate::{
     Error,
 };
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -31,10 +33,10 @@ const MAX_SNAPSHOT: u64 = 1024;
 /// no real machine and costs nothing.
 ///
 /// Like Agent37, it takes no idempotency key: asked twice, it makes two
-/// machines. [`Self::trouble_next`] makes requests go wrong,
-/// [`Self::with_limits`] takes abilities away, and
-/// [`Self::files`] and [`Self::write_files`] stand for what a machine holds.
-/// Clones share one account.
+/// machines. [`Self::with_limits`] makes it a cloud that can do less, or that
+/// takes the key. Everything a test does to it, such as making requests go
+/// wrong and reading what bills, is on [`IContractCloud`]. Clones share one
+/// account.
 #[derive(Clone)]
 pub struct StandInCloud {
     account: Arc<Mutex<Account>>,
@@ -49,6 +51,7 @@ struct Account {
     troubles: VecDeque<(Step, Trouble)>,
     late: Vec<Effect>,
     asked: usize,
+    dialed: Vec<String>,
     next: usize,
     flaw: Option<Flaw>,
 }
@@ -59,6 +62,23 @@ struct Machine {
     seen: Seen,
     template: String,
     files: String,
+    given: Given,
+    /// The moves that ended on it, which it takes no further part in.
+    ended: BTreeSet<MoveKey>,
+}
+impl Machine {
+    /// Stop it, and hold it for `moving`.
+    fn hold(&mut self, moving: &MoveKey, forgetful: bool) -> Result<(), MachineError> {
+        if self.seen.hold.as_ref().is_some_and(|hold| hold != moving) {
+            return Err(MachineError::Held);
+        }
+        if self.ended.contains(moving) && !forgetful {
+            return Err(MachineError::MoveEnded);
+        }
+        self.seen.hold = Some(moving.clone());
+        self.seen.state = MachineState::Stopped;
+        Ok(())
+    }
 }
 
 /// Something this cloud's adapter gets wrong on purpose, so that the shared
@@ -79,6 +99,27 @@ pub(super) enum Flaw {
     AnyProof,
     /// A repeated snapshot is not listed.
     HidesSnapshots,
+    /// Only the first few machines are listed.
+    ListsOnePage,
+    /// A stopped machine is not listed.
+    HidesStopped,
+    /// The size asked for is not given.
+    IgnoresSize,
+    /// Secret variables are shown like any other.
+    ShowsSecrets,
+    /// The network rule is not enforced.
+    IgnoresNetwork,
+    /// A machine made from a snapshot starts empty.
+    RestoresNothing,
+    /// A held machine can be woken.
+    WakesHeld,
+    /// A move that ended can start again.
+    ForgetsEnded,
+    /// A connection goes to some other machine.
+    ConnectsElsewhere,
+    /// A search by key also answers machines with other keys. The SDK looks
+    /// again itself, so nothing goes wrong.
+    FindsLoosely,
 }
 
 /// What a request that had no answer comes to.
@@ -119,7 +160,7 @@ impl StandInCloud {
             max_disk_gib: 32,
         }];
         limits.secrets = true;
-        limits.network = true;
+        limits.network = NetworkControl::Outside;
         limits.snapshots = Some(SnapshotLimits {
             max_bytes: Some(MAX_SNAPSHOT),
             needs_running: false,
@@ -131,55 +172,12 @@ impl StandInCloud {
             limits,
         }
     }
-    /// The same account, able to do only what `limits` say.
+    /// The same account, able to do only what `limits` say. They may not
+    /// promise more than [`Self::new`]'s, except to take the key itself
+    /// ([`Idempotency::Native`]).
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
-    }
-    /// Make the next request of kind `step` go wrong. Several are used up in
-    /// the order they were given.
-    pub fn trouble_next(&self, step: Step, trouble: Trouble) {
-        self.account().troubles.push_back((step, trouble));
-    }
-    /// Let every [`Trouble::Late`] request take effect now.
-    pub fn arrive_late(&self) {
-        let mut account = self.account();
-        for effect in std::mem::take(&mut account.late) {
-            effect(&mut account);
-        }
-    }
-    /// How many requests the cloud was sent.
-    pub fn requests(&self) -> usize {
-        self.account().asked
-    }
-    /// Every machine that bills now, and its key.
-    pub fn bill(&self) -> Vec<(String, Option<MachineKey>)> {
-        self.account()
-            .machines
-            .iter()
-            .map(|machine| (machine.seen.id.clone(), machine.seen.key.clone()))
-            .collect()
-    }
-    /// What machine `id` holds.
-    pub fn files(&self, id: &str) -> Option<String> {
-        self.account().machine(id).map(|m| m.files.clone())
-    }
-    /// Work in machine `id`: it then holds `files`. Nothing happens unless it
-    /// runs, and this answers whether it did.
-    pub fn write_files(&self, id: &str, files: &str) -> bool {
-        match self.account().machine(id) {
-            Some(machine) if machine.seen.state == MachineState::Running => {
-                files.clone_into(&mut machine.files);
-                true
-            }
-            _ => false,
-        }
-    }
-    /// Put a machine in the account that this SDK did not ask for, as another
-    /// program or a copy of a machine would be.
-    pub fn plant(&self, key: Option<MachineKey>) -> String {
-        self.account()
-            .add(key, Labels::default(), TEMPLATE, String::new())
     }
     /// Change what machine `id` runs, as a cloud that replaced its image
     /// would.
@@ -236,6 +234,26 @@ impl StandInCloud {
 }
 
 impl Account {
+    fn has(&self, flaw: Flaw) -> bool {
+        self.flaw == Some(flaw)
+    }
+    /// What a machine made from `request` is given.
+    fn give(&self, request: &MachineRequest) -> Given {
+        let keeps = !self.has(Flaw::ShowsSecrets);
+        let variables = request.variables().clone().into_iter();
+        let (secret, shown) =
+            variables.partition(|(name, _)| keeps && request.secrets().contains(name));
+        Given {
+            shown,
+            secret,
+            size: request.size().filter(|_| !self.has(Flaw::IgnoresSize)),
+            network: if self.has(Flaw::IgnoresNetwork) {
+                Network::Open
+            } else {
+                request.network().clone()
+            },
+        }
+    }
     fn machine(&mut self, id: &str) -> Option<&mut Machine> {
         self.machines.iter_mut().find(|m| m.seen.id == id)
     }
@@ -247,6 +265,7 @@ impl Account {
         key: Option<MachineKey>,
         labels: Labels,
         template: &str,
+        given: Given,
         files: String,
     ) -> String {
         self.next += 1;
@@ -261,6 +280,8 @@ impl Account {
             },
             template: template.into(),
             files,
+            given,
+            ended: BTreeSet::new(),
         });
         id
     }
@@ -273,6 +294,9 @@ fn proof(template: &str) -> Result<Proven, MachineError> {
         Some(format!("digest:{template}")),
     )
 }
+fn digest(files: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(files))
+}
 /// The answer for `machine`, refused unless it runs what was asked for.
 fn judged(
     machine: &Machine,
@@ -284,7 +308,8 @@ fn judged(
         detail: "wrong_template",
     });
     Ok(Made::new(
-        MachineRef::new(key.clone()).with_id(&machine.seen.id),
+        key.clone(),
+        &machine.seen.id,
         proof(&machine.template)?,
         refusal,
     ))
@@ -305,7 +330,8 @@ impl IMachineCloud for StandInCloud {
     }
     async fn find(&self, key: &MachineKey) -> Result<Vec<Seen>, MachineError> {
         let mut found = self.list().await?;
-        found.retain(|seen| seen.key.as_ref() == Some(key));
+        let loose = self.account().has(Flaw::FindsLoosely);
+        found.retain(|seen| loose || seen.key.as_ref() == Some(key));
         Ok(found)
     }
     async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
@@ -319,12 +345,22 @@ impl IMachineCloud for StandInCloud {
     async fn list(&self) -> Result<Vec<Seen>, MachineError> {
         let listed = self
             .ask(Step::List, |account| {
-                Ok(account.machines.iter().map(|m| m.seen.clone()).collect())
+                let page = if account.has(Flaw::ListsOnePage) {
+                    3
+                } else {
+                    usize::MAX
+                };
+                let hidden = account.has(Flaw::HidesStopped);
+                let listed = account.machines.iter().map(|m| m.seen.clone());
+                Ok(listed
+                    .filter(|seen| !hidden || seen.state != MachineState::Stopped)
+                    .take(page)
+                    .collect())
             })
             .await
             .known();
         match listed {
-            Err(_) if self.account().flaw == Some(Flaw::FailedListIsEmpty) => Ok(Vec::new()),
+            Err(_) if self.account().has(Flaw::FailedListIsEmpty) => Ok(Vec::new()),
             listed => listed,
         }
     }
@@ -336,7 +372,13 @@ impl IMachineCloud for StandInCloud {
         let asked = self
             .ask(Step::Create, {
                 let (request, key) = (request.clone(), key.clone());
+                let native = self.limits.idempotency == Idempotency::Native;
                 move |account| {
+                    let mut before = account.machines.iter();
+                    let before = before.find(|m| m.seen.key.as_ref() == Some(&key));
+                    if let (true, Some(machine)) = (native, before) {
+                        return judged(machine, &request, &key);
+                    }
                     let files = match request.snapshot() {
                         None => String::new(),
                         Some(from) => account
@@ -346,11 +388,18 @@ impl IMachineCloud for StandInCloud {
                             .map(|(_, files)| files.clone())
                             .ok_or(MachineError::Missing)?,
                     };
-                    let labelled = (account.flaw != Some(Flaw::NoLabel)).then(|| key.clone());
+                    let files = if account.has(Flaw::RestoresNothing) {
+                        String::new()
+                    } else {
+                        files
+                    };
+                    let given = account.give(&request);
+                    let labelled = (!account.has(Flaw::NoLabel)).then(|| key.clone());
                     let id = account.add(
                         labelled,
                         request.labels().clone(),
                         request.template(),
+                        given,
                         files,
                     );
                     judged(account.known(&id)?, &request, &key)
@@ -358,13 +407,12 @@ impl IMachineCloud for StandInCloud {
             })
             .await;
         match asked {
-            Asked::Lost if self.account().flaw == Some(Flaw::LostIsRefused) => {
-                Err(MachineError::Funds)
-            }
+            Asked::Lost if self.account().has(Flaw::LostIsRefused) => Err(MachineError::Funds),
             // An answer can also be well formed and wrong: it names a machine
             // that does not exist.
             Asked::Garbled => Ok(Submitted::Named(Made::new(
-                MachineRef::new(key.clone()).with_id("vm-nobodys"),
+                key.clone(),
+                "vm-nobodys",
                 proof(request.template())?,
                 None,
             ))),
@@ -392,8 +440,12 @@ impl IMachineCloud for StandInCloud {
     ) -> Result<(), MachineError> {
         let (id, proven) = (id.to_owned(), proven.clone());
         self.ask(Step::Start, move |account| {
-            let any = account.flaw == Some(Flaw::AnyProof);
+            let any = account.has(Flaw::AnyProof);
+            let careless = account.has(Flaw::WakesHeld);
             let machine = account.known(&id)?;
+            if machine.seen.hold.is_some() && !careless {
+                return Err(MachineError::Held);
+            }
             if proof(&machine.template)? != proven && !any {
                 return Err(MachineError::AdmissionRejected(Refused {
                     cause: RefusalCause::Changed,
@@ -409,7 +461,7 @@ impl IMachineCloud for StandInCloud {
     async fn stop(&self, id: &str, _reason: StopReason) -> Result<(), MachineError> {
         let id = id.to_owned();
         self.ask(Step::Stop, move |account| {
-            if account.flaw != Some(Flaw::NeverStops) {
+            if !account.has(Flaw::NeverStops) {
                 account.known(&id)?.seen.state = MachineState::Stopped;
             }
             Ok(())
@@ -420,7 +472,7 @@ impl IMachineCloud for StandInCloud {
     async fn delete(&self, id: &str) -> Result<(), MachineError> {
         let id = id.to_owned();
         self.ask(Step::Delete, move |account| {
-            if account.flaw != Some(Flaw::NeverDeletes) {
+            if !account.has(Flaw::NeverDeletes) {
                 account.machines.retain(|machine| machine.seen.id != id);
             }
             Ok(())
@@ -434,9 +486,21 @@ impl IMachineCloud for StandInCloud {
         forward: Option<SocketForward>,
     ) -> Result<Arc<dyn IConnection>, MachineError> {
         let id = id.to_owned();
-        self.ask(Step::Read, move |account| account.known(&id).map(drop))
-            .await
-            .known()?;
+        self.ask(Step::Read, move |account| {
+            let machine = account.known(&id)?;
+            if machine.seen.state != MachineState::Running {
+                return Err(MachineError::NotRunning);
+            }
+            let to = if account.has(Flaw::ConnectsElsewhere) {
+                "vm-another".into()
+            } else {
+                id
+            };
+            account.dialed.push(to);
+            Ok(())
+        })
+        .await
+        .known()?;
         Ok(Arc::new(StandInConnection {
             forwarded: forward.map(|_| "/tmp/stand-in.sock".into()),
         }))
@@ -447,17 +511,28 @@ impl IMachineCloud for StandInCloud {
         key: &SnapshotKey,
     ) -> Result<Submitted<Snapshot>, MachineError> {
         let (id, key) = (id.to_owned(), key.clone());
+        let limits = self
+            .limits
+            .snapshots
+            .ok_or(MachineError::NotOffered(Need::Snapshots))?;
         self.ask(Step::TakeSnapshot, move |account| {
-            let files = account.known(&id)?.files.clone();
+            let machine = account.known(&id)?;
+            if limits.needs_running && machine.seen.state != MachineState::Running {
+                return Err(MachineError::NotRunning);
+            }
+            let from = machine.seen.key.clone().ok_or(MachineError::Missing)?;
+            let files = machine.files.clone();
             let bytes = files.len() as u64;
-            if bytes > MAX_SNAPSHOT {
+            if limits.max_bytes.is_some_and(|most| bytes > most) {
                 return Err(MachineError::TooLarge);
             }
             account.next += 1;
             let snapshot = Snapshot {
                 key,
+                machine: from,
                 id: format!("snap-{}", account.next),
                 bytes: Some(bytes),
+                digest: Some(digest(&files)),
             };
             account.snapshots.push((snapshot.clone(), files));
             Ok(snapshot)
@@ -478,7 +553,7 @@ impl IMachineCloud for StandInCloud {
     }
     async fn snapshots(&self) -> Result<Vec<Snapshot>, MachineError> {
         self.ask(Step::ListSnapshots, |account| {
-            if account.flaw == Some(Flaw::HidesSnapshots) {
+            if account.has(Flaw::HidesSnapshots) {
                 return Ok(Vec::new());
             }
             Ok(account.snapshots.iter().map(|(s, _)| s.clone()).collect())
@@ -490,10 +565,10 @@ impl IMachineCloud for StandInCloud {
         let (id, moving) = (id.to_owned(), moving.clone());
         self.ask(Step::Leave, move |account| {
             let taken = account.checkpoints.len();
+            let forgetful = account.has(Flaw::ForgetsEnded);
             let machine = account.known(&id)?;
             let from = machine.seen.key.clone().ok_or(MachineError::Missing)?;
-            machine.seen.state = MachineState::Stopped;
-            machine.seen.hold = Some(moving.clone());
+            machine.hold(&moving, forgetful)?;
             let files = machine.files.clone();
             // The machine was stopped and held first, so what an earlier
             // attempt saved is still all of it.
@@ -507,7 +582,7 @@ impl IMachineCloud for StandInCloud {
                 moving,
                 from,
                 location: format!("checkpoint-{taken}"),
-                digest: format!("{}-bytes", files.len()),
+                digest: digest(&files),
             };
             account.checkpoints.push((checkpoint.clone(), files));
             Ok(checkpoint)
@@ -524,19 +599,29 @@ impl IMachineCloud for StandInCloud {
                 .find(|(saved, _)| saved == &checkpoint)
                 .map(|(_, files)| files.clone())
                 .ok_or(MachineError::Missing)?;
+            let forgetful = account.has(Flaw::ForgetsEnded);
             let machine = account.known(&id)?;
-            machine.seen.state = MachineState::Stopped;
-            machine.seen.hold = Some(checkpoint.moving);
+            machine.hold(&checkpoint.moving, forgetful)?;
             machine.files = files;
             Ok(())
         })
         .await
         .known()
     }
-    async fn release(&self, id: &str, _moving: &MoveKey) -> Result<(), MachineError> {
-        let id = id.to_owned();
+    async fn release(&self, id: &str, moving: &MoveKey) -> Result<(), MachineError> {
+        let (id, moving) = (id.to_owned(), moving.clone());
         self.ask(Step::Release, move |account| {
-            account.known(&id)?.seen.hold = None;
+            let machine = account.known(&id)?;
+            if machine
+                .seen
+                .hold
+                .as_ref()
+                .is_some_and(|hold| *hold != moving)
+            {
+                return Err(MachineError::Held);
+            }
+            machine.seen.hold = None;
+            machine.ended.insert(moving);
             Ok(())
         })
         .await
@@ -580,16 +665,15 @@ impl IConnection for StandInConnection {
 
 #[async_trait]
 impl IContractCloud for StandInCloud {
-    fn cloud(&self) -> Arc<dyn IMachineCloud> {
-        Arc::new(self.clone())
+    type Cloud = Self;
+    fn cloud(&self) -> Self {
+        self.clone()
     }
     fn request(&self) -> MachineRequest {
-        MachineRequest::new(
-            TEMPLATE,
-            Lifetime::Hard(Duration::from_secs(3600)),
-            BTreeMap::from([("TOKEN".into(), "stand-in-secret".into())]),
-        )
-        .expect("a fixed, valid request")
+        MachineRequest::builder(TEMPLATE, Lifetime::Hard(Duration::from_secs(3600)))
+            .variables(BTreeMap::from([("TOKEN".into(), "stand-in-secret".into())]))
+            .build()
+            .expect("a fixed, valid request")
     }
     fn unenforced(&self) -> Lifetime {
         Lifetime::Idle(Duration::from_secs(600))
@@ -598,18 +682,49 @@ impl IContractCloud for StandInCloud {
         proof("stand-in@2").expect("a fixed, valid proof")
     }
     fn trouble(&self, step: Step, trouble: Trouble) {
-        self.trouble_next(step, trouble);
+        self.account().troubles.push_back((step, trouble));
     }
     async fn act_late(&self) {
-        self.arrive_late();
+        let mut account = self.account();
+        for effect in std::mem::take(&mut account.late) {
+            effect(&mut account);
+        }
     }
     fn asked(&self) -> usize {
-        self.requests()
+        self.account().asked
     }
     fn billed(&self) -> Vec<(String, Option<MachineKey>)> {
-        self.bill()
+        self.account()
+            .machines
+            .iter()
+            .map(|machine| (machine.seen.id.clone(), machine.seen.key.clone()))
+            .collect()
     }
     fn plant(&self, key: Option<&MachineKey>) -> String {
-        StandInCloud::plant(self, key.cloned())
+        self.account().add(
+            key.cloned(),
+            Labels::default(),
+            TEMPLATE,
+            Given::default(),
+            String::new(),
+        )
+    }
+    fn given(&self, id: &str) -> Option<Given> {
+        self.account().machine(id).map(|m| m.given.clone())
+    }
+    fn dialed(&self) -> Vec<String> {
+        self.account().dialed.clone()
+    }
+    fn files(&self, id: &str) -> Option<String> {
+        self.account().machine(id).map(|m| m.files.clone())
+    }
+    fn work(&self, id: &str, files: &str) -> bool {
+        match self.account().machine(id) {
+            Some(machine) if machine.seen.state == MachineState::Running => {
+                files.clone_into(&mut machine.files);
+                true
+            }
+            _ => false,
+        }
     }
 }

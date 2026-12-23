@@ -79,6 +79,10 @@ impl Instance {
 #[derive(Deserialize)]
 struct List<T> {
     data: Vec<T>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<serde_json::Value>,
 }
 
 /// What `POST /v1/instances` is sent.
@@ -237,10 +241,15 @@ impl Api {
         })
     }
 
+    /// Every instance. Agent37 documents no pages; an answer that says there
+    /// is more is refused, because a short list would lose instances.
     pub async fn instances(&self) -> Result<Vec<Instance>, Refusal> {
         let list: List<Instance> = self
             .send(self.request(reqwest::Method::GET, "instances"))
             .await?;
+        if list.has_more || list.next_cursor.is_some() {
+            return Err(Refusal::Unknown);
+        }
         Ok(list.data)
     }
     pub async fn instance(&self, id: &str) -> Result<Instance, Refusal> {

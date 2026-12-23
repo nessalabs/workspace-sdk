@@ -31,8 +31,6 @@ use async_trait::async_trait;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// The metadata name an instance's creation key is kept under.
-pub(super) const KEY_TAG: &str = KEY_LABEL;
 /// How often a wait reads the instance again.
 const POLL: Duration = Duration::from_secs(2);
 /// How long making a machine ready may take by default.
@@ -444,7 +442,7 @@ impl ICreationSite for Creation<'_> {
             .instances()
             .await?
             .into_iter()
-            .filter(|instance| instance.tag(KEY_TAG) == Some(key))
+            .filter(|instance| instance.tag(KEY_LABEL) == Some(key))
             .filter(|instance| !matches!(instance.status, Status::Deleting | Status::Deleted))
             .collect())
     }
@@ -460,7 +458,7 @@ impl ICreationSite for Creation<'_> {
             name: &name,
             region: spec.region,
             resources: spec.size,
-            metadata: self.labels.iter().chain([(KEY_TAG, key)]).collect(),
+            metadata: self.labels.iter().chain([(KEY_LABEL, key)]).collect(),
             env: &spec.variables,
             auto_sleep: true,
             idle_timeout_seconds: spec.idle.as_secs(),
@@ -502,7 +500,7 @@ fn judged(
 /// asks for.
 fn admit(instance: &Instance, spec: &MachineSpec, key: &str) -> Result<Admission, Agent37Failure> {
     let refused = |cause| Err(Agent37Failure::AdmissionRejected(cause));
-    if instance.tag(KEY_TAG) != Some(key) {
+    if instance.tag(KEY_LABEL) != Some(key) {
         return refused(AdmissionRefusal::WrongOwner);
     }
     if instance.status.gone() {

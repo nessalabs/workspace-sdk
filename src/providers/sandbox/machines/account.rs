@@ -610,14 +610,17 @@ impl BoatMachines {
         if !admission::vm_id(vm) {
             return Err(MachineFailure::InvalidInput);
         }
+        self.boat
+            .record(MachineEvent::DeletionRequested { vm: vm.into() });
         let deleted = match self.boat.api.delete_sandbox(vm).await {
             Ok(_) => Ok(false),
             Err(sandbox_client::Error::Api { status: 404, .. }) => Ok(true),
             Err(_) => Err(MachineFailure::Provider),
         };
-        self.boat.record(MachineEvent::RollbackObserved {
+        self.boat.record(MachineEvent::DeletionAnswered {
             vm: vm.into(),
-            confirmed: deleted == Ok(true),
+            gone: deleted == Ok(true),
+            failure: deleted.as_ref().err().map(MachineFailure::kind),
         });
         deleted.map(drop)
     }

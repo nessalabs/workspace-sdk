@@ -68,10 +68,15 @@ pub enum Removal {
 pub struct Snapshot {
     /// The caller's name for it.
     pub key: SnapshotKey,
+    /// The machine it was taken from.
+    pub machine: MachineKey,
     /// Where its cloud keeps it.
     pub id: String,
     /// Its size, if the cloud says.
     pub bytes: Option<u64>,
+    /// The digest of what it holds, such as `sha256:…`, if one was made. A
+    /// machine restored from it holds exactly that, or is not handed out.
+    pub digest: Option<String>,
 }
 
 /// A machine's files as they were once it had stopped for a move, for the

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    domain::machines::MachineRef,
     ports::IMachines,
     providers::CloudMachines,
     testing::{IContractCloud, MemoryRetiredKeys},
@@ -11,18 +12,21 @@ use std::{collections::BTreeMap, time::Duration};
 mod cloud_fake;
 
 fn request(lifetime: Lifetime) -> MachineRequest {
-    MachineRequest::new(
-        "bsh_fixture",
-        lifetime,
-        BTreeMap::from([("WORKSPACE".into(), "fixture-workspace".into())]),
-    )
-    .unwrap()
+    MachineRequest::builder("bsh_fixture", lifetime)
+        .variables(BTreeMap::from([(
+            "WORKSPACE".into(),
+            "fixture-workspace".into(),
+        )]))
+        .build()
+        .unwrap()
 }
 
 crate::machines_contract!(FakeBoat::start().await);
 
 fn application(boat: &FakeBoat) -> CloudMachines {
-    CloudMachines::new(boat.cloud(), Arc::new(MemoryRetiredKeys::default()))
+    CloudMachines::builder(boat.cloud(), MemoryRetiredKeys::default())
+        .build()
+        .unwrap()
 }
 fn key() -> MachineKey {
     MachineKey::new("boat-fixture-key").unwrap()

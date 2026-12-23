@@ -18,10 +18,10 @@ mod request;
 mod standing;
 
 pub use key::{MachineKey, MachineRef, MoveKey, SnapshotKey, KEY_LABEL};
-pub use limits::{Idempotency, Limits, Need, SizeOffer, SnapshotLimits};
+pub use limits::{Idempotency, Limits, Need, NetworkControl, SizeOffer, SnapshotLimits};
 pub use request::{
-    Labels, MachineRequest, MachineSize, Network, MAX_LABEL, MAX_LABELS, MAX_MACHINE_VARIABLE,
-    MAX_MACHINE_VARIABLES, MAX_NETWORK_HOSTS,
+    Labels, MachineRequest, MachineRequestBuilder, MachineSize, Network, MAX_LABEL, MAX_LABELS,
+    MAX_MACHINE_VARIABLE, MAX_MACHINE_VARIABLES, MAX_NETWORK_HOSTS, MAX_TEMPLATE,
 };
 pub use standing::{Inventory, MachineCheckpoint, MachineState, MachineView, Removal, Snapshot};
 
@@ -181,10 +181,16 @@ pub struct Made {
     refusal: Option<Refused>,
 }
 impl Made {
-    /// A creation's answer, as an adapter makes it.
-    pub fn new(machine: MachineRef, proven: Proven, refusal: Option<Refused>) -> Self {
+    /// A creation's answer, as an adapter makes it: the machine the cloud
+    /// calls `id`, carrying `key`.
+    pub fn new(
+        key: MachineKey,
+        id: impl Into<String>,
+        proven: Proven,
+        refusal: Option<Refused>,
+    ) -> Self {
         Self {
-            machine,
+            machine: MachineRef::new(key).with_id(id),
             proven,
             refusal,
         }
@@ -218,12 +224,26 @@ pub enum StopReason {
     NotAdmitted,
 }
 
+/// Whether an operation that failed changed anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// Nothing changed, and nothing will because of it.
+    No,
+    /// Something may have changed, or still may. Ask again, or read where the
+    /// machine stands.
+    Unknown,
+}
+
 /// Why a machine operation did not succeed, on whichever cloud. It never
 /// holds the cloud's own words.
+///
+/// All of [`crate::ports::IMachines`] shares it: a cloud can fail in the same
+/// ways whatever it is asked, and an application handles them the same way.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum MachineError {
-    /// The request, key or machine id could not be used as given; nothing
-    /// was asked of the cloud.
+    /// The request, key or proof could not be used as given; nothing was
+    /// changed.
     #[error("invalid input")]
     InvalidInput,
     /// The cloud cannot do this, as its [`Limits`] say; nothing was asked of
@@ -238,6 +258,13 @@ pub enum MachineError {
     /// named. It stays stopped until that move releases it.
     #[error("held for a move")]
     Held,
+    /// The move was already released on this machine. It takes no further
+    /// part in it.
+    #[error("the move has ended on this machine")]
+    MoveEnded,
+    /// The snapshot's key already names a snapshot of another machine.
+    #[error("the key names another machine's snapshot")]
+    KeyTaken,
     /// The machine must be running for this, and is not.
     #[error("not running")]
     NotRunning,
@@ -275,6 +302,34 @@ pub enum MachineError {
     /// Anything else the cloud or the network did.
     #[error("the cloud failed")]
     Provider,
+}
+
+impl MachineError {
+    /// Whether the operation may have changed something. [`Applied::No`] only
+    /// for what means it in every operation, so an `Unknown` may still have
+    /// changed nothing.
+    pub fn applied(&self) -> Applied {
+        match self {
+            Self::InvalidInput
+            | Self::NotOffered(_)
+            | Self::NotRunning
+            | Self::Held
+            | Self::MoveEnded
+            | Self::KeyTaken
+            | Self::TooLarge => Applied::No,
+            Self::KeyRetired
+            | Self::Records
+            | Self::Missing
+            | Self::Unauthorized
+            | Self::Funds
+            | Self::EnvironmentUnavailable
+            | Self::AdmissionRejected(_)
+            | Self::ProvisioningUncertain
+            | Self::Ambiguous
+            | Self::Timeout
+            | Self::Provider => Applied::Unknown,
+        }
+    }
 }
 
 /// Where a machine stands as [`crate::providers`]' own machine types report
