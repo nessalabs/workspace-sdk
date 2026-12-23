@@ -469,7 +469,7 @@ impl ICreationSite for Creation<'_> {
     }
 }
 
-/// Whether a template or digest Agent37 named is one a [`Proven`] can hold.
+/// Whether a template or digest Agent37 named has the form a [`Proven`] holds.
 pub(super) fn sensible(named: &str) -> bool {
     Proven::new(named.into(), None).is_ok()
 }
