@@ -2,7 +2,9 @@
 use super::Decision;
 use serde::{Deserialize, Serialize};
 
-/// Why a folder's files cannot be moved as they are. Nothing was changed.
+/// Why a folder's files cannot be moved as they are. No file was changed.
+/// Giving the move up also puts back branches it had changed before it met
+/// what [`Self::ChangedOnBoth`] and [`Self::CheckedOutElsewhere`] name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[non_exhaustive]
 pub enum Refusal {
@@ -47,7 +49,16 @@ pub enum Refusal {
 
 /// Why a step of a move did not succeed.
 ///
-/// Every step can be asked again after any error.
+/// Every step can be asked again after any error, and a move goes on where it
+/// stopped. What helps after an error:
+///
+/// - [`Self::Lost`], [`Self::Busy`], [`Self::Damaged`], and [`Self::NoSpace`],
+///   [`Self::Disk`], [`Self::Git`] and [`Self::Records`] once their cause is
+///   gone: ask again.
+/// - [`Self::HasWork`] and [`Self::Refused`]: remove the cause and ask again. If
+///   the cause is in the source, the checkpoint is already taken: give up.
+/// - [`Self::Changed`] and [`Self::Disturbed`]: give up. What someone wrote is
+///   kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[non_exhaustive]
 pub enum MoveError {
@@ -68,8 +79,7 @@ pub enum MoveError {
     /// there, or another step of a move did not end in time.
     #[error("still in use: {0}")]
     Busy(String),
-    /// The source changed after its checkpoint was taken. Give the move up and
-    /// start another.
+    /// The source changed after its checkpoint was taken.
     #[error("changed since the checkpoint: {0}")]
     Changed(String),
     /// The destination holds something that did not come from an earlier move.
@@ -87,8 +97,8 @@ pub enum MoveError {
     /// The files cannot be moved as they are.
     #[error("{0}")]
     Refused(Refusal),
-    /// Someone changed the destination while everything was put in place. Give
-    /// the move up: what was there comes back, and the change is kept.
+    /// Someone changed the destination while everything was put in place. When
+    /// the move is given up, what was there comes back and the change is kept.
     #[error("changed while it was put in place: {0}")]
     Disturbed(String),
     /// Received bytes are not the ones the checkpoint names. They were thrown

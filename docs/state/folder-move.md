@@ -42,7 +42,7 @@ It holds **the folder, not the machine**. [Keep one machine working during a mov
 
 A person moves a project from their computer to their own Cloud Box under move `move-0001`. `leave` shuts the folder for new work, waits until every program there has ended, and takes the checkpoint. The box says which files it lacks and gets them in batches. Then the network drops while the box puts them in place.
 
-Neither folder is open now. The application calls `carry` again with the same key. The box goes on with the phase it was in, compares every file with the checkpoint, and answers. The computer is compared with the checkpoint once more, in case an editor saved something. Only then is "moved" saved, the box opened and the computer's folder left shut, with its files. Had the person given up instead, "returned" would be saved, the computer opened first, and the box would get back what it had. Each side is told also when the other cannot be reached, so a box that is gone for good never keeps the computer shut.
+Neither folder is open now. The application calls `carry` again with the same key. The box goes on with the phase it was in, compares every file with the checkpoint, and answers. The computer is compared with the checkpoint once more, in case an editor saved something. Only then is "moved" saved, the box opened and the computer's folder left shut, with its files. Had the person given up instead, "returned" would be saved, the computer opened first, and the box would get back what it had. Both are told at the same time, so a box that is slow or gone for good never keeps the computer shut.
 
 ```mermaid
 stateDiagram-v2
@@ -68,13 +68,13 @@ stateDiagram-v2
 | FOLDER-001 | Programs work in at most one of the two folders. Each asks the folder itself, and gets a permit only while the folder is not held and its work has not left. | `OnlyOneWorks`, `WorksOnTheLatest` (controls `work-in-a-held-folder`, `open-the-folder-the-work-left`); `every_reachable_ledger_keeps_the_rules` |
 | FOLDER-002 | The checkpoint is taken after the folder was held and the last permit came back. | `OnlyOneWorks` (control `capture-while-someone-works`); `nothing_is_captured_while_a_program_works_and_none_starts_after` |
 | FOLDER-003 | The source's files, and what is checked out, staged and under way there, are compared with the checkpoint once more before the decision. So are its own branches, tags and stashes, unless other worktrees share them. A program that asked nobody, such as an editor, stops the move instead of losing what it wrote. | `NothingLeftBehind` (control `decide-without-another-look`); `a_file_that_changes_on_the_way_stops_the_move` |
-| FOLDER-004 | A checkpoint is put only into a folder that is empty, or that is exactly what it was when its work last left it. That is looked at twice: before anything is sent, and again when everything has been received. | `NothingReplaced` (controls `arrive-over-new-work`, `place-without-another-look`); `work_that_did_not_come_from_a_move_is_never_replaced`, `an_edit_at_the_destination_during_the_transfer_is_not_replaced` |
-| FOLDER-005 | One decision is saved for each move, by the `Mover`, before either folder is told. The first one saved stands. | `OnlyOneWorks` (control `decide-twice`); `two_decisions_at_once_save_one` |
-| FOLDER-006 | "Moved" is decided only after everything is in place and was compared with the checkpoint. | `PutBackWhole`, `WorksOnTheLatest` (control `decide-before-it-is-in-place`); the random folders below |
+| FOLDER-004 | A checkpoint is put only into a folder that is empty, or that is exactly what it was when its work last left it. That is looked at twice: before anything is sent, and again when everything has been received. | `NothingReplaced` (controls `arrive-over-new-work`, `place-without-another-look`); `work_that_did_not_come_from_a_move_is_never_replaced`, `work_that_arrived_is_not_replaced_by_another_project`, `an_edit_at_the_destination_during_the_transfer_is_not_replaced` |
+| FOLDER-005 | One decision is saved for each move, by the `Mover`, before either folder is told. The first one saved stands. Then both are told at once, and neither waits for the other. | `OnlyOneWorks` (control `decide-twice`); `two_decisions_at_once_save_one`, `neither_end_waits_for_the_other_to_be_told` |
+| FOLDER-006 | "Moved" is decided only after everything is in place and was compared with the checkpoint. | `PutBackWhole`, `WorksOnTheLatest` (control `decide-before-it-is-in-place`); `an_edit_while_everything_is_put_in_place_stops_the_move`; the random folders below |
 | FOLDER-007 | An ended move stays ended in both folders. A request that comes late answers `MoveEnded` and changes nothing. A key is for one direction: asked the other way round, both folders refuse. | `NeverStuck` (controls `forget-an-ended-departure`, `forget-an-ended-arrival`); `a_request_that_comes_after_the_end_changes_nothing`, `a_key_is_not_used_for_the_way_back` |
-| FOLDER-008 | A move that is given up puts back what the destination had. Doing so only moves files back and reads what that machine wrote down itself, so nothing that arrived can prevent it. Whatever a move replaced, and whatever someone changed meanwhile, is kept until someone calls `let_go`. | `PutBackWhole` (control `give-up-without-putting-back`); `a_full_disk_at_any_step_leaves_what_was_there`, `what_someone_wrote_while_the_destination_was_held_is_kept`, `files_and_rules_that_cannot_be_read_do_not_wedge_the_folder`, `a_commit_made_in_what_arrived_is_kept_when_it_is_given_up` |
+| FOLDER-008 | A move that is given up puts back what the destination had. Doing so only moves files back and reads what that machine wrote down itself, so nothing that arrived can prevent it. Whatever a move replaced, and whatever someone changed meanwhile, is kept until someone calls `let_go`. A repository is prepared as a copy and swapped by renaming, see below. | `PutBackWhole` (control `give-up-without-putting-back`); `a_full_disk_at_any_step_leaves_what_was_there`, `what_someone_wrote_while_the_destination_was_held_is_kept`, `files_and_rules_that_cannot_be_read_do_not_wedge_the_folder`, `a_repository_that_cannot_be_used_does_not_touch_the_one_that_is_there`, `no_stash_is_lost_wherever_it_stops`, `edits_that_rules_would_leave_out_are_kept_too`, `a_commit_made_in_what_arrived_is_kept_when_it_is_given_up` |
 | FOLDER-009 | Bytes are named by their SHA-256 and checked before they are used. A file the destination has, and has not changed, is not sent. | `an_unchanged_file_is_never_sent_twice`, `a_transfer_goes_on_where_it_stopped`, `received_bytes_are_read_again_before_they_are_used`; damaged bytes in the random folders |
-| FOLDER-010 | Files with the usual names of secrets, hooks, and every setting but a short list of harmless ones stay on their machine, and the caller is told which. A checkpoint from another machine cannot bring a hook or such a setting, write outside the folder, or make this machine send a secret on the way back. | `secrets_hooks_and_sign_ins_stay_and_are_named`, `a_repository_from_elsewhere_cannot_bring_a_program`, `nothing_is_written_through_a_link_or_a_file`; the tests in `untrusted.rs` |
+| FOLDER-010 | Files with the usual names of secrets, hooks, and every setting but a short list of harmless ones stay on their machine, and the caller is told which. A checkpoint from another machine cannot bring a hook or such a setting, write outside the folder, or make this machine send a file with such a name on the way back. | `secrets_hooks_and_sign_ins_stay_and_are_named`, `a_repository_from_elsewhere_cannot_bring_a_program`, `nothing_is_written_through_a_link_or_a_file`; the tests in `untrusted.rs` |
 
 FOLDER-001 holds for programs that ask. Whatever starts an agent in a project has to take a `WorkPermit` first and keep it until the agent and what it started have ended.
 
@@ -97,17 +97,37 @@ Both were read from the clouds' own documentation on 2026-12-23. `limits().moves
 
 What stays is listed in `Carried::left_behind`. On the way back, this machine's own `.env`, build output and sign-ins are where they were, also when the folder they are in changed meanwhile. The SDK never follows a link to find them.
 
+What the other machine writes in `.gitignore` counts on the way back, as after a `git pull`: a file that was only ignored here, and has no usual name of a secret, can travel then.
+
+A remote whose address changed on the other machine loses its sign-in here. The old one is in what the move kept, until `let_go`.
+
 Secrets are known by name, such as `.env`, `*.pem`, `id_rsa` or `.ssh`: the list is `src/checkpoint/domain/secret_names.rs`. A token in a file with another name travels. A secret that is committed exactly as it is travels too, because the history holds it already. Its bytes are compared for that, so it stays when git was told to overlook its changes, or when it is committed encrypted. The staged content of a secret travels: git has stored it.
 
 Not carried: times, owners, access lists, extended attributes, and logs of where branches pointed. A file with several names becomes several files. Large files kept by Git LFS travel as files where they are checked out, not from its store.
 
 A history that was cut short (`git clone --depth`) arrives as short as it is. One that was fetched further on the other machine is that long here too, and shorter again if the move is given up.
 
-Refused before anything changes:
+## How a repository is replaced
+
+When the work comes back, the destination has an older version of the same repository. It is not changed. Its `.git` is copied beside it, with links to the same objects so that the copy is quick and small. The copy gets the new commits, branches, stashes and settings, and what is staged. Then the two change places by renaming, together with the files. Giving up only renames them back, so nothing that arrived can damage what was there, and hooks, sign-ins and logs of branches are in both. The old `.git` is kept until `let_go`. A submodule comes along with the `.git` that holds it.
+
+A linked worktree, or a repository that has some, cannot be copied like that: the other worktrees need the same `.git` all the time. It is changed where it is, but only in ways that take nothing away:
+
+- Its settings stay as they are.
+- New stashes are added on top. None is removed, also when the move is given up.
+- Branches change in one step, and never one that another worktree has checked out.
+- What each branch was is kept under `refs/workspace-sdk/kept`. Giving up puts the branches back. When someone changed one meanwhile, theirs stays, and what it was is kept until `let_go`.
+
+Checked by `other_worktrees_can_be_used_at_every_step`, `stashes_that_worktrees_share_are_only_added_to`, `a_branch_someone_changed_meanwhile_hides_no_commit`, `a_branch_checked_out_elsewhere_during_the_transfer_is_not_moved` and `a_submodule_goes_there_and_comes_back`.
+
+## What is refused
+
+Before any file changes:
 
 - names that are not UTF-8, or that the destination's disk cannot tell apart, and more than 250,000 entries;
 - files their owner cannot read, and folders their owner cannot open;
 - partial clones, and plain files that git would take for a repository without a `.git`, since its settings could run a program;
+- a submodule that names its repository by a full path in the folder, or that keeps it in the folder but not in the `.git` of the repository it belongs to;
 - a branch, stash or setting that changed on both machines in different ways, or a branch that another worktree has checked out there;
 - a file that arrives where the destination has another one of its own that never travels. Move that one away first.
 
@@ -129,6 +149,8 @@ Refused before anything changes:
 - Everything is built beside the old files first, so the destination needs room for the project twice. Too little room for the files is said before any is sent; too little for the history, once its size is known and before it is sent.
 - When a disk has no room left even for the hold's own small file, the destination stays held until there is some. The work goes on at the source meanwhile.
 - A folder that is a part of a larger repository moves as plain files.
+- When a computer loses power while git changes a shared repository, git can leave a lock file behind (`index.lock`). The move answers `Git` or `Busy` until someone removes it, as every git command does.
+- A file of a kind that never travels, such as a `.env` or build output, that someone makes in a destination during a transfer is kept with what was there before when it is in the way.
 - A linked worktree shares its branches and stashes with the others. What others changed is left alone when the moved work did not change it too. When it did, the move stops.
 - Both machines need git 2.31 or later.
 - The person's own settings stay in force. If one includes a file of the project (`include.path = ../.gitconfig`), what the other machine wrote in that file is in force too, as it would be after a `git pull`.
@@ -141,6 +163,6 @@ Refused before anything changes:
 
 ## Model coverage
 
-The model has two folders and one or two moves one after another, where the second starts at any point after the first was decided. Every request can be lost, repeated or take effect at any later moment. A program can work, stop or die at any time. An editor can save without asking, also in the destination, except while the files are being put in place: what happens then is only tested. The saved check has one move, at most two versions of the work, and 366 states. `tla/folder-move-wide.cfg` has two moves and three versions: 14,720 states, run by hand with TLC 1.7.4 because Nessa Docs takes at most 2,000. Eleven controls remove one rule each, and the checker finds the failure for every one.
+The model has two folders and one or two moves one after another, where the second starts at any point after the first was decided. Every request can be lost, repeated or take effect at any later moment. A program can work, stop or die at any time. An editor can save without asking, also in the destination, except while the files are being put in place: what happens then is only tested. So is another project that arrives at a folder whose work came from elsewhere. The saved check has one move, at most two versions of the work, and 366 states. `tla/folder-move-wide.cfg` has two moves and three versions: 14,720 states, run by hand with TLC 1.7.4 because Nessa Docs takes at most 2,000. Eleven controls remove one rule each, and the checker finds the failure for every one.
 
 The model does not know files. `random_folders_arrive_whole_or_not_at_all` does: random folders with repositories, merges under way, links, odd names and read-only folders are moved up to three times, while requests and answers are lost, bytes damaged and disk steps fail. Any other error fails the test. What arrived is compared by listing files and asking git, not by the code under test. `MOVE_SEEDS=0..1000` runs a thousand of them.

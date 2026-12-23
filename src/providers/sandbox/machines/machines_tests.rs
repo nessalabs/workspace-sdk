@@ -20,7 +20,7 @@ impl IMachineEvents for Events {
     }
 }
 impl Events {
-    fn text(&self) -> String {
+    pub(in crate::providers::sandbox::machines) fn text(&self) -> String {
         format!("{:?}", self.0.lock().unwrap())
     }
 }
@@ -912,7 +912,7 @@ async fn a_stop_is_recorded_before_it_is_asked_and_once_it_is_answered() {
     // The fixture answers no stop route, so Boat refuses it.
     assert_eq!(
         server.machines.stop(VM, StopCause::Idle).await,
-        Err(MachineFailure::Provider)
+        Err(MachineFailure::Unauthorized)
     );
     assert_eq!(
         *server.events.0.lock().unwrap(),
@@ -924,7 +924,7 @@ async fn a_stop_is_recorded_before_it_is_asked_and_once_it_is_answered() {
             MachineEvent::StopAnswered {
                 vm: VM.into(),
                 cause: StopCause::Idle,
-                failure: Some("provider")
+                failure: Some("unauthorized")
             },
         ]
     );
@@ -1058,7 +1058,7 @@ async fn a_failing_event_sink_never_changes_an_outcome() {
     );
     assert_eq!(
         machines.stop(VM, StopCause::Closed).await,
-        Err(MachineFailure::Provider)
+        Err(MachineFailure::Unauthorized)
     );
 }
 
@@ -1185,7 +1185,7 @@ async fn a_saved_creation_can_still_be_rolled_back_after_a_restart() {
     .unwrap();
     assert_eq!(
         server.machines.roll_back(&saved).await,
-        Err(MachineFailure::Provider)
+        Err(MachineFailure::Unauthorized)
     );
     let replayed = Created::restore(
         VM.into(),

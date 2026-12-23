@@ -22,7 +22,7 @@ mod standing;
 
 pub use admission::{Made, Proven, RefusalCause, Refused, MAX_PROVEN};
 pub use error::{Applied, MachineError};
-pub use key::{MachineKey, MachineRef, MoveKey, SnapshotKey, KEY_LABEL};
+pub use key::{MachineKey, MachineRef, MoveKey, SnapshotKey, KEY_LABEL, TEMPLATE_LABEL};
 pub use lifetime::{Backstop, Lifetime};
 pub use limits::{Idempotency, Limits, Need, NetworkControl, SizeOffer, SnapshotLimits};
 pub use request::{

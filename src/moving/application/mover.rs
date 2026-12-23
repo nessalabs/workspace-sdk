@@ -50,11 +50,7 @@ impl Mover {
     /// # Errors
     /// Any error of [`IFolder`]. Before the decision is saved, folders that were
     /// reached stay held: [`Self::give_up`] opens them again, and nothing is
-    /// lost. Asking again goes on after [`MoveError::Lost`],
-    /// [`MoveError::Busy`], [`MoveError::Damaged`] and what the machine can get
-    /// over, such as a full disk. [`MoveError::Changed`],
-    /// [`MoveError::HasWork`] and [`MoveError::Disturbed`] stay until the move
-    /// is given up.
+    /// lost. [`MoveError`] says after which errors asking again helps.
     ///
     /// [`MoveError::Decided`] when the move was given up; both folders were
     /// told. After the decision only the telling is left, and asking again

@@ -18,6 +18,7 @@ This map links every public feature area to its source owner and states the veri
 | Local, SSH, container, Boat; deployment and ports     | providers and IBackend                                     | [Provider contracts](providers.md), [workspace](workspace.md); external transports unmodeled |
 | Machines on any cloud: get, find, stop, remove, move  | ports/i_machines and i_machine_cloud; providers/cloud_machines | [Machine key model](machine-key.md), [move model](machine-move.md)               |
 | Move a project's folder between machines, and back    | moving; supervisor/cli `--serve-folder`                    | [Folder move model](folder-move.md)                                                          |
+| Clouds for machines: Boat, Agent37, Fly, EC2          | providers/sandbox/machines, agent37, fly, ec2; providers/waking | [Wake model](machine-wake.md); each cloud's own service unmodeled                |
 | Start, reconnect, inspect, wait, cancellation         | application/workspace and run; supervisor/workload         | [Execution](execution.md); source-documented, no new process model                           |
 | PTY input, resize, output cursors and gaps            | supervisor/terminal and terminal_control                   | [Execution](execution.md); pinned pty-runtime is an external implementation                  |
 | Directory paging, observer, versioned reads, create   | application/directory_observer; supervisor/file_browser    | [Files](files.md), [baseline model](directory-baseline.md)                                   |

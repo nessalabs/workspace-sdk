@@ -400,8 +400,9 @@ async fn other_worktrees_can_be_used_at_every_step() {
     let from = Hooked::new(&lab.b).before("unchanged", || Err(MoveError::Lost));
     let answer = lab.mover.carry(&key("two"), &from, &to).await;
     answer.unwrap_err();
-    let answer = lab.mover.give_up(&key("two"), Some(&from), Some(&to));
-    answer.await.unwrap();
+    let two = key("two");
+    let told = lab.mover.give_up(&two, Some(&from), Some(&to)).await;
+    told.unwrap();
     assert_eq!(read(&lab.a, "x"), "1");
     assert!(open(&lab.a).kept().await.unwrap().is_empty());
     let from = open(&lab.b);

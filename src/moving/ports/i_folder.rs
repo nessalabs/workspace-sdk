@@ -52,7 +52,7 @@ pub trait IFolder: Send + Sync {
     ///
     /// # Errors
     /// [`MoveError::InvalidInput`] for a blob the checkpoint does not name;
-    /// [`MoveError::Changed`] when the file is shorter now.
+    /// [`MoveError::Changed`] when the file is shorter now, or gone.
     async fn read(&self, moving: &MoveKey, pieces: &[Piece]) -> Result<Vec<u8>, MoveError>;
 
     /// Pack the objects of each repository that are missing where `has` is
@@ -122,7 +122,10 @@ pub trait IFolder: Send + Sync {
     /// # Errors
     /// [`MoveError::HasWork`] and [`MoveError::Disturbed`] when someone changed
     /// the folder meanwhile: [`Self::vacate`] puts back what was there and keeps
-    /// the change. After any other error, ask again to go on, or give up too.
+    /// the change. [`MoveError::Refused`] when a branch or a file of this
+    /// machine's own came in the way meanwhile. [`MoveError::Damaged`] when
+    /// received bytes did not survive on the disk: they are needed again.
+    /// [`MoveError`] says after which errors asking again helps.
     async fn arrive(&self, moving: &MoveKey, packed: &Packed) -> Result<(), MoveError>;
 
     /// End `moving` here for good, and let programs work: in the source of a
@@ -139,8 +142,8 @@ pub trait IFolder: Send + Sync {
     /// destination gets back what it had. The decision is saved first.
     ///
     /// # Errors
-    /// [`MoveError::InvalidInput`] for a source that nothing left. After any
-    /// error it is still held.
+    /// [`MoveError::InvalidInput`] for a source that nothing left. After an
+    /// error it may still be held: ask again.
     async fn vacate(&self, moving: &MoveKey, end: End) -> Result<(), MoveError>;
 
     /// The moves whose replaced files are still kept here.

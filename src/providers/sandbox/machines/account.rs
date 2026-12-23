@@ -14,8 +14,9 @@ use sandbox_client::{
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-/// The only billing scope the admission checks accept: a VM in any other
-/// scope has a team and shared access, so its receipt is always refused.
+/// The billing scope of a person's own VMs, and the only one the admission
+/// checks accept: a VM in any other scope has a team and shared access, so its
+/// receipt is always refused.
 const PERSONAL: &str = "personal";
 
 /// VMs read per page, and the most pages: 20,000 VMs.
@@ -103,6 +104,12 @@ impl Created {
 /// the account, never to code that only attached a workspace; applications
 /// should stop and delete through [`crate::Machines`] or
 /// [`crate::OwnedWorkspace`].
+///
+/// Every call, but [`Self::create`] once it asked for the VM, answers
+/// [`MachineFailure::Unauthorized`] when Boat refuses the credential and
+/// [`MachineFailure::Funds`] when the account's plan, limits or balance do not
+/// allow it. [`MachineFailure::Provider`] is every other failure of Boat, and
+/// a VM that was to stop or to go may still run after any of the three.
 #[derive(Clone)]
 pub struct BoatMachines {
     boat: Arc<Boat>,
@@ -120,18 +127,33 @@ impl Boat {
         let _ =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.events.record(event)));
     }
-    /// A request to Boat's `path` with the account's credential, in the
-    /// personal scope.
+    /// A request to Boat's `path` with the account's credential, in its
+    /// scope.
     pub(super) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let config = self.api.config();
-        self.http
+        let request = self
+            .http
             .request(
                 method,
                 format!("{}/{path}", config.base_path.trim_end_matches('/')),
             )
-            .bearer_auth(&config.access_token)
-            .header("X-Boat-Org", PERSONAL)
+            .bearer_auth(&config.access_token);
+        match &config.org {
+            Some(org) => request.header("X-Boat-Org", org),
+            None => request,
+        }
     }
+}
+
+/// A client for raw receipts, with `api`'s timeouts.
+fn raw_client(api: &Api) -> Result<reqwest::Client, MachineFailure> {
+    let config = api.config();
+    reqwest::Client::builder()
+        .connect_timeout(config.connect_timeout)
+        .timeout(config.request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| MachineFailure::Provider)
 }
 
 impl BoatMachines {
@@ -147,12 +169,12 @@ impl BoatMachines {
     /// [`BoatMachines::stop`]; creation and readiness are also bounded by
     /// the [`Budget`].
     pub fn new(api: Api, http: reqwest::Client, events: Arc<dyn IMachineEvents>) -> Self {
+        Self::scoped(api.with_org(Some(PERSONAL.into())), http, events)
+    }
+    /// The VMs of the scope `api` names.
+    fn scoped(api: Api, http: reqwest::Client, events: Arc<dyn IMachineEvents>) -> Self {
         Self {
-            boat: Arc::new(Boat {
-                api: api.with_org(Some(PERSONAL.into())),
-                http,
-                events,
-            }),
+            boat: Arc::new(Boat { api, http, events }),
             budget: Budget::default(),
         }
     }
@@ -165,14 +187,18 @@ impl BoatMachines {
     /// # Errors
     /// [`MachineFailure::Provider`] when the client cannot be built.
     pub fn for_account(api: Api, events: Arc<dyn IMachineEvents>) -> Result<Self, MachineFailure> {
-        let config = api.config();
-        let http = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| MachineFailure::Provider)?;
+        let http = raw_client(&api)?;
         Ok(Self::new(api, http, events))
+    }
+    /// The VMs of an organization, which `api` names or its key belongs to.
+    /// Only [`super::BoatCloud::for_team`] uses them: every check of the
+    /// public operations here is for a person's own VMs.
+    pub(super) fn for_team(
+        api: Api,
+        events: Arc<dyn IMachineEvents>,
+    ) -> Result<Self, MachineFailure> {
+        let http = raw_client(&api)?;
+        Ok(Self::scoped(api, http, events))
     }
     /// The same account with another budget for each creation and each
     /// readiness.
@@ -181,9 +207,12 @@ impl BoatMachines {
         self
     }
 
-    /// The account's client, in its personal scope.
+    /// The account's client, in its scope.
     pub(in crate::providers::sandbox) fn api(&self) -> &Api {
         &self.boat.api
+    }
+    pub(super) fn boat(&self) -> &Boat {
+        &self.boat
     }
 
     fn deadline(&self) -> Result<Instant, MachineFailure> {
@@ -207,19 +236,19 @@ impl BoatMachines {
     /// other posture; [`MachineFailure::Provider`] when Boat fails.
     pub async fn prepare(&self, spec: &MachineSpec) -> Result<(), MachineFailure> {
         let api = &self.boat.api;
-        api.me().await.map_err(|_| MachineFailure::Provider)?;
+        api.me().await.map_err(|error| MachineFailure::of(&error))?;
         if !spec.image().starts_with("bsh_") {
             api.get_named_snapshot(spec.image())
                 .await
                 .map_err(|error| match error {
                     sandbox_client::Error::Api { status: 404, .. } => MachineFailure::Missing,
-                    _ => MachineFailure::Provider,
+                    error => MachineFailure::of(&error),
                 })?;
         }
         let mut environments = api
             .environments()
             .await
-            .map_err(|_| MachineFailure::Provider)?;
+            .map_err(|error| MachineFailure::of(&error))?;
         if !environments
             .environments
             .iter()
@@ -230,7 +259,7 @@ impl BoatMachines {
                     name: spec.environment().into(),
                 })
                 .await
-                .map_err(|_| MachineFailure::Provider)?;
+                .map_err(|error| MachineFailure::of(&error))?;
             let created = environments
                 .environments
                 .iter()
@@ -253,7 +282,7 @@ impl BoatMachines {
                 },
             )
             .await
-            .map_err(|_| MachineFailure::Provider)?;
+            .map_err(|error| MachineFailure::of(&error))?;
         }
         admission::environment(&self.boat, spec).await?;
         Ok(())
@@ -274,7 +303,8 @@ impl BoatMachines {
     /// ASCII bytes; [`MachineFailure::ProvisioningUncertain`] for any answer
     /// that does not name a VM, a refusal included, since an earlier attempt
     /// with the same key may have made one, or when the budget ran out after
-    /// the request; the environment's own failures before any request.
+    /// the request; and what reading the environment first can answer, such
+    /// as [`MachineFailure::Unauthorized`] when Boat refuses the credential.
     pub async fn create(&self, spec: &MachineSpec, key: &str) -> Result<Created, MachineFailure> {
         if key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(MachineFailure::InvalidInput);
@@ -342,7 +372,7 @@ impl BoatMachines {
                     .api
                     .get(vm)
                     .await
-                    .map_err(|_| MachineFailure::Provider)?;
+                    .map_err(|error| MachineFailure::of(&error))?;
                 if matches!(
                     found.sandbox.state,
                     SandboxState::Archived | SandboxState::Archiving
@@ -382,7 +412,7 @@ impl BoatMachines {
                     }),
                 )
                 .await
-                .map_err(|_| MachineFailure::Provider)?;
+                .map_err(|error| MachineFailure::of(&error))?;
         }
         // The client reads a zero wait as no deadline at all, so a spent
         // budget ends here instead.
@@ -395,7 +425,7 @@ impl BoatMachines {
         }
         wait_until_ready_with(&boat.api, vm, WaitOptions::from_millis(left, 1000))
             .await
-            .map_err(|_| MachineFailure::Provider)?;
+            .map_err(|error| MachineFailure::of(&error))?;
         // A resumed VM takes the spec's lifetime; one already running keeps
         // the lifetime it was made or last resumed with.
         let maximum_ttl = if resumed { spec.lifetime() } else { None };
@@ -414,7 +444,7 @@ impl BoatMachines {
     ///
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm`;
-    /// [`MachineFailure::Provider`] for any other failed read.
+    /// [`MachineFailure::Provider`] for a failed read.
     pub async fn rest(&self, vm: &str) -> Result<Rest, MachineFailure> {
         if !admission::vm_id(vm) {
             return Err(MachineFailure::InvalidInput);
@@ -422,7 +452,7 @@ impl BoatMachines {
         let found = match self.boat.api.get(vm).await {
             Ok(found) => found,
             Err(sandbox_client::Error::Api { status: 404, .. }) => return Ok(Rest::Gone),
-            Err(_) => return Err(MachineFailure::Provider),
+            Err(error) => return Err(MachineFailure::of(&error)),
         };
         Ok(match found.sandbox.state {
             SandboxState::Archived => Rest::Resting,
@@ -446,7 +476,7 @@ impl BoatMachines {
     ///
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm`, with nothing
-    /// asked or recorded; [`MachineFailure::Provider`] when Boat refused or
+    /// asked or recorded; [`MachineFailure::Provider`] when Boat failed or
     /// did not answer: the VM may still run until its lifetime ends.
     pub async fn stop(&self, vm: &str, cause: StopCause) -> Result<(), MachineFailure> {
         if !admission::vm_id(vm) {
@@ -462,7 +492,7 @@ impl BoatMachines {
             .stop(vm, None)
             .await
             .map(|_| ())
-            .map_err(|_| MachineFailure::Provider);
+            .map_err(|error| MachineFailure::of(&error));
         self.boat.record(MachineEvent::StopAnswered {
             vm: vm.into(),
             cause,
@@ -486,7 +516,7 @@ impl BoatMachines {
     ///
     /// # Errors
     /// [`MachineFailure::InvalidInput`] for a malformed `vm` or port 0, with
-    /// nothing asked; [`MachineFailure::Provider`] when Boat refused, did not
+    /// nothing asked; [`MachineFailure::Provider`] when Boat failed, did not
     /// answer, or answered anything but a public `https://` address with no
     /// query, such as a protected one carrying `_token`. Either way the VM
     /// has no public address from this call, and a caller with another
@@ -508,7 +538,7 @@ impl BoatMachines {
                 },
             )
             .await
-            .map_err(|_| MachineFailure::Provider)?;
+            .map_err(|error| MachineFailure::of(&error))?;
         if !answer.ok
             || answer.success == Some(false)
             || answer.is_protected == Some(true)
@@ -535,7 +565,7 @@ impl BoatMachines {
     /// [`MachineFailure::InvalidInput`], with nothing asked, unless
     /// `created` is [`Disposition::RollbackNewVm`]: a VM Boat replayed may
     /// be in use elsewhere. Otherwise always
-    /// [`MachineFailure::CleanupUncertain`], or `Provider` when Boat refused.
+    /// [`MachineFailure::CleanupUncertain`], or why Boat refused.
     pub async fn roll_back(&self, created: &Created) -> Result<(), MachineFailure> {
         if created.disposition != Disposition::RollbackNewVm {
             return Err(MachineFailure::InvalidInput);
@@ -545,7 +575,7 @@ impl BoatMachines {
             vm: created.vm.clone(),
             confirmed: false,
         });
-        removed.map_err(|_| MachineFailure::Provider)?;
+        removed.map_err(|error| MachineFailure::of(&error))?;
         Err(MachineFailure::CleanupUncertain)
     }
 }
@@ -572,7 +602,8 @@ impl BoatMachines {
             Ok(found) if found.sandbox.id == vm => Ok(Some(found.sandbox)),
             Err(sandbox_client::Error::Api { status: 404, .. }) => Ok(None),
             Err(sandbox_client::Error::InvalidSandboxId(_)) => Err(MachineFailure::InvalidInput),
-            Ok(_) | Err(_) => Err(MachineFailure::Provider),
+            Ok(_) => Err(MachineFailure::Provider),
+            Err(error) => Err(MachineFailure::of(&error)),
         }
     }
     /// Every VM of the account, or only those carrying `label`, given as
@@ -591,7 +622,7 @@ impl BoatMachines {
                 .api
                 .sandboxes(Some(&query))
                 .await
-                .map_err(|_| MachineFailure::Provider)?;
+                .map_err(|error| MachineFailure::of(&error))?;
             let read = page.sandboxes.len();
             all.extend(page.sandboxes);
             query.cursor = match page.page_info {
@@ -618,7 +649,7 @@ impl BoatMachines {
         let deleted = match self.boat.api.delete_sandbox(vm).await {
             Ok(_) => Ok(false),
             Err(sandbox_client::Error::Api { status: 404, .. }) => Ok(true),
-            Err(_) => Err(MachineFailure::Provider),
+            Err(error) => Err(MachineFailure::of(&error)),
         };
         self.boat.record(MachineEvent::DeletionAnswered {
             vm: vm.into(),

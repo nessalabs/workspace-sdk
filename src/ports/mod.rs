@@ -1,5 +1,7 @@
 //! Ports implemented by infrastructure and injected into application services.
 mod backend_capabilities;
+mod i_access_key;
+mod i_aws_credentials;
 mod i_backend;
 mod i_connection;
 mod i_machine_cloud;
@@ -19,6 +21,8 @@ pub use backend_capabilities::{
 };
 #[cfg(feature = "portability")]
 pub use backend_capabilities::{FileBrowsing, TreeTransfers};
+pub use i_access_key::{AccessKey, IAccessKey};
+pub use i_aws_credentials::{AwsCredentials, IAwsCredentials};
 pub(crate) use i_backend::require;
 pub use i_backend::IBackend;
 pub use i_connection::{

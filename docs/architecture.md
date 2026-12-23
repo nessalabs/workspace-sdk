@@ -15,6 +15,8 @@ preparation and `Machines`. Optional features add the rest:
 | `container` | no | The Docker/Podman-compatible `ContainerProvider`. |
 | `space` | no | The SPACE attachment provider (`SpaceProvider`). |
 | `agent37` | no | Agent37 Cloud (`Agent37Machines`, `Agent37Cloud`, `Agent37Provider`). |
+| `fly` | no | Fly Machines (`FlyCloud`). |
+| `ec2` | no | Amazon EC2 instances (`Ec2Cloud`). |
 | `testing` | no | For tests only: `MemoryStateRepository`, and `testing` with `StandInCloud`, `MemoryRetiredKeys` and the `machines_contract!` tests. |
 
 Two things do not depend on features. The state file: the synchronization
@@ -49,7 +51,7 @@ The [domain model guide](domain-model.md) explains which objects carry identity,
 
 Application services depend on interfaces and domain values. Concrete providers implement the interfaces. `IBackend` holds only what every backend does; each optional operation group is a capability trait it hands out through an accessor returning `Option`, and the `Capabilities` flags are derived from those accessors, so a flag cannot disagree with what the backend does. A plain `Workspace` keeps its backend private, so only `OwnedWorkspace` reaches `Lifecycle` and `Deletion`, and providers never offer them for an attached target. Provider-specific options and reconnect locators are encoded from named structs only at the adapter registry boundary. Known supervisor operations and workflow records remain typed structs/enums throughout the implementation; JSON is their transport or persistence encoding.
 
-`IMachines` is separate from workspaces. An application asks it for a machine and may then attach a workspace to it, or connect to it directly. Two ports keep the rules in one place: a cloud adapter implements `IMachineCloud`, which reports and changes one machine by its id, and `CloudMachines` turns any of them into `IMachines`, which works by the caller's key. An adapter therefore cannot get a key rule wrong, and `limits()` is the one place that says what a cloud can do.
+`IMachines` is separate from workspaces. An application asks it for a machine and may then attach a workspace to it, or connect to it directly. Two ports keep the rules in one place: a cloud adapter implements `IMachineCloud`, which reports and changes one machine by its id, and `CloudMachines` turns any of them into `IMachines`, which works by the caller's key. An adapter therefore cannot get a key rule wrong, and `limits()` is the one place that says what a cloud can do. For an organization's Boat, Fly and EC2, an application that rotates its credentials implements `IAccessKey` or `IAwsCredentials`, which the adapters ask each time they go to the cloud. [Clouds for machines](machine-clouds.md) says how each one is set up and what it cannot do.
 
 ```mermaid
 flowchart LR
@@ -57,8 +59,10 @@ flowchart LR
     Port --> Rules[CloudMachines: key rules]
     Rules --> Retired[IRetiredKeys: the application's store]
     Rules --> Cloud[IMachineCloud]
-    Cloud --> Boat[BoatCloud]
+    Cloud --> Boat[BoatCloud: a person's or an organization's]
     Cloud --> Agent37[Agent37Cloud]
+    Cloud --> Fly[FlyCloud]
+    Cloud --> EC2[Ec2Cloud]
     Cloud --> StandIn[StandInCloud, tests only]
 ```
 

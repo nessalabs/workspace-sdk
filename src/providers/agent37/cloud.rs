@@ -23,9 +23,9 @@ use super::{
 };
 use crate::{
     domain::machines::{
-        Backstop, Idempotency, Labels, Lifetime, Limits, MachineError, MachineKey, MachineRequest,
+        Backstop, Idempotency, Lifetime, Limits, MachineError, MachineKey, MachineRequest,
         MachineSize, MachineState, Made, Need, Proven, RefusalCause, Refused, SizeOffer,
-        StopReason, KEY_LABEL,
+        StopReason,
     },
     ports::{IConnection, IMachineCloud, Seen, SocketForward, Submitted},
 };
@@ -226,15 +226,7 @@ fn seen(instance: Instance) -> Option<Seen> {
         | Status::Waking
         | Status::Unknown => MachineState::Starting,
     };
-    Some(Seen {
-        key: instance
-            .tag(KEY_LABEL)
-            .and_then(|key| MachineKey::new(key).ok()),
-        labels: Labels::reported(instance.labels()),
-        state,
-        hold: None,
-        id: instance.id,
-    })
+    Some(Seen::labelled(&instance.id, state, instance.labels()))
 }
 
 /// A creation's answer.
