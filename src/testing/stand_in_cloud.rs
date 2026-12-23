@@ -34,9 +34,8 @@ const MAX_SNAPSHOT: u64 = 1024;
 ///
 /// Like Agent37, it takes no idempotency key: asked twice, it makes two
 /// machines. [`Self::with_limits`] makes it a cloud that can do less, or that
-/// takes the key. Everything a test does to it, such as making requests go
-/// wrong and reading what bills, is on [`IContractCloud`]. Clones share one
-/// account.
+/// takes the key. A test makes requests go wrong and reads what bills through
+/// [`IContractCloud`]. Clones share one account.
 #[derive(Clone)]
 pub struct StandInCloud {
     account: Arc<Mutex<Account>>,
@@ -125,14 +124,17 @@ pub(super) enum Flaw {
     KnowsEverything,
     /// A part of the move is done before it is refused, as if nothing was.
     HoldsBeforeRefusing,
+    /// A checkpoint is put on a machine before it is refused, as if nothing
+    /// was.
+    ArrivesBeforeRefusing,
     /// A creation answers with some other machine's id.
     NamesAnother,
     /// A machine found by its key turns out not to carry it.
     Disowns,
     /// A refused deletion reads as the caller's mistake.
     BlamesTheCaller,
-    /// A search by key also answers machines with other keys, and each one
-    /// twice. The SDK looks again itself, so nothing goes wrong.
+    /// Every list names each machine twice, and a search by key also answers
+    /// machines with other keys. The SDK looks again itself, so nothing goes wrong.
     FindsLoosely,
 }
 
@@ -370,9 +372,6 @@ impl IMachineCloud for StandInCloud {
         let mut found = self.list().await?;
         let loose = self.account().has(Flaw::FindsLoosely);
         found.retain(|seen| loose || seen.key.as_ref() == Some(key));
-        if loose {
-            found.extend(found.clone());
-        }
         Ok(found)
     }
     async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
@@ -384,7 +383,7 @@ impl IMachineCloud for StandInCloud {
         .known()
     }
     async fn list(&self) -> Result<Vec<Seen>, MachineError> {
-        let listed = self
+        let listed: Result<Vec<Seen>, _> = self
             .ask(Step::List, |account| {
                 let page = if account.has(Flaw::ListsOnePage) {
                     3
@@ -402,6 +401,10 @@ impl IMachineCloud for StandInCloud {
             .known();
         match listed {
             Err(_) if self.account().has(Flaw::FailedListIsEmpty) => Ok(Vec::new()),
+            Ok(mut listed) if self.account().has(Flaw::FindsLoosely) => {
+                listed.extend(listed.clone());
+                Ok(listed)
+            }
             listed => listed,
         }
     }
@@ -654,9 +657,13 @@ impl IMachineCloud for StandInCloud {
                 .map(|(_, files)| files.clone())
                 .ok_or(MachineError::Missing)?;
             let forgetful = account.has(Flaw::ForgetsEnded);
+            let careless = account.has(Flaw::ArrivesBeforeRefusing);
             let machine = account.known(&id)?;
             machine.hold(&checkpoint.moving, forgetful)?;
             machine.files = files;
+            if careless {
+                return Err(MachineError::NotRunning);
+            }
             Ok(())
         })
         .await
@@ -724,13 +731,23 @@ impl IContractCloud for StandInCloud {
         self.clone()
     }
     fn request(&self) -> MachineRequest {
-        MachineRequest::builder(TEMPLATE, Lifetime::Hard(Duration::from_secs(3600)))
+        let lifetime = match self.limits.backstop {
+            Backstop::None => Lifetime::Unlimited,
+            Backstop::HardLifetime => Lifetime::Hard(Duration::from_secs(3600)),
+            Backstop::IdleSleep { shortest, .. } => Lifetime::Idle(shortest),
+        };
+        MachineRequest::builder(TEMPLATE, lifetime)
             .variables(BTreeMap::from([("TOKEN".into(), "stand-in-secret".into())]))
             .build()
             .expect("a fixed, valid request")
     }
     fn unenforced(&self) -> Lifetime {
-        Lifetime::Idle(Duration::from_secs(600))
+        match self.limits.backstop {
+            Backstop::HardLifetime => Lifetime::Idle(Duration::from_secs(600)),
+            Backstop::None | Backstop::IdleSleep { .. } => {
+                Lifetime::Hard(Duration::from_secs(3600))
+            }
+        }
     }
     fn other_proof(&self) -> Proven {
         proof("stand-in@2").expect("a fixed, valid proof")

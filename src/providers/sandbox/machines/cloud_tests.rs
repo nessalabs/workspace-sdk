@@ -65,7 +65,8 @@ async fn a_found_vm_gets_the_checks_a_new_one_does() {
         ),
         ("state", "error", Ok(RefusalCause::Failed)),
         ("environment", "another", Ok(RefusalCause::WrongImage)),
-        ("access", "shared", Ok(RefusalCause::Unproven)),
+        // It could not be judged, so it is not refused either.
+        ("access", "shared", Err(MachineError::Provider)),
     ] {
         let boat = FakeBoat::start().await;
         let id = boat.plant(Some(&key()));
@@ -78,6 +79,36 @@ async fn a_found_vm_gets_the_checks_a_new_one_does() {
         assert_eq!(judged, expected, "{field} {value}");
         assert_eq!(boat.billed().len(), 1);
     }
+}
+
+/// Boat ends a pending wipe only when the VM restarts.
+#[tokio::test]
+async fn a_vm_with_a_wipe_pending_passes_once_it_was_stopped() {
+    let boat = FakeBoat::start().await;
+    let (machines, request) = (application(&boat), boat.request());
+    let id = boat.plant(Some(&key()));
+    boat.set(&id, "wipePendingUntilRestart", true.into());
+    let running = machines.create(&request, &key()).await.unwrap();
+    assert_eq!(running.refusal().unwrap().cause, RefusalCause::Pending);
+    let reason = StopReason::NotAdmitted;
+    machines.stop(running.machine(), reason).await.unwrap();
+    let made = machines.create(&request, &key()).await.unwrap();
+    assert_eq!(made.refusal(), None);
+    machines
+        .ready(&request, made.machine(), made.proven())
+        .await
+        .unwrap();
+
+    // The restart makes the checks the wipe came before.
+    boat.set(&id, "state", "archived".into());
+    boat.set(&id, "wipePendingUntilRestart", true.into());
+    boat.set(&id, "environment", "another".into());
+    let made = machines.create(&request, &key()).await.unwrap();
+    let ready = machines.ready(&request, made.machine(), made.proven());
+    let Err(MachineError::AdmissionRejected(refused)) = ready.await else {
+        panic!("it was made ready");
+    };
+    assert_eq!(refused.cause, RefusalCause::WrongImage);
 }
 
 #[tokio::test]

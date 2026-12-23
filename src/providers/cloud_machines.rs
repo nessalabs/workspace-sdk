@@ -17,7 +17,7 @@
 //! adapter's to refuse, in the request that would do it.
 //!
 //! The states and the model are in `docs/state/machine-key.md`.
-use super::{find_or_create, CreationFailure};
+use super::{creation, find_or_create, CreationFailure};
 use crate::{
     domain::machines::{
         Applied, Idempotency, Inventory, Labels, Limits, MachineCheckpoint, MachineError,
@@ -108,9 +108,7 @@ impl CloudMachines {
         spent: MachineError,
         work: impl Future<Output = Result<T, MachineError>> + Send,
     ) -> Result<T, MachineError> {
-        tokio::time::timeout(self.budget, work)
-            .await
-            .unwrap_or(Err(spent))
+        within(self.budget, spent, work).await
     }
     async fn is_retired(&self, key: &MachineKey) -> Result<bool, MachineError> {
         Ok(self
@@ -125,12 +123,11 @@ impl CloudMachines {
             false => Ok(()),
         }
     }
-    /// Every machine carrying `key`, once: an adapter's search is not trusted
-    /// to have compared it exactly, and a list read in pages can repeat one.
+    /// Every machine carrying `key`: an adapter's search is not trusted to
+    /// have compared it exactly.
     async fn keyed(&self, key: &MachineKey) -> Result<Vec<Seen>, MachineError> {
-        let mut found = self.cloud.find(key).await?;
-        let mut ids = BTreeSet::new();
-        found.retain(|seen| seen.key.as_ref() == Some(key) && ids.insert(seen.id.clone()));
+        let mut found = once(self.cloud.find(key).await?);
+        found.retain(|seen| seen.key.as_ref() == Some(key));
         Ok(found)
     }
     /// The machine with `machine`'s id, whatever key it carries. An id that is
@@ -174,6 +171,24 @@ impl CloudMachines {
             _ => Err(MachineError::Missing),
         }
     }
+}
+
+/// `work`, or `spent` when it takes longer than `budget`.
+async fn within<T>(
+    budget: Duration,
+    spent: MachineError,
+    work: impl Future<Output = Result<T, MachineError>> + Send,
+) -> Result<T, MachineError> {
+    tokio::time::timeout(budget, work)
+        .await
+        .unwrap_or(Err(spent))
+}
+
+/// `found` with each machine once: a list read in pages can repeat one.
+fn once(mut found: Vec<Seen>) -> Vec<Seen> {
+    let mut ids = BTreeSet::new();
+    found.retain(|seen| ids.insert(seen.id.clone()));
+    found
 }
 
 /// An error unless `offered`.
@@ -299,8 +314,12 @@ impl CloudMachines {
     /// deleted, or name one that is not the caller's.
     async fn answered(&self, made: Made, key: &MachineKey) -> Result<Made, MachineError> {
         match self.hinted(made.machine()).await {
-            Ok(Some(seen)) if seen.key.as_ref() == Some(key) => Ok(made),
-            // Deleted, not listed yet, someone else's, or no answer: the
+            Ok(Some(seen))
+                if seen.key.as_ref() == Some(key) && seen.state != MachineState::Removing =>
+            {
+                Ok(made)
+            }
+            // Deleted, being deleted, not listed yet, someone else's, or no answer: the
             // caller has a machine to look for either way.
             _ => Err(MachineError::ProvisioningUncertain),
         }
@@ -412,12 +431,11 @@ impl IMachines for CloudMachines {
     }
     async fn remove(&self, machine: &MachineRef) -> Result<Removal, MachineError> {
         let began = Instant::now();
-        let retired = tokio::time::timeout(self.budget, self.retired.retire(machine.key()));
-        retired.await.unwrap_or(Err(MachineError::Records))?;
+        self.within(MachineError::Records, self.retired.retire(machine.key()))
+            .await?;
         let left = self.budget.saturating_sub(began.elapsed());
-        let swept = tokio::time::timeout(left, self.sweep(machine));
-        let swept = swept.await.unwrap_or(Err(MachineError::Timeout));
-        swept.map_err(|failure| match failure.applied() {
+        let swept = within(left, MachineError::Timeout, self.sweep(machine));
+        swept.await.map_err(|failure| match failure.applied() {
             // The key was retired, whatever the cloud then said.
             Applied::No => MachineError::Provider,
             Applied::Unknown => failure,
@@ -427,7 +445,7 @@ impl IMachines for CloudMachines {
         self.within(MachineError::Timeout, async {
             let mut inventory = Inventory::default();
             let mut keyed = Vec::new();
-            for seen in self.cloud.list().await? {
+            for seen in once(self.cloud.list().await?) {
                 if !seen.labels.contain(labels) {
                     continue;
                 }
@@ -487,8 +505,8 @@ impl IMachines for CloudMachines {
             // Asked again after the machine stopped, one already taken is
             // still the answer.
             if limits.needs_running && seen.state != MachineState::Running {
-                let mut taken = site.find(key.as_str()).await?;
-                return taken.pop().ok_or(MachineError::NotRunning);
+                let taken = creation::one(site.find(key.as_str()).await?).map_err(failed)?;
+                return taken.ok_or(MachineError::NotRunning);
             }
             let (snapshot, _) = find_or_create(&site, key.as_str()).await.map_err(failed)?;
             Ok(snapshot)

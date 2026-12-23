@@ -95,7 +95,8 @@ Spec == Init /\ [][Next]_vars
 
 NeverBoth == ~(source = "Running" /\ destination = "Running")
 NothingLeftBehind == destination = "Running" => current
-SomewhereToGo == source = "Removed" => (arrived /\ settled = "Moved")
+\* The work is never on two removed machines, nor on none that has it.
+SomewhereToGo == source = "Removed" => (arrived /\ settled = "Moved" /\ destination # "Removed")
 NewWorkIsKept == ~overwritten
 \* A source whose move was given up and released can work again.
 NeverStuck == "Source" \in ended => ~held

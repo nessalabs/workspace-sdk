@@ -11,7 +11,9 @@
 //! The key is Boat's own idempotency key too, so two attempts at one moment
 //! make one VM. Boat forgets it after a day; the label stays with the VM.
 //!
-//! Boat's backstop is a hard lifetime: a [`Lifetime::Idle`] is refused.
+//! Boat's backstop is a hard lifetime: a [`Lifetime::Idle`] is refused. A
+//! credential Boat refuses is [`MachineError::Provider`], not
+//! [`MachineError::Unauthorized`]: [`BoatMachines`] does not tell them apart.
 use super::{
     account::{BoatMachines, Created},
     environment::{AdmissionRefusal, AdmissionRejection, EnvironmentIdentity},
@@ -159,24 +161,30 @@ impl IMachineCloud for BoatCloud {
         }
         let spec = self.spec(request)?;
         let mut created = self.machines.adopt(&spec, id).await.map_err(error)?;
-        // One answer that made no sense is not enough to refuse a machine
-        // someone may be working on.
+        // A receipt that makes no sense says nothing about the machine, which
+        // someone may be working on: that is a failure, never a refusal.
         if unread(&created) {
             created = self.machines.adopt(&spec, id).await.map_err(error)?;
         }
+        if unread(&created) {
+            return Err(MachineError::Provider);
+        }
         let made = made(&created, key)?;
-        Ok(match (state, made.refusal()) {
-            (MachineState::Failed, None) => Made::new(
-                key.clone(),
-                id,
-                made.proven().clone(),
-                Some(Refused {
-                    cause: RefusalCause::Failed,
-                    detail: "failed",
-                }),
-            ),
-            _ => made,
-        })
+        let refusal = match (state, made.refusal()) {
+            (MachineState::Failed, None) => Some(Refused {
+                cause: RefusalCause::Failed,
+                detail: "failed",
+            }),
+            // Only a restart ends the wipe, and `ready` restarts it and then
+            // makes every check.
+            (MachineState::Stopping | MachineState::Stopped, Some(refused))
+                if refused.cause == RefusalCause::Pending =>
+            {
+                None
+            }
+            (_, refusal) => refusal.cloned(),
+        };
+        Ok(Made::new(key.clone(), id, made.proven().clone(), refusal))
     }
     async fn ready(
         &self,

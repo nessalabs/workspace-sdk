@@ -160,6 +160,13 @@ const cases = [
     "/\\ settled = \"Moved\" /\\ source' = \"Removed\"",
     "/\\ source' = \"Removed\"",
   ],
+  [
+    "machine-move",
+    "remove-an-unsettled-destination",
+    "SomewhereToGo",
+    "/\\ settled = \"Returned\" /\\ destination' = \"Removed\"",
+    "/\\ destination' = \"Removed\"",
+  ],
 ];
 export const probes = cases.map(([document, name, rule, before, after]) => ({
   document,

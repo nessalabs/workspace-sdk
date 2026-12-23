@@ -49,7 +49,17 @@ pub trait IMachines: Send + Sync {
     /// The machine made from `request` under `key`: one an earlier attempt
     /// with `key` made, or a new one. A machine found or made that is not
     /// what `request` asks for, as far as its cloud reports what it runs, is answered with [`Made::refusal`] set, not as
-    /// an error: never use it, and remove it.
+    /// an error, and is never used as it is.
+    ///
+    /// This is for getting a machine, not for using one again: once an answer
+    /// without a refusal was saved, pass it to [`Self::ready`]. A machine is
+    /// judged by the account as it stands now, so one that was admitted and
+    /// used can be refused later, for example after its environment was
+    /// edited. Only the caller knows which it is. Remove a refused machine
+    /// if no answer for its key was ever saved; otherwise its disk may hold
+    /// work, so stop it and let a person decide. One refused as
+    /// [`crate::domain::machines::RefusalCause::Pending`] passes: stop it and
+    /// ask again.
     ///
     /// The answer means the machine was admitted, not that it runs:
     /// [`Self::ready`] makes it ready.
@@ -92,8 +102,9 @@ pub trait IMachines: Send + Sync {
     /// id says which.
     async fn state(&self, machine: &MachineRef) -> Result<Option<MachineView>, MachineError>;
 
-    /// Stop `machine`, keeping its disk. One already stopped is accepted, and
-    /// so is one its cloud calls failed, which may bill until it is removed.
+    /// Stop `machine`, keeping its disk. One already stopped is accepted.
+    /// One its cloud calls failed may refuse to stop, and may bill until it is
+    /// removed.
     /// The cloud may still be stopping it when this answers: [`Self::state`]
     /// tells.
     ///

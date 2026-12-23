@@ -53,12 +53,19 @@ caught! {
     a_machine_of_another_template_that_is_admitted: AdmitsAnything by a_machine_that_is_not_what_was_asked_for_is_refused;
     an_unknown_template_that_is_called_known: KnowsEverything by what_a_cloud_cannot_do_is_told_first;
     a_change_reported_as_none: HoldsBeforeRefusing by an_error_that_says_nothing_happened_is_true;
+    an_arrival_reported_as_none: ArrivesBeforeRefusing by an_error_that_says_nothing_happened_is_true;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_search_that_answers_too_much_reaches_no_other_machine() {
     let loose = StandInCloud::new().with_flaw(Flaw::FindsLoosely);
     contract::other_machines_are_never_touched(&loose).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_that_names_a_machine_twice_shows_it_once() {
+    let loose = StandInCloud::new().with_flaw(Flaw::FindsLoosely);
+    contract::every_machine_is_listed(&loose).await;
 }
 
 /// An application's machines on a cloud with `flaw` that already has one of

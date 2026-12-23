@@ -1,8 +1,9 @@
 use super::{IContractCloud, MemoryRetiredKeys, StandInCloud, Step, Trouble};
 use crate::{
     domain::machines::{
-        Applied, Idempotency, Limits, MachineError, MachineKey, MachineRef, MachineRequest,
-        MachineState, MoveKey, RefusalCause, SnapshotKey, SnapshotLimits, StopReason,
+        Applied, Backstop, Idempotency, Limits, MachineError, MachineKey, MachineRef,
+        MachineRequest, MachineState, MoveKey, RefusalCause, SnapshotKey, SnapshotLimits,
+        StopReason,
     },
     ports::{IMachineCloud, IMachines, IRetiredKeys},
     providers::{CloudMachines, CloudMachinesBuilder},
@@ -28,6 +29,39 @@ mod taking_the_key_itself {
         limits.idempotency = Idempotency::Native;
         cloud.with_limits(limits)
     });
+}
+
+/// A stand-in cloud whose limits `change` changed.
+fn changed(change: impl FnOnce(&mut Limits)) -> StandInCloud {
+    let cloud = StandInCloud::new();
+    let mut limits = cloud.limits();
+    change(&mut limits);
+    cloud.with_limits(limits)
+}
+
+mod without_a_backstop {
+    use super::*;
+    crate::machines_contract!(changed(|limits| limits.backstop = Backstop::None));
+}
+
+mod sleeping_when_idle {
+    use super::*;
+    crate::machines_contract!(changed(|limits| {
+        limits.backstop = Backstop::IdleSleep {
+            shortest: Duration::from_secs(60),
+            longest: Duration::from_secs(3600),
+        };
+    }));
+}
+
+mod taking_snapshots_from_inside {
+    use super::*;
+    crate::machines_contract!(changed(|limits| {
+        limits.snapshots = Some(SnapshotLimits {
+            max_bytes: None,
+            needs_running: true,
+        });
+    }));
 }
 
 fn builder(cloud: &StandInCloud) -> CloudMachinesBuilder {
@@ -265,4 +299,15 @@ async fn a_record_too_slow_to_retire_a_key_is_told_from_a_slow_cloud() {
         .await;
     assert_eq!(removed, Err(MachineError::Records));
     assert_eq!(cloud.asked(), 0);
+}
+
+#[tokio::test]
+async fn a_replayed_answer_never_hands_out_a_machine_being_deleted() {
+    let cloud = changed(|limits| limits.idempotency = Idempotency::Native);
+    let machines = machines(&cloud);
+    let (request, key) = (cloud.request(), key("being-deleted"));
+    let made = machines.create(&request, &key).await.unwrap();
+    cloud.start_deleting(made.machine().id().unwrap());
+    let again = machines.create(&request, &key).await;
+    assert_eq!(again, Err(MachineError::ProvisioningUncertain));
 }

@@ -64,6 +64,7 @@ impl TryFrom<ProvenRecord> for Proven {
 }
 
 /// Why a machine is refused. A refused machine is never used as it is.
+/// Whether it may be removed is said at [`crate::ports::IMachines::create`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalCause {
     /// It does not carry the caller's key: it may be someone else's. An
@@ -79,8 +80,8 @@ pub enum RefusalCause {
     Unproven,
     /// Its cloud does not enforce the lifetime asked for.
     LifetimeNotEnforced,
-    /// Its cloud has not finished cleaning it. Unlike the other causes it can
-    /// pass: ask again with the same key before removing it.
+    /// Its cloud has not finished cleaning it. Unlike the other causes it
+    /// passes: stop it and ask again.
     Pending,
     /// It failed, or is being deleted.
     Failed,

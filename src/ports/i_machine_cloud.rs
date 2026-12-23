@@ -42,7 +42,9 @@ pub struct Seen {
 ///
 /// An error whose [`MachineError::applied`] is `No` says that nothing
 /// changed and nothing will. Once a request that changes something was sent,
-/// answer one only if that request itself was refused with it.
+/// answer one only if that request itself was refused with it. A cloud that
+/// refuses a later request of the same operation, in whatever words, is
+/// [`MachineError::Provider`].
 ///
 /// The operations with a default are the optional ones. An adapter implements
 /// each one its [`Self::limits`] promises.
@@ -97,7 +99,10 @@ pub trait IMachineCloud: Send + Sync {
     ) -> Result<Submitted<Made>, MachineError>;
 
     /// Judge machine `id`, found carrying `key`, as [`Self::submit`] judges
-    /// one it made from `request`.
+    /// one it made from `request`. Someone may be working on it, so what
+    /// could not be read is an error and never a refusal. One refused as
+    /// [`crate::domain::machines::RefusalCause::Pending`] is admitted once it
+    /// was stopped, and [`Self::ready`] then settles it.
     ///
     /// # Errors
     /// [`MachineError::ProvisioningUncertain`] when it is still being made

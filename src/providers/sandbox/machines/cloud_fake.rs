@@ -146,6 +146,9 @@ async fn change(
     let Some(vm) = account.vm(&id) else {
         return missing();
     };
+    if action == "resume" {
+        vm["wipePendingUntilRestart"] = json!(false);
+    }
     vm["state"] = json!(match action.as_str() {
         "stop" => "archived",
         "resume" => "ready",
@@ -291,7 +294,9 @@ impl IContractCloud for FakeBoat {
         let env = body["env"].clone();
         let seconds = body["ttlSeconds"].as_u64();
         Some(Given {
-            lifetime: seconds.map(|s| Lifetime::Hard(Duration::from_secs(s))),
+            lifetime: Some(seconds.map_or(Lifetime::Unlimited, |s| {
+                Lifetime::Hard(Duration::from_secs(s))
+            })),
             shown: serde_json::from_value(env).unwrap(),
             ..Given::default()
         })

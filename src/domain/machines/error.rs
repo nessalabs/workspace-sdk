@@ -17,9 +17,8 @@ pub enum Applied {
 /// All of [`crate::ports::IMachines`] shares it: a cloud can fail in the same
 /// ways whatever it is asked, and an application handles them the same way.
 ///
-/// An adapter answers one whose [`Self::applied`] is [`Applied::No`] only when
-/// the whole operation changed nothing. A cloud that refuses a later request
-/// of an operation, in whatever words, is [`Self::Provider`].
+/// When an adapter may answer one whose [`Self::applied`] is [`Applied::No`] is
+/// said at [`crate::ports::IMachineCloud`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MachineError {

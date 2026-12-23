@@ -80,7 +80,7 @@ pub async fn find_or_create<S: ICreationSite>(
 }
 
 /// The one target in `found`, if there is exactly one.
-fn one<T, E>(found: Vec<T>) -> Result<Option<T>, CreationFailure<E>> {
+pub(super) fn one<T, E>(found: Vec<T>) -> Result<Option<T>, CreationFailure<E>> {
     let mut found = found.into_iter();
     let first = found.next();
     if found.next().is_some() {

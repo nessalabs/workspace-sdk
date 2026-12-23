@@ -91,14 +91,21 @@ let request = MachineRequest::builder("bsh_base", Lifetime::Unlimited)
     .build()?;
 let key = MachineKey::new("box-17-a")?; // saved before the next line
 let made = machines.create(&request, &key).await?;
-if made.refusal().is_some() {
-    machines.remove(made.machine()).await?; // never use a refused machine
-} else {
-    machines.ready(&request, made.machine(), made.proven()).await?;
+match made.refusal().map(|refused| refused.cause) {
+    // Save the machine and its proof; from now on call `ready`, not `create`.
+    None => machines.ready(&request, made.machine(), made.proven()).await?,
+    // It passes after a stop: call `create` again.
+    Some(RefusalCause::Pending) => machines.stop(made.machine(), StopReason::NotAdmitted).await?,
+    // No answer was ever saved for this key, so nothing was done on it yet.
+    Some(_) => while machines.remove(made.machine()).await? == Removal::Pending {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    },
 }
 ```
 
-Read `limits()` to choose a cloud: a request it cannot meet is refused with `NotOffered` before the cloud is asked. When an operation fails, `MachineError::applied()` answers `No` only when nothing changed. `ProvisioningUncertain`, `Timeout`, `Provider` and `Records` are worth asking again after; `Ambiguous` and `KeyRetired` are not, and need a new key; the others need something fixed first, such as the credential, the balance or the request. The application supplies `IRetiredKeys`, a durable record of the keys it gave up. It also decides when a machine starts, stops and is given up, and removes the machines `list` reports as retired. The rules and their checks are in [Get a machine once and find it again](state/machine-key.md).
+Never use a refused machine, and never remove one you saved an answer for without asking a person. `create` judges a machine by the account as it is now, so one that was used for weeks can be refused after someone edited its environment, and its disk still holds the work.
+
+Read `limits()` to choose a cloud: a request it cannot meet is refused with `NotOffered` before the cloud is asked. When an operation fails, `MachineError::applied()` answers `No` only when nothing changed. `ProvisioningUncertain`, `Timeout`, `Provider` and `Records` are worth asking again after; `Ambiguous` and `KeyRetired` are not: after `Ambiguous`, `remove` what the key names, and then use a new key; the others need something fixed first, such as the credential, the balance or the request. Boat answers a refused credential as `Provider`, so stop asking after a few of those. The application supplies `IRetiredKeys`, a durable record of the keys it gave up. It also decides when a machine starts, stops and is given up, and removes the machines `list` reports as retired. The rules and their checks are in [Get a machine once and find it again](state/machine-key.md).
 
 A new cloud implements `IMachineCloud` and runs `machines_contract!` against a stand-in for its service. `testing::StandInCloud` is a whole cloud in memory for an application's own tests.
 

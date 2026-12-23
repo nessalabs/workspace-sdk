@@ -33,7 +33,8 @@ const MANY: usize = 9;
 /// What a cloud's service was told to give one machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Given {
-    /// How long it lets the machine run, or rest unused.
+    /// How long it lets the machine run, or rest unused:
+    /// [`Lifetime::Unlimited`] when it was given no limit.
     pub lifetime: Option<Lifetime>,
     /// The variables it shows to whoever reads the account.
     pub shown: BTreeMap<String, String>,
@@ -383,7 +384,12 @@ pub async fn a_machine_that_is_not_what_was_asked_for_is_refused(subject: &impl 
 async fn standing(app: &Application, subject: &impl IContractCloud, key: &MachineKey) -> String {
     let retired = app.retired.retired(std::slice::from_ref(key)).await;
     let view = app.view(&MachineRef::new(key.clone())).await;
-    format!("{retired:?} {view:?} {:?}", under(subject, key))
+    let snapshots = match app.machines.limits().snapshots {
+        Some(_) => app.machines.snapshots().await.expect("a working list"),
+        None => Vec::new(),
+    };
+    let billed = under(subject, key);
+    format!("{retired:?} {view:?} {snapshots:?} {billed:?}")
 }
 /// `failed` says that nothing happened only if nothing did.
 async fn truthful<T: std::fmt::Debug>(
@@ -437,13 +443,38 @@ pub async fn an_error_that_says_nothing_happened_is_true(subject: &impl IContrac
             truthful(&app, subject, key, before, &ready).await;
         }
         again(|| machines.ready(&request, machine, made.proven())).await;
+        if machines.limits().snapshots.is_some() {
+            let name = SnapshotKey::new(format!("contract-truth-{index}")).unwrap();
+            let before = standing(&app, subject, key).await;
+            subject.trouble(Step::TakeSnapshot, trouble);
+            let taken = machines.take_snapshot(machine, &name).await;
+            truthful(&app, subject, key, before, &taken).await;
+            again(|| machines.take_snapshot(machine, &name)).await;
+            let before = standing(&app, subject, key).await;
+            subject.trouble(Step::DeleteSnapshot, trouble);
+            let deleted = machines.delete_snapshot(&name).await;
+            truthful(&app, subject, key, before, &deleted).await;
+        }
         if machines.limits().moves {
             let moving = MoveKey::new(format!("contract-truth-{index}")).unwrap();
             let before = standing(&app, subject, key).await;
             subject.trouble(Step::Leave, trouble);
             let left = machines.leave(machine, &moving).await;
             truthful(&app, subject, key, before, &left).await;
-            again(|| machines.leave(machine, &moving)).await;
+            let checkpoint = again(|| machines.leave(machine, &moving)).await;
+
+            let target = self::key(&format!("truth-target-{index}"));
+            let target = app.make(subject, &target).await;
+            let (target, key) = (target.machine(), target.machine().key());
+            let before = standing(&app, subject, key).await;
+            subject.trouble(Step::Arrive, trouble);
+            let arrived = machines.arrive(target, &checkpoint).await;
+            truthful(&app, subject, key, before, &arrived).await;
+            again(|| machines.arrive(target, &checkpoint)).await;
+            let before = standing(&app, subject, key).await;
+            subject.trouble(Step::Release, trouble);
+            let released = machines.release(target, &moving).await;
+            truthful(&app, subject, key, before, &released).await;
         }
 
         // The deletion is taken, and the read that would confirm it fails.
@@ -821,9 +852,12 @@ pub async fn every_machine_is_listed(subject: &impl IContractCloud) {
         (id.to_owned(), Some(view.machine.key().clone()))
     });
     let unkeyed = listed.unkeyed.iter().map(|id| (id.clone(), None));
-    let shown: BTreeMap<_, _> = keyed.chain(unkeyed).collect();
+    let mut shown: Vec<_> = keyed.chain(unkeyed).collect();
+    shown.sort();
+    let mut billed = subject.billed();
+    billed.sort();
     assert_eq!(shown.len(), MANY);
-    assert_eq!(shown, subject.billed().into_iter().collect());
+    assert_eq!(shown, billed);
 
     // MACHINE-008: whichever page cannot be read, nothing is answered.
     let before = subject.asked();
@@ -926,6 +960,10 @@ pub async fn a_snapshot_is_taken_once(subject: &impl IContractCloud) {
     let taken = machines.take_snapshot(machine, &name).await.unwrap();
     assert!(subject.work(id(&made), "after"));
     subject.act_late().await;
+    let several = machines.take_snapshot(machine, &name).await;
+    assert_eq!(several, Err(MachineError::Ambiguous));
+    again(|| machines.stop(machine, StopReason::Idle)).await;
+    app.reaches(machine, MachineState::Stopped).await;
     let several = machines.take_snapshot(machine, &name).await;
     assert_eq!(several, Err(MachineError::Ambiguous));
     let request = subject.request().into_builder().snapshot(taken);
