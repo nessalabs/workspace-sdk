@@ -75,7 +75,7 @@ Two calls may both wake a machine at once. When one of them fails, it asks for a
 
 ## Cost
 
-One read, then one read each pause of two seconds for at most five minutes, and at most one wake and one stop.
+One read, then one read each pause of two seconds for at most five minutes, and at most one wake and one stop. On EC2 a read that finds nothing is asked up to three times.
 
 ## Model coverage
 

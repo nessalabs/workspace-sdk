@@ -110,6 +110,7 @@ macro_rules! machines_contract {
             a_machine_that_is_not_what_was_asked_for_is_refused,
             an_error_that_says_nothing_happened_is_true,
             a_key_names_one_machine,
+            the_longest_key_is_kept_whole,
             lost_answers_make_one_machine,
             several_machines_are_never_chosen_between,
             a_removed_machine_stays_removed,
@@ -570,6 +571,19 @@ pub async fn a_key_names_one_machine(subject: &impl IContractCloud) {
         assert_eq!(one.unwrap().machine(), two.unwrap().machine());
         assert_eq!(under(subject, &other).len(), 1);
     }
+}
+/// MACHINE-001 for a key longer than what some clouds take as a name.
+pub async fn the_longest_key_is_kept_whole(subject: &impl IContractCloud) {
+    let application = Application::new(subject);
+    let long = |end: &str| MachineKey::new("k".repeat(127) + end).expect("a valid key");
+    let (one, other) = (long("1"), long("2"));
+    let made = application.make(subject, &one).await;
+    let request = subject.request();
+    let again = again(|| application.machines.create(&request, &one)).await;
+    assert_eq!(id(&again), id(&made));
+    let another = application.make(subject, &other).await;
+    assert_ne!(id(&another), id(&made), "two keys share a machine");
+    assert_eq!(subject.billed().len(), 2);
 }
 
 /// MACHINE-001, MACHINE-002: whatever goes wrong while a machine is asked

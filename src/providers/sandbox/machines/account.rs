@@ -230,19 +230,19 @@ impl BoatMachines {
     /// other posture; [`MachineFailure::Provider`] when Boat fails.
     pub async fn prepare(&self, spec: &MachineSpec) -> Result<(), MachineFailure> {
         let api = &self.boat.api;
-        api.me().await.map_err(|_| MachineFailure::Provider)?;
+        api.me().await.map_err(|error| MachineFailure::of(&error))?;
         if !spec.image().starts_with("bsh_") {
             api.get_named_snapshot(spec.image())
                 .await
                 .map_err(|error| match error {
                     sandbox_client::Error::Api { status: 404, .. } => MachineFailure::Missing,
-                    _ => MachineFailure::Provider,
+                    error => MachineFailure::of(&error),
                 })?;
         }
         let mut environments = api
             .environments()
             .await
-            .map_err(|_| MachineFailure::Provider)?;
+            .map_err(|error| MachineFailure::of(&error))?;
         if !environments
             .environments
             .iter()
@@ -253,7 +253,7 @@ impl BoatMachines {
                     name: spec.environment().into(),
                 })
                 .await
-                .map_err(|_| MachineFailure::Provider)?;
+                .map_err(|error| MachineFailure::of(&error))?;
             let created = environments
                 .environments
                 .iter()
@@ -276,7 +276,7 @@ impl BoatMachines {
                 },
             )
             .await
-            .map_err(|_| MachineFailure::Provider)?;
+            .map_err(|error| MachineFailure::of(&error))?;
         }
         admission::environment(&self.boat, spec).await?;
         Ok(())
@@ -365,7 +365,7 @@ impl BoatMachines {
                     .api
                     .get(vm)
                     .await
-                    .map_err(|_| MachineFailure::Provider)?;
+                    .map_err(|error| MachineFailure::of(&error))?;
                 if matches!(
                     found.sandbox.state,
                     SandboxState::Archived | SandboxState::Archiving
@@ -405,7 +405,7 @@ impl BoatMachines {
                     }),
                 )
                 .await
-                .map_err(|_| MachineFailure::Provider)?;
+                .map_err(|error| MachineFailure::of(&error))?;
         }
         // The client reads a zero wait as no deadline at all, so a spent
         // budget ends here instead.
@@ -418,7 +418,7 @@ impl BoatMachines {
         }
         wait_until_ready_with(&boat.api, vm, WaitOptions::from_millis(left, 1000))
             .await
-            .map_err(|_| MachineFailure::Provider)?;
+            .map_err(|error| MachineFailure::of(&error))?;
         // A resumed VM takes the spec's lifetime; one already running keeps
         // the lifetime it was made or last resumed with.
         let maximum_ttl = if resumed { spec.lifetime() } else { None };
@@ -445,7 +445,7 @@ impl BoatMachines {
         let found = match self.boat.api.get(vm).await {
             Ok(found) => found,
             Err(sandbox_client::Error::Api { status: 404, .. }) => return Ok(Rest::Gone),
-            Err(_) => return Err(MachineFailure::Provider),
+            Err(error) => return Err(MachineFailure::of(&error)),
         };
         Ok(match found.sandbox.state {
             SandboxState::Archived => Rest::Resting,
@@ -485,7 +485,7 @@ impl BoatMachines {
             .stop(vm, None)
             .await
             .map(|_| ())
-            .map_err(|_| MachineFailure::Provider);
+            .map_err(|error| MachineFailure::of(&error));
         self.boat.record(MachineEvent::StopAnswered {
             vm: vm.into(),
             cause,
@@ -531,7 +531,7 @@ impl BoatMachines {
                 },
             )
             .await
-            .map_err(|_| MachineFailure::Provider)?;
+            .map_err(|error| MachineFailure::of(&error))?;
         if !answer.ok
             || answer.success == Some(false)
             || answer.is_protected == Some(true)
@@ -595,7 +595,8 @@ impl BoatMachines {
             Ok(found) if found.sandbox.id == vm => Ok(Some(found.sandbox)),
             Err(sandbox_client::Error::Api { status: 404, .. }) => Ok(None),
             Err(sandbox_client::Error::InvalidSandboxId(_)) => Err(MachineFailure::InvalidInput),
-            Ok(_) | Err(_) => Err(MachineFailure::Provider),
+            Ok(_) => Err(MachineFailure::Provider),
+            Err(error) => Err(MachineFailure::of(&error)),
         }
     }
     /// Every VM of the account, or only those carrying `label`, given as
@@ -614,7 +615,7 @@ impl BoatMachines {
                 .api
                 .sandboxes(Some(&query))
                 .await
-                .map_err(|_| MachineFailure::Provider)?;
+                .map_err(|error| MachineFailure::of(&error))?;
             let read = page.sandboxes.len();
             all.extend(page.sandboxes);
             query.cursor = match page.page_info {

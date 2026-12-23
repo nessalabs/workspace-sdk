@@ -10,6 +10,7 @@ const CHANGED: MachineError = MachineError::AdmissionRejected(Refused {
 /// A machine that is read as `reads` says, the last one for good.
 struct Script {
     reads: Mutex<Vec<Result<MachineState, MachineError>>>,
+    last: Mutex<Option<MachineState>>,
     wake: Result<(), MachineError>,
     did: Mutex<Vec<&'static str>>,
 }
@@ -19,6 +20,7 @@ impl Script {
         reads.reverse();
         Self {
             reads: Mutex::new(reads),
+            last: Mutex::default(),
             wake: Ok(()),
             did: Mutex::default(),
         }
@@ -36,6 +38,7 @@ impl IWakes for Script {
             1 => reads[0].clone(),
             _ => reads.pop().unwrap(),
         };
+        *self.last.lock().unwrap() = read.clone().ok();
         match read {
             Err(MachineError::AdmissionRejected(refused)) => Ok(Standing {
                 state: Running,
@@ -48,6 +51,8 @@ impl IWakes for Script {
         }
     }
     async fn wake(&self) -> Result<(), MachineError> {
+        // A cloud may drop a wake of any other.
+        assert_eq!(*self.last.lock().unwrap(), Some(Stopped));
         self.did.lock().unwrap().push("wake");
         self.wake.clone()
     }

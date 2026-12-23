@@ -168,6 +168,8 @@ pub enum MachineFailure {
     /// Boat failed, refused, timed out, or answered something unusable, or
     /// the operation's [`Budget`] ran out.
     Provider,
+    /// Boat refused the account's credential, or what it may do.
+    Unauthorized,
     /// Boat does not know the VM or the named snapshot.
     Missing,
     /// The account's environment is absent, ambiguous, or not in the one
@@ -181,11 +183,25 @@ pub enum MachineFailure {
     CleanupUncertain,
 }
 impl MachineFailure {
+    /// Why a call that names nothing Boat may not know failed.
+    pub(super) fn of(error: &sandbox_client::Error) -> Self {
+        use sandbox_client::Error;
+        match error {
+            Error::Api {
+                status: 401 | 403, ..
+            }
+            | Error::HttpStatus {
+                status: 401 | 403, ..
+            } => Self::Unauthorized,
+            _ => Self::Provider,
+        }
+    }
     /// Its kind in a record: never what it carries.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::InvalidInput => "invalid_input",
             Self::Provider => "provider",
+            Self::Unauthorized => "unauthorized",
             Self::Missing => "missing",
             Self::EnvironmentUnavailable => "environment_unavailable",
             Self::AdmissionRejected(_) => "admission_rejected",

@@ -46,6 +46,7 @@ async fn a_machine_is_made_as_its_config_says() {
         disk_gib: 12,
     };
     let cloud = FlyCloud::new(config.with_size(size).unwrap()).unwrap();
+    assert_eq!(cloud.limits().network, NetworkControl::InsideOnly);
     let made = application(cloud).create(&fly.request(), &key()).await;
     let machine = fly.machine(made.unwrap().machine().id().unwrap());
     assert_eq!(machine["region"], "ams");
@@ -65,6 +66,14 @@ async fn an_answer_that_makes_no_sense_is_no_answer() {
         let read = FlyCloud::new(config).unwrap().read(&id).await;
         assert_eq!(read, Err(MachineError::Provider), "{answer}");
     }
+    // A list is longer than any other answer.
+    let mut long = fly.machine(&id);
+    long["config"]["env"] = json!({"LONG": "x".repeat(5 * 1024 * 1024)});
+    let base = saying(json!([long]).to_string()).await;
+    let config = fly.config("team-machines").with_api_base(&base).unwrap();
+    let listed = FlyCloud::new(config).unwrap().list().await;
+    assert_eq!(listed.unwrap().len(), 1);
+
     let (cloud, asked) = (fly.cloud(), fly.asked());
     for bad in ["", "..", "a/b", "UPPER"] {
         let invalid = MachineError::InvalidInput;
@@ -87,8 +96,13 @@ async fn a_machine_on_a_lost_host_is_neither_gone_nor_someone_elses() {
         assert_eq!(again, Err(unknown()));
         let ready = machines.ready(&request, made.machine(), made.proven());
         assert_eq!(ready.await, Err(unknown()));
-        let state = machines.state(made.machine()).await;
         let by_key = MachineRef::new(key());
+        // Its name says whose it is, and nobody else's machine is hidden.
+        let found = machines.state(&by_key).await.unwrap().unwrap();
+        assert_eq!(found.state, MachineState::Running);
+        let another = MachineRef::new(MachineKey::new("another-machine").unwrap());
+        assert_eq!(machines.state(&another).await, Ok(None));
+        let state = machines.state(made.machine()).await;
         if labelled {
             assert_eq!(state.unwrap().unwrap().state, MachineState::Running);
             assert_eq!(machines.remove(&by_key).await, Ok(Removal::Removed));
@@ -96,10 +110,10 @@ async fn a_machine_on_a_lost_host_is_neither_gone_nor_someone_elses() {
         } else {
             assert_eq!(state, Err(unknown()));
             assert!(fly.cloud().list().await.is_err());
-            for machine in [made.machine(), &by_key] {
-                assert_eq!(machines.remove(machine).await, Err(unknown()));
-            }
-            assert_eq!(fly.billed().len(), 1);
+            // Whether the saved id is this key's stays unknown, so the
+            // answer is not that all of them are gone.
+            assert_eq!(machines.remove(made.machine()).await, Err(unknown()));
+            assert_eq!(fly.billed(), []);
         }
     }
 }
@@ -171,6 +185,7 @@ async fn every_fly_state_has_one_meaning() {
         ("suspending", Some(MachineState::Stopping)),
         ("stopped", Some(MachineState::Stopped)),
         ("suspended", Some(MachineState::Stopped)),
+        ("archived", Some(MachineState::Stopped)),
         ("failed", Some(MachineState::Failed)),
         ("destroying", Some(MachineState::Removing)),
         ("destroyed", None),
@@ -266,6 +281,15 @@ async fn an_app_that_is_not_there_is_told_before_a_machine_is_asked_for() {
     let machines = application(FlyCloud::new(fly.config("another-app")).unwrap());
     let prepared = machines.prepare(&fly.request()).await;
     assert_eq!(prepared, Err(MachineError::EnvironmentUnavailable));
+
+    // An image that could change under its name is not one.
+    let asked = fly.asked();
+    let lifetime = crate::domain::machines::Lifetime::Unlimited;
+    let loose = MachineRequest::builder("registry.fly.io/a:latest", lifetime);
+    let loose = loose.build().unwrap();
+    let prepared = application(fly.cloud()).prepare(&loose).await;
+    assert_eq!(prepared, Err(MachineError::InvalidInput));
+    assert_eq!(fly.asked(), asked);
 }
 
 #[test]

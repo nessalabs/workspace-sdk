@@ -102,8 +102,8 @@ Attempts for one key are serialized by the caller. Where `limits().idempotency` 
 
 ## Cost
 
-Reading, stopping, waking or connecting to a machine whose id is known makes a constant number of requests. `create` and `remove` always search by key, and the others do when the id is missing or gone: one filtered request on Boat, and one read of the account's whole list on Agent37, which has no filter. `list` reads every machine of the account once, page by page. One retired key is kept for each machine ever removed.
+Reading, stopping, waking or connecting to a machine whose id is known makes a constant number of requests. `create` and `remove` always search by key, and the others do when the id is missing or gone: one filtered request on Boat and EC2, and one read of the whole list on Agent37, which has no filter, and on Fly, whose filter may miss a machine on a lost host. EC2 is read up to three times before an instance counts as gone. `list` reads every machine of the account once, page by page. One retired key is kept for each machine ever removed.
 
 ## Model coverage
 
-The model has one key, one serialized caller, up to two creation requests that can be lost or land at any later moment, and another person's machine. It assumes the cloud's list shows a machine as soon as it exists; a cloud that lists late can lead to a second machine, which MACHINE-003 then covers. It does not model snapshots, admission, time or the cloud's own idempotency keys. Seven controls remove one rule each, and the checker finds the failure for every one.
+The model has one key, one serialized caller, up to two creation requests that can be lost or land at any later moment, and another person's machine. It assumes the cloud's list shows a machine as soon as it exists; a cloud that lists late, as EC2 does for some seconds, can lead to a second machine, which MACHINE-003 then covers. It does not model snapshots, admission, time or the cloud's own idempotency keys. Seven controls remove one rule each, and the checker finds the failure for every one.

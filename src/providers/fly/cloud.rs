@@ -21,8 +21,8 @@ use super::{
 };
 use crate::{
     domain::machines::{
-        Backstop, Idempotency, Labels, Limits, MachineError, MachineKey, MachineRequest,
-        MachineState, Made, NetworkControl, Proven, RefusalCause, Refused, StopReason, KEY_LABEL,
+        Backstop, Idempotency, Limits, MachineError, MachineKey, MachineRequest, MachineState,
+        Made, NetworkControl, Proven, RefusalCause, Refused, StopReason, KEY_LABEL,
     },
     ports::{IMachineCloud, Seen, Submitted},
     providers::waking::{self, IWakes, Standing},
@@ -66,14 +66,29 @@ impl IMachineCloud for FlyCloud {
         }
     }
     async fn find(&self, key: &MachineKey) -> Result<Vec<Seen>, MachineError> {
-        let found = self.0.list(Some(key.as_str())).await?;
-        found.into_iter().filter_map(seen).collect()
+        let own = name(key);
+        let mut found = Vec::new();
+        for machine in self.0.list().await? {
+            match machine.metadata() {
+                Some(labels) if labels.get(KEY_LABEL).map(String::as_str) != Some(key.as_str()) => {
+                }
+                Some(_) => found.extend(seen(machine).transpose()?),
+                // Its name is the key's, which Fly always knows.
+                None if machine.name == own => {
+                    let labels = [(KEY_LABEL, key.as_str())];
+                    let state = state(&machine.state);
+                    found.extend(state.map(|state| Seen::labelled(machine.id, state, labels)));
+                }
+                None => {}
+            }
+        }
+        Ok(found)
     }
     async fn read(&self, id: &str) -> Result<Option<Seen>, MachineError> {
         self.0.read(id).await?.and_then(seen).transpose()
     }
     async fn list(&self) -> Result<Vec<Seen>, MachineError> {
-        let all = self.0.list(None).await?;
+        let all = self.0.list().await?;
         all.into_iter().filter_map(seen).collect()
     }
     async fn submit(
@@ -191,20 +206,16 @@ fn seen(machine: Machine) -> Option<Result<Seen, MachineError>> {
     let Some(labels) = machine.metadata() else {
         return Some(Err(MachineError::Provider));
     };
-    let key = labels.get(KEY_LABEL);
-    Some(Ok(Seen {
-        state,
-        key: key.and_then(|key| MachineKey::new(key).ok()),
-        labels: Labels::reported(labels.iter().map(|(n, v)| (n.as_str(), v.as_str()))),
-        hold: None,
-        id: machine.id,
-    }))
+    let labels = labels.iter();
+    let labels = labels.map(|(name, value)| (name.as_str(), value.as_str()));
+    Some(Ok(Seen::labelled(machine.id, state, labels)))
 }
 fn state(state: &str) -> Option<MachineState> {
     Some(match state {
         "started" => MachineState::Running,
         "stopping" | "suspending" => MachineState::Stopping,
-        "stopped" | "suspended" => MachineState::Stopped,
+        // An archived one can be started too.
+        "stopped" | "suspended" | "archived" => MachineState::Stopped,
         "failed" => MachineState::Failed,
         "destroying" => MachineState::Removing,
         "destroyed" => return None,

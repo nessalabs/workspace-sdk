@@ -42,7 +42,9 @@ async fn a_replaced_key_is_used_at_once_and_one_taken_away_is_not_used_again() {
     boat.take_only(&["another-token"]);
     let refused = machines.prepare(&request).await;
     assert_eq!(refused, Err(MachineError::Unauthorized));
-    assert!(create().await.is_err());
+    assert_eq!(create().await, Err(MachineError::Unauthorized));
+    let stopped = machines.stop(made.machine(), StopReason::Idle).await;
+    assert_eq!(stopped, Err(MachineError::Unauthorized));
     held.set(Some(token("another-token")));
     assert_eq!(create().await.as_ref(), Ok(&made));
     held.set(None);

@@ -34,9 +34,9 @@ use super::{
 };
 use crate::{
     domain::machines::{
-        Backstop, Idempotency, Labels, Limits, MachineError, MachineKey, MachineRequest,
-        MachineSize, MachineState, Made, NetworkControl, Proven, RefusalCause, Refused, StopReason,
-        KEY_LABEL, TEMPLATE_LABEL,
+        Backstop, Idempotency, Limits, MachineError, MachineKey, MachineRequest, MachineSize,
+        MachineState, Made, NetworkControl, Proven, RefusalCause, Refused, StopReason, KEY_LABEL,
+        TEMPLATE_LABEL,
     },
     ports::{IMachineCloud, Seen, Submitted},
     providers::{
@@ -58,8 +58,9 @@ const NAME_TAG: &str = "Name";
 /// How many times EC2 has to say that it does not know an instance.
 const LOOKS: usize = 3;
 /// What EC2 answers when the account's limits do not allow an instance.
-const FUNDS: [&str; 4] = [
+const FUNDS: [&str; 5] = [
     "InstanceLimitExceeded",
+    "MaxIOPSLimitExceeded",
     "MaxSpotInstanceCountExceeded",
     "VcpuLimitExceeded",
     "VolumeLimitExceeded",
@@ -160,7 +161,7 @@ impl Ec2Cloud {
                 let found = self.0.list(Some(key.as_str())).await.unwrap_or_default();
                 let named = found.iter().any(|instance| instance.id == id);
                 match self.0.read(id).await {
-                    Ok(Some(instance)) if state(&instance.state).is_none() => {
+                    Ok(Some(instance)) if ended(&instance) => {
                         return Err(given_up(instance.reason.as_deref()));
                     }
                     Ok(Some(_)) if named => return Ok(true),
@@ -300,15 +301,14 @@ impl IWakes for Proved<'_> {
 /// `instance` as every cloud reports one, or `None` once it is deleted: EC2
 /// describes it for about an hour after that.
 fn seen(instance: Instance) -> Option<Seen> {
-    let tags = &instance.tags;
-    let key = tags.get(KEY_LABEL);
-    Some(Seen {
-        state: state(&instance.state)?,
-        key: key.and_then(|key| MachineKey::new(key).ok()),
-        labels: Labels::reported(tags.iter().map(|(n, v)| (n.as_str(), v.as_str()))),
-        hold: None,
-        id: instance.id,
-    })
+    let state = state(&instance.state)?;
+    let tags = instance.tags.iter();
+    let tags = tags.map(|(name, value)| (name.as_str(), value.as_str()));
+    Some(Seen::labelled(instance.id, state, tags))
+}
+/// Whether it is deleted or being deleted.
+fn ended(instance: &Instance) -> bool {
+    matches!(state(&instance.state), None | Some(MachineState::Removing))
 }
 fn state(state: &str) -> Option<MachineState> {
     Some(match state {

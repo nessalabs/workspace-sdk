@@ -154,8 +154,10 @@ impl BoatTeam {
     /// Boat does not show the file with the VM. Whoever may run commands or
     /// read files in the VM can read it for as long as that program leaves it
     /// there, and unless the organization's settings say otherwise that is
-    /// every member: a new VM of an organization is shared with all of them. Without this a secret variable is refused. Boat writes files
-    /// only below `/home/user` and `/tmp`.
+    /// every member: a new VM of an organization is shared with all of them.
+    /// Without this a secret variable is refused. Boat writes files only below
+    /// `/home/user` and `/tmp`. [`super::BoatCloud::for_team`] refuses another
+    /// path.
     pub fn with_secret_file(mut self, path: impl Into<String>) -> Self {
         self.secret_file = Some(path.into());
         self
@@ -403,10 +405,7 @@ impl<'a> Vm<'a> {
         let machines = self.team.machines().await?;
         let receipt = admission::info(machines.boat(), self.id)
             .await
-            .map_err(|failure| match failure {
-                MachineFailure::Missing => MachineError::Missing,
-                _ => MachineError::Provider,
-            })?;
+            .map_err(error)?;
         let vm = receipt.get("sandbox").ok_or(MachineError::Provider)?;
         let sandbox: Sandbox =
             serde_json::from_value(vm.clone()).map_err(|_| MachineError::Provider)?;
@@ -458,7 +457,7 @@ impl IWakes for Vm<'_> {
         let machines = self.team.machines().await?;
         match machines.api().resume(self.id, Some(resume)).await {
             Ok(_) => Ok(()),
-            Err(_) => Err(MachineError::Provider),
+            Err(failure) => Err(error(MachineFailure::of(&failure))),
         }
     }
     async fn put_back(&self) {

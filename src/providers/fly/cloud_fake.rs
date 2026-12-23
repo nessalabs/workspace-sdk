@@ -130,18 +130,9 @@ async fn create(State(app): State<Shared>, Json(body): Json<Value>) -> Response 
     created["state"] = json!("created");
     Json(created).into_response()
 }
-async fn list(
-    State(app): State<Shared>,
-    Query(query): Query<BTreeMap<String, String>>,
-) -> Json<Value> {
+async fn list(State(app): State<Shared>) -> Json<Value> {
     let app = app.lock().unwrap();
-    let matches = |machine: &&Value| {
-        query.iter().all(|(name, value)| {
-            let name = name.strip_prefix("metadata.").unwrap();
-            machine["config"]["metadata"][name] == value.as_str()
-        })
-    };
-    let shown = app.machines.iter().filter(matches);
+    let shown = app.machines.iter();
     Json(shown.map(|machine| app.shown(machine)).collect())
 }
 async fn one(State(app): State<Shared>, Path(id): Path<String>) -> Response {

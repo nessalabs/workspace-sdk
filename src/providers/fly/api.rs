@@ -2,7 +2,7 @@
 //! answer read strictly and bounded.
 use super::config::{plain, FlyConfig};
 use crate::{
-    domain::machines::{MachineError, MachineSize, KEY_LABEL},
+    domain::machines::{MachineError, MachineSize},
     providers::bounded_http,
 };
 use reqwest::Method;
@@ -18,6 +18,7 @@ const MAX_LIST: usize = 64 * 1024 * 1024;
 #[derive(Deserialize)]
 pub(super) struct Machine {
     pub id: String,
+    pub name: String,
     pub state: String,
     /// What it was made with. Fly leaves it out while it cannot reach the
     /// host, as its own client has it:
@@ -165,14 +166,11 @@ impl Api {
     pub async fn app(&self) -> Result<bool, Refusal> {
         found(self.call(Method::GET, "", |request| request).await).map(|app| app.is_some())
     }
-    /// The app's machines, or only those carrying `key`. Fly's documentation
-    /// names no pages for them.
-    pub async fn list(&self, key: Option<&str>) -> Result<Vec<Machine>, Refusal> {
-        let filter = key.map(|key| (format!("metadata.{KEY_LABEL}"), key));
-        let filter: Vec<_> = filter.into_iter().collect();
-        let answer = self.call_for(MAX_LIST, Method::GET, "/machines", |request| {
-            request.query(&filter)
-        });
+    /// The app's machines. Fly could leave out the ones without some label,
+    /// but does not say whether it then finds one whose labels it cannot read.
+    /// Its documentation names no pages.
+    pub async fn list(&self) -> Result<Vec<Machine>, Refusal> {
+        let answer = self.call_for(MAX_LIST, Method::GET, "/machines", |request| request);
         decode(&answer.await?)
     }
     /// One machine, or `None` when Fly does not know it.

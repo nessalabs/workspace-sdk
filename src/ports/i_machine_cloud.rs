@@ -3,7 +3,7 @@
 use super::{IConnection, SocketForward, Submitted};
 use crate::domain::machines::{
     Labels, Limits, MachineCheckpoint, MachineError, MachineKey, MachineRequest, MachineState,
-    Made, MoveKey, Need, Proven, Snapshot, SnapshotKey, StopReason,
+    Made, MoveKey, Need, Proven, Snapshot, SnapshotKey, StopReason, KEY_LABEL,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -24,6 +24,23 @@ pub struct Seen {
     pub hold: Option<MoveKey>,
 }
 impl Seen {
+    /// A machine with all the `labels` its cloud reports, which name its key,
+    /// held for no move.
+    pub fn labelled<'a>(
+        id: impl Into<String>,
+        state: MachineState,
+        labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        let labels: Vec<_> = labels.into_iter().collect();
+        let key = labels.iter().find(|(name, _)| *name == KEY_LABEL);
+        Self {
+            id: id.into(),
+            key: key.and_then(|(_, key)| MachineKey::new(*key).ok()),
+            state,
+            labels: Labels::reported(labels),
+            hold: None,
+        }
+    }
     /// Whether it was stopped, or is on its way there: a cloud that refuses a
     /// second stop need not be asked for one.
     pub fn rests(&self) -> bool {

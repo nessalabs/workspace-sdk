@@ -11,8 +11,7 @@
 //! make one VM. Boat forgets it after a day; the label stays with the VM.
 //!
 //! Boat's backstop is a hard lifetime: a [`Lifetime::Idle`] is refused. A
-//! credential Boat refuses is mostly [`MachineError::Provider`], not
-//! [`MachineError::Unauthorized`]: [`BoatMachines`] does not tell them apart.
+//! credential Boat refuses in `connect` is [`MachineError::Provider`].
 use super::{
     account::BoatMachines,
     environment::{AdmissionRefusal, AdmissionRejection},
@@ -23,7 +22,7 @@ use super::{
 };
 use crate::{
     domain::machines::{
-        Backstop, Idempotency, Labels, Lifetime, Limits, MachineError, MachineKey, MachineRequest,
+        Backstop, Idempotency, Lifetime, Limits, MachineError, MachineKey, MachineRequest,
         MachineState, Made, Proven, RefusalCause, Refused, StopReason, KEY_LABEL,
     },
     ports::{IConnection, IMachineCloud, Seen, SocketForward, Submitted},
@@ -170,33 +169,20 @@ impl IMachineCloud for BoatCloud {
 
 /// `vm` as every cloud reports one.
 pub(super) fn seen(vm: Sandbox) -> Seen {
-    let labels = || {
-        vm.labels
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
+    let state = match vm.state {
+        SandboxState::Ready | SandboxState::Idle | SandboxState::Running => MachineState::Running,
+        SandboxState::Archiving => MachineState::Stopping,
+        SandboxState::Archived => MachineState::Stopped,
+        SandboxState::Error | SandboxState::Cancelled => MachineState::Failed,
+        SandboxState::Init
+        | SandboxState::Provisioning
+        | SandboxState::Provisioned
+        | SandboxState::Cloning
+        | SandboxState::Unknown => MachineState::Starting,
     };
-    Seen {
-        key: vm
-            .labels
-            .get(KEY_LABEL)
-            .and_then(|key| MachineKey::new(key).ok()),
-        labels: Labels::reported(labels()),
-        state: match vm.state {
-            SandboxState::Ready | SandboxState::Idle | SandboxState::Running => {
-                MachineState::Running
-            }
-            SandboxState::Archiving => MachineState::Stopping,
-            SandboxState::Archived => MachineState::Stopped,
-            SandboxState::Error | SandboxState::Cancelled => MachineState::Failed,
-            SandboxState::Init
-            | SandboxState::Provisioning
-            | SandboxState::Provisioned
-            | SandboxState::Cloning
-            | SandboxState::Unknown => MachineState::Starting,
-        },
-        hold: None,
-        id: vm.id,
-    }
+    let labels = vm.labels.iter();
+    let labels = labels.map(|(name, value)| (name.as_str(), value.as_str()));
+    Seen::labelled(vm.id, state, labels)
 }
 
 /// The seconds Boat lets a VM run, rounded up, so that it never stops one
@@ -251,6 +237,7 @@ pub(super) fn error(failure: MachineFailure) -> MachineError {
         MachineFailure::InvalidInput => MachineError::InvalidInput,
         // Only a roll back ends uncertain, and this adapter asks for none.
         MachineFailure::Provider | MachineFailure::CleanupUncertain => MachineError::Provider,
+        MachineFailure::Unauthorized => MachineError::Unauthorized,
         MachineFailure::Missing => MachineError::Missing,
         MachineFailure::EnvironmentUnavailable => MachineError::EnvironmentUnavailable,
         MachineFailure::AdmissionRejected(rejection) => {

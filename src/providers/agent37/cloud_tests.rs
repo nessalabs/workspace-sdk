@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    domain::machines::{MachineRef, Removal},
+    domain::machines::{Labels, MachineRef, Removal, KEY_LABEL},
     ports::IMachines,
     providers::{
         agent37::machines::tests::{instance, Server, DIGEST, KEY, TEMPLATE},

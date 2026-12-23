@@ -93,7 +93,7 @@ pub(super) async fn environment(
         .api
         .environments()
         .await
-        .map_err(|_| MachineFailure::Provider)?;
+        .map_err(|error| MachineFailure::of(&error))?;
     if response.extra.len() != 2
         || response.extra.get("ok") != Some(&Value::Bool(true))
         || response.extra.get("type").and_then(Value::as_str) != Some("environments.list")
@@ -491,10 +491,11 @@ pub(super) async fn info(boat: &Boat, vm: &str) -> Result<Value, MachineFailure>
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(MachineFailure::Missing);
     }
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(MachineFailure::Provider);
+    match response.status().as_u16() {
+        200 => bounded_json(boat, response, Stage::InfoBody).await,
+        401 | 403 => Err(MachineFailure::Unauthorized),
+        _ => Err(MachineFailure::Provider),
     }
-    bounded_json(boat, response, Stage::InfoBody).await
 }
 
 /// The SDK's Sandbox decoder ignores unknown fields. Read the actual JSON once

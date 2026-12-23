@@ -39,26 +39,27 @@ pub(super) async fn answer(
     Some((response.status(), body))
 }
 
-/// Whether a credential may be sent to `url`: it has `scheme`, or `plain` and
-/// a loopback address as its host.
+/// Whether a credential may be sent to `url`, the address of an API: it has
+/// `scheme`, or `plain` and a loopback address as its host, and nothing but a
+/// host, a port and a path.
 pub(super) fn private(url: &str, scheme: &str, plain: &str) -> bool {
-    url.starts_with(scheme) || loopback(url, plain)
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.host_str().is_some_and(|host| {
+                url.starts_with(scheme) || (url.starts_with(plain) && loopback(host))
+            })
+    })
 }
-/// Whether `url` has `scheme` and names a loopback address as its host.
-fn loopback(url: &str, scheme: &str) -> bool {
-    url.starts_with(scheme)
-        && reqwest::Url::parse(url).is_ok_and(|url| {
-            url.username().is_empty()
-                && url.password().is_none()
-                && url.host_str().is_some_and(|host| {
-                    host == "localhost"
-                        || host
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|address| address.is_loopback())
-                })
-        })
+fn loopback(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]

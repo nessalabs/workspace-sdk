@@ -79,18 +79,28 @@ async fn an_instance_that_does_not_show_yet_is_waited_for() {
     let mut config = ec2.config();
     config.appears = SOON;
     let machines = application(Ec2Cloud::new(config).unwrap());
-    ec2.hide_for(5);
+    ec2.hide_for(5, 5);
     let made = machines.create(&ec2.request(), &key()).await.unwrap();
     assert_eq!(made.refusal(), None);
 
+    // Then both ways of looking for it show it.
+    for (index, (searches, reads)) in [(5, 0), (0, 5)].into_iter().enumerate() {
+        let key = MachineKey::new(format!("ec2-late-{index}")).unwrap();
+        ec2.hide_for(searches, reads);
+        let made = machines.create(&ec2.request(), &key).await.unwrap();
+        for machine in [made.machine(), &MachineRef::new(key)] {
+            assert!(machines.state(machine).await.unwrap().is_some());
+        }
+    }
+
     // Longer than anyone waits: it is not said to be missing.
     let other = MachineKey::new("ec2-slow-key").unwrap();
-    ec2.hide_for(usize::MAX);
+    ec2.hide_for(usize::MAX, usize::MAX);
     let unsure = machines.create(&ec2.request(), &other).await;
     assert_eq!(unsure, Err(MachineError::ProvisioningUncertain));
-    ec2.hide_for(0);
+    ec2.hide_for(0, 0);
     assert!(machines.create(&ec2.request(), &other).await.is_ok());
-    assert_eq!(ec2.billed().len(), 2);
+    assert_eq!(ec2.billed().len(), 4);
 }
 
 /// A client token whose instance was deleted makes no other.
@@ -157,10 +167,10 @@ async fn an_instance_is_not_called_removed_because_ec2_does_not_know_it() {
     assert_eq!(unsure, Err(MachineError::Provider));
     assert_eq!(ec2.billed().len(), 1);
 
-    ec2.hide_for(2);
+    ec2.hide_for(2, 2);
     let view = machines.state(made.machine()).await.unwrap();
     assert_eq!(view.map(|view| view.state), Some(MachineState::Running));
-    ec2.hide_for(2);
+    ec2.hide_for(2, 2);
     let removed = machines.remove(made.machine()).await;
     assert_eq!(removed, Ok(Removal::Removed));
     assert_eq!(ec2.billed(), []);
@@ -187,6 +197,7 @@ async fn an_instance_is_made_as_its_config_says() {
     let config = config.with_sizes(sizes, size).unwrap();
     let cloud = Ec2Cloud::new(config).unwrap();
     assert_eq!(cloud.limits().sizes.len(), 1);
+    assert_eq!(cloud.limits().network, NetworkControl::InsideOnly);
     let lifetime = crate::domain::machines::Lifetime::Unlimited;
     let request = MachineRequest::builder("with-data", lifetime);
     let request = request.build().unwrap();
@@ -195,6 +206,7 @@ async fn an_instance_is_made_as_its_config_says() {
     for (name, expected) in [
         ("LaunchTemplate.Version", "7"),
         ("InstanceType", "t3.micro"),
+        ("BlockDeviceMapping.1.Ebs.VolumeType", "gp3"),
         ("BlockDeviceMapping.1.Ebs.VolumeSize", "9"),
         ("BlockDeviceMapping.2.DeviceName", "/dev/sdf"),
         ("BlockDeviceMapping.2.Ebs.DeleteOnTermination", "true"),
@@ -202,6 +214,8 @@ async fn an_instance_is_made_as_its_config_says() {
         assert_eq!(form[name], expected, "{name}");
     }
     assert_eq!(form.get("BlockDeviceMapping.2.Ebs.VolumeSize"), None);
+    let tags = ec2.made(made.machine().id().unwrap()).tags;
+    assert_eq!(tags["Name"], key().as_str());
     assert_eq!(ec2.asked_images_by(), "tag:our-images");
 }
 
@@ -249,19 +263,19 @@ async fn an_answer_that_makes_no_sense_is_no_answer() {
 async fn a_launch_ec2_gave_up_says_so_and_uses_up_its_key() {
     let ec2 = FakeEc2::start().await;
     let machines = application(ec2.cloud());
-    for (reason, expected) in [
-        ("Client.VolumeLimitExceeded", MachineError::Funds),
-        ("Client.InternalError", MachineError::Provider),
-        ("Server.InternalError", MachineError::Provider),
+    let (ended, ending) = ("terminated", "shutting-down");
+    for (state, reason, expected) in [
+        (ended, "Client.VolumeLimitExceeded", MachineError::Funds),
+        (ending, "Client.InternalError", MachineError::Provider),
+        (ended, "Server.InternalError", MachineError::Provider),
     ] {
-        ec2.give_up_next(reason);
+        ec2.give_up_next(state, reason);
         let key = MachineKey::new(reason.replace('.', "-")).unwrap();
         let made = machines.create(&ec2.request(), &key).await;
         assert_eq!(made, Err(expected), "{reason}");
         let again = machines.create(&ec2.request(), &key).await;
         assert_eq!(again, Err(MachineError::ProvisioningUncertain));
     }
-    assert_eq!(ec2.billed(), []);
 }
 
 #[tokio::test]

@@ -39,7 +39,7 @@ let cloud = FlyCloud::new(FlyConfig::new("team-machines", key)?.with_region("iad
 
 Use an app that holds nothing else: `list` shows every machine in it. The app's own secrets are withheld from the machines. The root disk is kept through a stop, but Fly calls that no safe place: it is not backed up, and Fly [may wipe it](https://community.fly.io/t/your-rootfs-reboot-resistant-try-persist-rootfs/26146) for maintenance or recovery. Keep nothing there that is not also somewhere else. Fly does not say before a machine is made whether an image exists, so `prepare` checks only the image's form and the app.
 
-While Fly cannot reach the host of a machine, it leaves out what the machine was made with. If it does not say the labels either, `state`, `list` and `remove` answer `Provider` until it does, because the machine could be any key's.
+While Fly cannot reach the host of a machine, it leaves out what the machine was made with, and may not say the labels either. The machine is then still found by its key, because its name is made from the key. Asked for by its saved id, or listed with the others, it is answered as `Provider`, because the machine could be any key's.
 
 ## EC2
 
@@ -50,7 +50,7 @@ let cloud = Ec2Cloud::new(config.with_subnets(subnets)?)?;
 
 The launch template says what a request does not: security groups, the instance role, and whether programs in the instance may reach the metadata service, which answers with the variables. Images are the account's own, tagged `workspace_sdk_image` with the template a request names, and need a program that reads the user data (`export NAME='value'` lines, at most 16 KiB) at the first start. The image's volumes, the root and any other, are encrypted and deleted with the instance. A volume that the launch template adds is not covered: it would stay and cost money, so let the template name none.
 
-For a while EC2 may not know an instance it just made. The adapter waits until a new one can be found, asks three times before it believes that one is gone, and never takes a deletion EC2 refused as done.
+For a while EC2 may not know an instance it just made. The adapter waits until a new one can be found, asks three times before it believes that one is gone, and never takes a deletion EC2 refused as done. A search by key is asked once: if `create` was cut off a moment ago, `remove` with the key alone can answer `NotFound` too early, so look with `list` a little later, as after every creation without an answer.
 
 EC2 remembers a client token only within one availability zone. A `create` that is repeated after the subnets or the default version of the launch template changed can therefore make a second instance, which `remove` finds by its key and deletes too. Name one version with `with_launch_template_version`, and change it or take a subnet away when no `create` waits to be repeated.
 

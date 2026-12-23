@@ -129,10 +129,10 @@ struct Account {
     tokens: HashMap<(Option<String>, String), (Form, String)>,
     next: usize,
     refuse_next: Option<(u16, &'static str)>,
-    /// Reads that do not show the newest instance yet.
-    hidden_for: usize,
-    /// Accept the next creation and then end it for this reason.
-    give_up_next: Option<&'static str>,
+    /// Searches that do not show the newest instance yet, and reads by id.
+    hidden: (usize, usize),
+    /// Accept the next creation, then leave it in this state for this reason.
+    give_up_next: Option<(&'static str, &'static str)>,
     /// The filter images were last looked for with.
     images_by: String,
     credentials: Option<AwsCredentials>,
@@ -209,9 +209,9 @@ impl Account {
         self.tokens.insert(token, (form, made.id.clone()));
         let mut answer = made;
         answer.state = "pending".into();
-        if let Some(reason) = self.give_up_next.take() {
+        if let Some((state, reason)) = self.give_up_next.take() {
             let made = self.one(&answer.id).unwrap();
-            (made.state, made.reason) = ("terminated".into(), Some(reason));
+            (made.state, made.reason) = (state.into(), Some(reason));
         }
         let set = format!("<instancesSet>{}</instancesSet>", answer.xml());
         answered("RunInstances", &set)
@@ -254,8 +254,12 @@ impl Account {
         Ok(())
     }
     fn describe(&mut self, form: &Form) -> Response {
-        let hidden = usize::from(self.hidden_for > 0);
-        self.hidden_for = self.hidden_for.saturating_sub(1);
+        let left = match form.contains_key("InstanceId.1") {
+            true => &mut self.hidden.1,
+            false => &mut self.hidden.0,
+        };
+        let hidden = usize::from(*left > 0);
+        *left = left.saturating_sub(1);
         let shown = &self.instances[..self.instances.len() - hidden.min(self.instances.len())];
         if let Some(id) = form.get("InstanceId.1") {
             // The two may not be used together.
@@ -446,9 +450,9 @@ impl FakeEc2 {
     pub(super) fn refuse_next(&self, status: u16, code: &'static str) {
         self.account.lock().unwrap().refuse_next = Some((status, code));
     }
-    /// Accept the next creation and then end it for this reason.
-    pub(super) fn give_up_next(&self, reason: &'static str) {
-        self.account.lock().unwrap().give_up_next = Some(reason);
+    /// Accept the next creation, then leave it in this state for this reason.
+    pub(super) fn give_up_next(&self, state: &'static str, reason: &'static str) {
+        self.account.lock().unwrap().give_up_next = Some((state, reason));
     }
     /// Take only `credentials` from now on.
     pub(super) fn take_only(&self, credentials: AwsCredentials) {
@@ -458,9 +462,10 @@ impl FakeEc2 {
     pub(super) fn asked_images_by(&self) -> String {
         self.account.lock().unwrap().images_by.clone()
     }
-    /// Do not show the newest instance in this many reads.
-    pub(super) fn hide_for(&self, reads: usize) {
-        self.account.lock().unwrap().hidden_for = reads;
+    /// Do not show the newest instance in this many searches, nor in this many
+    /// reads by its id.
+    pub(super) fn hide_for(&self, searches: usize, reads: usize) {
+        self.account.lock().unwrap().hidden = (searches, reads);
     }
 }
 

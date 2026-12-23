@@ -48,6 +48,7 @@ pub(super) fn failure(failure: MachineFailure) -> Error {
         }
         MachineFailure::CleanupUncertain => provider("Boat did not confirm a deletion"),
         MachineFailure::AdmissionRejected(rejection) => provider(&rejection.to_string()),
+        MachineFailure::Unauthorized => provider("Boat refused the account's credential"),
         MachineFailure::Provider => provider("Boat failed, refused or timed out"),
     }
 }
