@@ -612,11 +612,19 @@ impl Git {
         disk: &Disk,
     ) -> Result<()> {
         let now = self.refs(at)?;
-        let elsewhere = if back {
-            self.checked_out_elsewhere(at)?
-        } else {
-            BTreeSet::new()
-        };
+        let mut needed = BTreeSet::new();
+        if back {
+            needed = self.checked_out_elsewhere(at)?;
+            // Someone may have switched this folder to a branch that would go.
+            if let Head::Branch(own) = self.head(at)? {
+                if changes
+                    .get(&own)
+                    .is_some_and(|change| change.from.is_none())
+                {
+                    needed.insert(own);
+                }
+            }
+        }
         // Git keeps no `a` beside an `a/b`.
         let taken = |name: &str| {
             let blocks = |one: &str, other: &str| {
@@ -625,7 +633,10 @@ impl Git {
                     .is_some_and(|rest| rest.starts_with('/'))
             };
             now.keys().any(|other| {
-                let goes = changes.get(other).is_some_and(|c| c.from.is_none());
+                let goes = !needed.contains(other)
+                    && changes
+                        .get(other)
+                        .is_some_and(|c| c.from.is_none() && c.to.as_ref() == now.get(other));
                 !goes && (blocks(name, other) || blocks(other, name))
             })
         };
@@ -640,7 +651,7 @@ impl Git {
             if is == to.as_ref() {
                 continue;
             }
-            if back && (elsewhere.contains(name) || (to.is_some() && taken(name))) {
+            if back && (needed.contains(name) || (to.is_some() && taken(name))) {
                 // Someone else needs it as it is now.
                 continue;
             }
@@ -867,7 +878,8 @@ impl Git {
     }
 
     /// The branches that other worktrees of the same repository have checked
-    /// out.
+    /// out. Also one whose folder is not where it was: it may only have been
+    /// renamed, or be on a disk that is not there now.
     pub fn checked_out_elsewhere(&self, at: &Path) -> Result<BTreeSet<String>> {
         // One whose `.git` is kept elsewhere is listed by where that is.
         let own = [
@@ -1038,8 +1050,10 @@ fn state_files(places: &Places) -> Result<BTreeMap<String, PathBuf>> {
     Ok(found)
 }
 fn has_hooks(folder: &Path) -> Result<bool> {
-    if present(folder)?.is_none_or(|found| !found.is_dir()) {
-        return Ok(false);
+    match present(folder)? {
+        Some(found) if found.is_symlink() => return Ok(true),
+        Some(found) if found.is_dir() => {}
+        _ => return Ok(false),
     }
     for child in fs::read_dir(folder)? {
         if Path::new(&child?.file_name()).extension() != Some(OsStr::new("sample")) {

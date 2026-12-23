@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
+    io::{self, ErrorKind},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
@@ -151,18 +152,28 @@ pub(crate) fn is_linked_worktree(root: &Path, path: &str) -> Result<bool> {
     }
     Ok(present(&own.join("commondir"))?.is_some())
 }
-/// Whether a repository or a worktree is somewhere in the folder at `at`.
+/// Whether a repository or a worktree is somewhere in the folder at `at`. A
+/// folder that nobody may read counts, because it cannot be told.
 pub(crate) fn holds_repository(at: &Path) -> Result<bool> {
+    if !present(at)?.is_some_and(|found| found.is_dir()) {
+        return Ok(false);
+    }
+    match names_git(at) {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(true),
+        found => Ok(found?),
+    }
+}
+fn names_git(at: &Path) -> io::Result<bool> {
     let mut waiting = vec![at.to_owned()];
     while let Some(folder) = waiting.pop() {
-        if !present(&folder)?.is_some_and(|found| found.is_dir()) {
-            continue;
-        }
-        if present(&folder.join(".git"))?.is_some() {
-            return Ok(true);
-        }
         for child in fs::read_dir(&folder)? {
-            waiting.push(child?.path());
+            let child = child?;
+            if child.file_name() == ".git" {
+                return Ok(true);
+            }
+            if child.file_type()?.is_dir() {
+                waiting.push(child.path());
+            }
         }
     }
     Ok(false)
@@ -224,7 +235,8 @@ impl Copied {
         }
     }
 }
-/// A name for all that is in a `.git`. Any write in it gives another one.
+/// A name for all that is in a `.git`. Whatever changes the size or the time of
+/// a file in it gives another one, but what git keeps for its own speed.
 pub(crate) fn stamp(git_dir: &Path) -> Result<String> {
     let mut text = Vec::new();
     for (path, what) in inventory(git_dir)? {

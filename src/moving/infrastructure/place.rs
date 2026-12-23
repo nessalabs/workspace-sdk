@@ -72,9 +72,8 @@ impl Plan {
                 settings: BTreeMap::new(),
                 stashes: None,
             };
-            if stays {
-                not_elsewhere(git, root, wanted, &changes)?;
-            } else {
+            not_elsewhere(git, &root.join(&wanted.path), wanted, &changes)?;
+            if !stays {
                 changes.settings = plan(&based.settings, &there.settings, &wanted.settings)?;
                 changes.stashes = stash_plan(&based.stashes, &there.stashes, &wanted.stashes)?;
             }
@@ -286,7 +285,7 @@ impl Arrival<'_> {
             self.root,
             &self.plan.before,
             &BTreeSet::new(),
-            Compare::Everything,
+            Compare::Replaced,
             &look,
             &self.control.disk,
         )?;

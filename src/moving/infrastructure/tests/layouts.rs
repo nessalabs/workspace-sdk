@@ -362,6 +362,123 @@ async fn giving_up_leaves_branches_that_other_worktrees_need() {
 }
 
 #[tokio::test]
+async fn giving_up_does_not_wait_for_a_branch_that_took_the_name_of_another() {
+    type Use = fn(&Path);
+    let uses: [Use; 2] = [
+        |at| drop(git(at, &["checkout", "-q", "topic/two"])),
+        |at| {
+            git(at, &["checkout", "-q", "topic/two"]);
+            commit(at, "someone");
+            git(at, &["checkout", "-q", "feature"]);
+        },
+    ];
+    for used in uses {
+        let lab = Lab::new();
+        first(&lab.a);
+        git(&lab.a, &["branch", "topic"]);
+        let out = worktree(&lab, &lab.a);
+        lab.carry("one", &lab.a, &lab.b).await.unwrap();
+        git(&lab.b, &["branch", "-m", "topic", "topic/two"]);
+        write(&lab.b, "y", "1");
+        commit(&lab.b, "from the box");
+        let before = git(&lab.a, &["rev-parse", "main"]);
+        let from = Hooked::new(&lab.b).before("unchanged", move || {
+            used(&out);
+            Err(MoveError::Lost)
+        });
+        let answer = lab.mover.carry(&key("two"), &from, &open(&lab.a)).await;
+        answer.unwrap_err();
+        lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+        assert_eq!(git(&lab.a, &["rev-parse", "main"]), before);
+        assert_eq!(git(&lab.a, &["status", "--short"]), "");
+        git(&lab.a, &["rev-parse", "topic/two"]);
+        assert_eq!(open(&lab.a).kept().await.unwrap(), [key("two")]);
+    }
+}
+
+#[tokio::test]
+async fn giving_up_leaves_the_branch_this_folder_was_switched_to() {
+    let lab = Lab::new();
+    first(&lab.a);
+    worktree(&lab, &lab.a);
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    git(&lab.b, &["checkout", "-q", "-b", "fresh"]);
+    write(&lab.b, "y", "1");
+    commit(&lab.b, "from the box");
+    let flushes = AtomicU64::new(0);
+    let crash: Fault = Arc::new(move |step| {
+        if step == "flush" && flushes.fetch_add(1, Ordering::SeqCst) >= 3 {
+            return Err(io::Error::other("a crash"));
+        }
+        Ok(())
+    });
+    let to = open_with(&lab.a, Some(crash));
+    let answer = lab.mover.carry(&key("two"), &open(&lab.b), &to).await;
+    assert!(matches!(answer, Err(MoveError::Disk(_))), "{answer:?}");
+    git(&lab.a, &["checkout", "-q", "-f", "fresh"]);
+    lab.give_up("two", &lab.b, &lab.a).await.unwrap();
+    let on = git(&lab.a, &["log", "-1", "--format=%s"]);
+    assert_eq!(on.trim(), "from the box");
+    assert_eq!(open(&lab.a).kept().await.unwrap(), [key("two")]);
+}
+
+#[tokio::test]
+async fn a_worktree_that_was_renamed_is_still_in_use() {
+    let lab = Lab::new();
+    first(&lab.a);
+    let out = worktree(&lab, &lab.a);
+    fs::rename(&out, lab.at.path().join("renamed")).unwrap();
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    git(&lab.b, &["checkout", "-q", "feature"]);
+    write(&lab.b, "y", "1");
+    commit(&lab.b, "from the box");
+    git(&lab.b, &["checkout", "-q", "main"]);
+    let answer = lab.carry("two", &lab.b, &lab.a).await;
+    let branch = Refusal::CheckedOutElsewhere("refs/heads/feature".into());
+    assert_eq!(answer.unwrap_err(), MoveError::Refused(branch));
+}
+
+#[tokio::test]
+async fn a_branch_made_at_the_source_is_seen_wherever_its_repository_is_kept() {
+    let lab = Lab::new();
+    let kept = lab.at.path().join("kept.git");
+    let at = kept.to_str().unwrap();
+    git(
+        &lab.a,
+        &["init", "-q", "-b", "main", "--separate-git-dir", at],
+    );
+    commit(&lab.a, "first");
+    let there = lab.a.clone();
+    let from = Hooked::new(&lab.a).before("unchanged", move || {
+        git(&there, &["branch", "late"]);
+        Ok(())
+    });
+    let answer = lab.mover.carry(&key("one"), &from, &open(&lab.b)).await;
+    assert!(matches!(answer, Err(MoveError::Changed(_))), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_folder_nobody_may_read_is_named_when_it_would_lose_its_place() {
+    let lab = Lab::new();
+    repository(&lab.a);
+    write(&lab.a, ".gitignore", "db/data\n");
+    write(&lab.a, "db/readme", "1");
+    write(&lab.a, "db/data/x", "1");
+    commit(&lab.a, "first");
+    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    fs::remove_dir_all(lab.b.join("db")).unwrap();
+    mode(&lab.a, "db/data", 0);
+    let may_read = fs::read_dir(lab.a.join("db/data")).is_ok();
+    let answer = lab.carry("two", &lab.b, &lab.a).await;
+    mode(&lab.a, "db/data", 0o755);
+    // Root may read everything.
+    if !may_read {
+        let own = Refusal::OwnFile("db/data".into());
+        assert_eq!(answer.unwrap_err(), MoveError::Refused(own));
+    }
+}
+
+#[tokio::test]
 async fn a_hook_or_a_worktree_made_in_what_arrived_is_kept() {
     type Make = fn(&Path, &Path);
     let changes: [Make; 3] = [
@@ -421,7 +538,12 @@ async fn ordinary_ways_to_keep_a_repository_are_not_refused() {
     let lib = lab.a.join("lib");
     first(&lib);
     fs::remove_dir_all(worktree(&lab, &lib)).unwrap();
-    lab.carry("one", &lab.a, &lab.b).await.unwrap();
+    let (from, to) = (open(&lab.a), open(&lab.b));
+    let carried = lab.mover.carry(&key("one"), &from, &to).await;
+    let left = carried.unwrap().left_behind.unwrap();
+    assert!(left
+        .iter()
+        .any(|l| l.path == ".git/hooks" && l.why == Why::Hook));
     write(&lab.b, "lib/x", "2");
     commit(&lab.b.join("lib"), "second");
     lab.carry("two", &lab.b, &lab.a).await.unwrap();

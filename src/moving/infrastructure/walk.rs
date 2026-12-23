@@ -245,9 +245,12 @@ pub(crate) enum Compare {
     /// name where it is changed: fetching is allowed anywhere, and other
     /// worktrees share the branches.
     CheckedOut,
-    /// Also every other branch, tag and stash, unless the repository stays where
-    /// it is when something arrives. Branches of remotes are not work.
+    /// Also every other branch, tag and stash, unless other worktrees share
+    /// them. Branches of remotes are not work.
     Everything,
+    /// The same, for what is about to be replaced. A repository that stays where
+    /// it is may have got branches and stashes from the move itself.
+    Replaced,
 }
 
 /// The first difference between `root` and `expected`, if any. `look` is an
@@ -271,8 +274,11 @@ pub(crate) fn difference(
             return Ok(Some(joined(&repository.path, ".git")));
         }
         let now = git.read(&at, &repository.path, look, disk)?.repository;
-        let shared = repository.path.is_empty() && stays_in_place(git, root)?;
-        let everything = compare == Compare::Everything && !shared;
+        let everything = match compare {
+            Compare::CheckedOut => false,
+            Compare::Everything => !git.is_shared(&at)?,
+            Compare::Replaced => !(repository.path.is_empty() && stays_in_place(git, root)?),
+        };
         if let Some(what) = differing_repository(&now, repository, everything) {
             return Ok(Some(format!(
                 "{} ({what})",

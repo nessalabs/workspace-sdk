@@ -85,9 +85,10 @@ pub trait IFolder: Send + Sync {
     /// [`MoveError::HasWork`] unless the folder is empty or exactly what it was
     /// when its work last left it; [`MoveError::NoSpace`], where the history of
     /// repositories is not counted yet;
-    /// [`MoveError::Refused`] for names its disk cannot tell apart, or for a
-    /// branch that changed on both sides, or for a file of this machine's own in
-    /// the place of one that arrives. It stays held: give the move up to
+    /// [`MoveError::Refused`] for names its disk cannot tell apart; for a branch,
+    /// stash or setting that changed on both sides; for a file of this machine's
+    /// own in the place of one that arrives; or for a repository here that
+    /// cannot be replaced as it is kept. It stays held: give the move up to
     /// open it again.
     async fn need(&self, moving: &MoveKey, checkpoint: &Checkpoint) -> Result<Need, MoveError>;
 
@@ -122,8 +123,8 @@ pub trait IFolder: Send + Sync {
     /// # Errors
     /// [`MoveError::HasWork`] and [`MoveError::Disturbed`] when someone changed
     /// the folder meanwhile: [`Self::vacate`] puts back what was there and keeps
-    /// the change. [`MoveError::Refused`] when a branch or a file of this
-    /// machine's own came in the way meanwhile. [`MoveError::Busy`] when git
+    /// the change. [`MoveError::Refused`] when a branch or a setting changed here
+    /// too meanwhile, or a branch was checked out elsewhere. [`MoveError::Busy`] when git
     /// works in a repository here, or something in it changed while it was
     /// copied. [`MoveError::Damaged`] when
     /// received bytes did not survive on the disk: they are needed again.
@@ -145,7 +146,9 @@ pub trait IFolder: Send + Sync {
     ///
     /// # Errors
     /// [`MoveError::InvalidInput`] for a source that nothing left. After an
-    /// error it may still be held: ask again.
+    /// error it may still be held: ask again. [`MoveError::Busy`] also while git
+    /// holds the index of a repository that stays where it is, so that nothing
+    /// staged is written over.
     async fn vacate(&self, moving: &MoveKey, end: End) -> Result<(), MoveError>;
 
     /// The moves whose replaced files are still kept here.

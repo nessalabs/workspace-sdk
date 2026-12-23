@@ -119,7 +119,7 @@ That cannot be done where other worktrees need the same `.git` all the time. So 
 - Its settings stay as they are.
 - New stashes are added on top. None is removed, also when the move is given up.
 - Branches change in one step, and never one that another worktree has checked out.
-- What each branch was is kept under `refs/workspace-sdk`. Giving up puts the branches back. When someone changed one meanwhile, or has checked it out, theirs stays, and what it was is kept until `let_go`.
+- What each branch was is kept under `refs/workspace-sdk`. Giving up puts the branches back. When someone changed one meanwhile, or has checked it out, theirs stays, and what it was is kept until `let_go`. So does a new branch that this folder itself was switched to.
 - What someone committed there on no branch, or staged, is not written over: the move stops with `Disturbed`, and giving up keeps it. While git itself holds the index, for example during a `git commit`, the answer is `Busy`.
 
 A linked worktree inside the folder is another piece of work. It stays with everything in it, is named in `left_behind`, and its branch travels with the repository. While something arrives it is out of its place for a moment, like everything else that stays.
@@ -135,9 +135,9 @@ Before any file changes:
 - names that are not UTF-8, or that the destination's disk cannot tell apart, and more than 250,000 entries;
 - files their owner cannot read, folders their owner cannot open, and rules about what to ignore that cannot be read;
 - partial clones, and plain files that git would take for a repository without a `.git`, since its settings could run a program;
-- repositories kept in a way that could not come back whole: a repository deeper in the folder, or a submodule, that has other worktrees (`git worktree prune` forgets deleted ones that are locked); a submodule of a repository that has some; a submodule that names its repository by a full path or keeps it outside the repository around it; links in `.git`, but for its hooks; a worktree or submodule whose repository is not where it says; and objects borrowed from another repository by a relative path;
+- repositories kept in a way that could not come back whole: a repository deeper in the folder, or a submodule, that has other worktrees (a deleted one that was locked still counts until `git worktree unlock` and `git worktree prune`); a submodule of a repository that has some; a submodule that names its repository by a full path or keeps it outside the repository around it; links in `.git`, but for its hooks; a worktree or submodule whose repository is not where it says; and objects borrowed from another repository by a relative path;
 - a repository that other worktrees need here, or that holds a submodule that arrives, when it does not come back;
-- a branch, stash or setting that changed on both machines in different ways, or a branch that another worktree has checked out there;
+- a branch, stash or setting that changed on both machines in different ways, or a branch that another worktree has checked out there. One whose folder is gone counts until `git worktree prune`, since it may only have been renamed;
 - a file that arrives where the destination has another one of its own that never travels, or where a worktree or a repository of this machine's own would lose the folder it is in. Move that one away first.
 
 ## Which routes are real today
@@ -162,7 +162,7 @@ Before any file changes:
 - A file of a kind that never travels, such as a `.env` or build output, that someone makes in a destination during a transfer is kept with what was there before when it is in the way.
 - A linked worktree shares its branches and stashes with the others. What others changed is left alone when the moved work did not change it too. When it did, the move stops.
 - Both machines need git 2.31 or later.
-- The person's own settings stay in force. If one includes a file of the project (`include.path = ../.gitconfig`), what the other machine wrote in that file is in force too, as it would be after a `git pull`. The move itself runs no program such a file names.
+- The person's own settings stay in force. If one includes a file of the project (`include.path = ../.gitconfig`), what the other machine wrote in that file is in force too, as it would be after a `git pull`. The move itself runs no program such a file names, as long as git knows `GIT_NO_LAZY_FETCH`. Older versions, probably those before 2.45, can be made to fetch missing objects with a program of the file's choice.
 - A rebase that is under way can hold commands to run. They travel, and git runs them only when someone continues the rebase.
 
 ## Why not one of the other ways to copy files
