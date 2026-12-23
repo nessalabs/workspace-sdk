@@ -468,14 +468,14 @@ async fn a_folder_nobody_may_read_is_named_when_it_would_lose_its_place() {
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
     fs::remove_dir_all(lab.b.join("db")).unwrap();
     mode(&lab.a, "db/data", 0);
-    let may_read = fs::read_dir(lab.a.join("db/data")).is_ok();
+    // Root may read everything.
+    if fs::read_dir(lab.a.join("db/data")).is_ok() {
+        return;
+    }
     let answer = lab.carry("two", &lab.b, &lab.a).await;
     mode(&lab.a, "db/data", 0o755);
-    // Root may read everything.
-    if !may_read {
-        let own = Refusal::OwnFile("db/data".into());
-        assert_eq!(answer.unwrap_err(), MoveError::Refused(own));
-    }
+    let own = Refusal::OwnFile("db/data".into());
+    assert_eq!(answer.unwrap_err(), MoveError::Refused(own));
 }
 
 #[tokio::test]

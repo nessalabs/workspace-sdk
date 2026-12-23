@@ -2,7 +2,7 @@
 id: "folder-move"
 title: "Move the files of a piece of work"
 kind: "statechart"
-sourceRevision: "d6bd987633b0999e59c9fa713ca94c3354cc094d"
+sourceRevision: "c6316a77b78810ab6a7be7bd442d706724a3b764"
 status: "implemented"
 summary: "A project's folder is held on both machines, copied, compared, and
   then opened on one of them. Nothing is lost or mixed when a step fails."
@@ -18,9 +18,9 @@ sources:
 diagramLinks: { Decided: "machine-move" }
 model: { "spec": "tla/folder-move.tla", "config": "tla/folder-move.cfg" }
 modelCheck:
-  sourceRevision: "d6bd987633b0999e59c9fa713ca94c3354cc094d"
+  sourceRevision: "c6316a77b78810ab6a7be7bd442d706724a3b764"
   checker: tlc-1.7.4
-  date: 2026-12-23T12:38:47.007Z
+  date: 2026-12-23T14:01:42.886Z
   config: tla/folder-move.cfg
   modelDigest: a1da42d26c9ab64879b7eff8b6edeba96a730bdab27ea90838d207c4e4f5a3a9
   states: 366

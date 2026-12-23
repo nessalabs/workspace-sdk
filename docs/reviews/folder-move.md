@@ -14,6 +14,7 @@ An independent code-quality reviewer (Q) and a separate adversarial reviewer (A)
 | 2 | `3bf2c41` | 8 | 9 | Neither accepted | The repository that was there was changed where it is, so undoing it could go wrong in many ways |
 | 3 | `d54ad04` | 5 | 9 | A did not accept; Q accepted with two fixes | Each unusual way of keeping a repository was handled where it was met, and some were not |
 | 4 | `a292787` | 4 | 8 | The new structure held; A and Q accepted once the findings were fixed | Repositories that other worktrees share: undoing asked fewer questions than doing |
+| 5 | `b640405` | 0 | 4 | A and Q accepted once the findings were fixed | Which branches stay was decided twice when undoing, and one name stood for two ways of comparing |
 
 Each time the shared cause was changed instead of its cases:
 
@@ -35,7 +36,9 @@ Each time the shared cause was changed instead of its cases:
 | A `.git` with links to another one was changed through the copy | Fixed: refused before anything leaves |
 | After a crash, the move went on over work done since | Fixed: what was there is put back and looked at again |
 | In a repository that stays where it is, staged files and commits on no branch were written over after a crash, or while git held a lock | Fixed: one question is asked before every such write, and "it cannot be told" counts as someone's work |
-| Giving up took a branch away from another worktree, or failed for ever because of a new one | Fixed: such a branch is left alone, and what it was is kept |
+| Giving up took a branch away from another worktree or from the folder itself, or failed for ever because of a new one | Fixed: such a branch is left alone, and what it was is kept |
+| A worktree that had been renamed counted as deleted, and its branch moved under it | Fixed: refused until `git worktree prune` |
+| New branches at the source were not seen when its repository is kept outside the folder | Fixed: only other worktrees are a reason not to look |
 | Hooks and commits made in a repository that had just arrived were deleted by giving up | Fixed: everything in its `.git` is compared, not only what travels |
 | A worktree in an ignored folder lost its place when the folder did not come back | Fixed: refused |
 | A setting in a file of the project made git run a program during the move | Fixed: git is told not to look at signatures, the one way that was found |
@@ -43,7 +46,19 @@ Each time the shared cause was changed instead of its cases:
 
 ## Checks
 
-CHECKS
+All on Linux with git 2.43 and Rust 1.97, debug builds, without network. The version is the one the state page names; only a test changed after it.
+
+| Command | Result |
+| --- | --- |
+| The library's tests under `moving::`, as a user without special rights | 114 passed, 1 left out (it needs a small disk, next row) |
+| `a_disk_that_is_really_full` on a 40 MB disk | Passed |
+| `a_full_disk_at_any_step_leaves_what_was_there` with `MOVE_EVERY_STEP=1` | Passed |
+| `random_folders_arrive_whole_or_not_at_all` with `MOVE_SEEDS=3000..4000` | Passed: 955 moves arrived, 1,044 were given up and put back. Seeds 0 to 3,000 passed on the versions before |
+| 17 rules removed from the code, one at a time | A test failed for every one |
+| `check.mjs --models` and `probe-models.mjs` | Every rule of the seven models held, and every broken version was caught |
+| Every command of `scripts/quality-gate.sh`, one by one, except the two speed measurements of the runtime | Passed, except `terminal_path_search_skips_a_non_executable_shadow_before_a_valid_program`, which fails when run as root and passes as another user. It is not part of this change |
+
+Tests that call `ssh` need its client installed.
 
 ## Limits
 
