@@ -582,14 +582,14 @@ impl Arrival<'_> {
         let found = self.git.own_work(self.root, [wanted, before], &look, disk);
         disk.remove(&look)?;
         // One that git cannot read any more does not stop the rest.
-        let Some((files, objects)) = found.unwrap_or_default() else {
+        let Some(own) = found.unwrap_or_default() else {
             return Ok(());
         };
         let name = format!("{}/given-up", self.moving.as_str());
-        let objects = objects.iter().map(String::as_str).collect();
+        let objects = own.objects.iter().map(String::as_str).collect();
         self.git.protect(self.root, &name, &objects, disk)?;
         let keep = self.set_aside_as(OsStr::new("git"))?;
-        for (name, file) in files {
+        for (name, file) in own.files {
             let to = keep.join(name);
             fs::create_dir_all(to.parent().unwrap_or(&keep))?;
             if present(&file)?.is_some() {

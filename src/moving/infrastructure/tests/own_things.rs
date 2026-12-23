@@ -407,8 +407,11 @@ async fn the_destination_waits_for_its_programs_too() {
 #[tokio::test]
 async fn received_bytes_are_read_again_before_they_are_used() {
     let lab = Lab::new();
+    repository(&lab.a);
     write(&lab.a, "x", "the right bytes");
     write(&lab.a, "copy", "the right bytes");
+    commit(&lab.a, "first");
+    write(&lab.a, ".git/MERGE_MSG", "half a merge");
     let incoming = lab.b.join(".workspace-sdk/move/moves/move-one/incoming");
     let spoilt = AtomicBool::new(false);
     let to = Hooked::new(&lab.b).before("arrive", move || {
@@ -423,10 +426,14 @@ async fn received_bytes_are_read_again_before_they_are_used() {
     let answer = lab.mover.carry(&key("one"), &open(&lab.a), &to).await;
     assert!(matches!(answer, Err(MoveError::Damaged(_))), "{answer:?}");
     assert!(listing(&lab.b).is_empty());
-    lab.mover
-        .carry(&key("one"), &open(&lab.a), &to)
-        .await
-        .unwrap();
+    // Each is found, thrown away and sent again.
+    let from = open(&lab.a);
+    let mut again = 0;
+    while let Err(error) = lab.mover.carry(&key("one"), &from, &to).await {
+        assert!(matches!(error, MoveError::Damaged(_)), "{error}");
+        again += 1;
+        assert!(again < 9);
+    }
     same(&listing(&lab.a), &listing(&lab.b), "there");
 }
 

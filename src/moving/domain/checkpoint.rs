@@ -598,6 +598,15 @@ mod tests {
             }
         }))
         .is_err());
+        let mut twice = of(vec![folder("a")]);
+        for path in ["a", ""] {
+            let mut repository = repository();
+            repository.path = path.into();
+            twice.repositories.push(repository);
+        }
+        assert!(twice.check().is_err());
+        twice.repositories.reverse();
+        assert!(twice.check().is_ok());
         assert!(check(|r| r.head = Head::Branch("../x".into())).is_err());
         assert!(check(|r| r.head = Head::Commit("--all".into())).is_err());
     }

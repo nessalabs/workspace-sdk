@@ -381,6 +381,8 @@ mod tests {
                     if let State::Arriving { stage, .. } = ledger.state {
                         let done = matches!(ask, Ask::Release(_)) && opened;
                         assert!(!done || stage == Stage::Arrived);
+                        let left = matches!(ask, Ask::Vacate(_)) && next != ledger;
+                        assert!(!left || matches!(stage, Stage::Held | Stage::Checked));
                     }
                     if !seen.contains(&next) {
                         seen.push(next.clone());

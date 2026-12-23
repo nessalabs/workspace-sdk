@@ -44,6 +44,14 @@ pub(crate) struct Read {
     pub left_behind: Vec<LeftBehind>,
 }
 
+/// What someone checked out, staged or began in a repository.
+pub(crate) struct OwnWork {
+    /// git's files that say so, by their names there.
+    pub files: BTreeMap<String, PathBuf>,
+    /// Objects that maybe nothing else names.
+    pub objects: BTreeSet<String>,
+}
+
 /// What changes in one repository that is there already.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RepositoryPlan {
@@ -866,15 +874,14 @@ impl Git {
             .map(drop)
     }
     /// What someone checked out or staged at `at`, where that is neither what
-    /// `known` say nor a mix of them: files to keep, and objects nothing else
-    /// names any more.
+    /// `known` say nor a mix of them.
     pub fn own_work(
         &self,
         at: &Path,
         known: [&Repository; 2],
         look: &Path,
         disk: &Disk,
-    ) -> Result<Option<(BTreeMap<String, PathBuf>, BTreeSet<String>)>> {
+    ) -> Result<Option<OwnWork>> {
         let now = self.read(at, "", look, disk)?.repository;
         let listing = |r: &Repository| r.index.as_ref().map(|index| index.listing.clone());
         let is_known = known.iter().any(|r| r.head == now.head)
@@ -905,7 +912,7 @@ impl Git {
                 }
             }
         }
-        Ok(Some((files, objects)))
+        Ok(Some(OwnWork { files, objects }))
     }
     pub fn unprotect(&self, at: &Path, name: &str, disk: &Disk) -> Result<()> {
         let refs = self.lines(
