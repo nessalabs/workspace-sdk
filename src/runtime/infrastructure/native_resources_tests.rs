@@ -137,7 +137,7 @@ fn valid_gpu_output_larger_than_the_stream_send_buffer_is_collected_while_runnin
 #[test]
 fn complete_gpu_csv_requires_successful_exit_and_valid_utf8() {
     let observed = collect_gpus(
-        fixture("printf 'GPU fixture, 42\\n'"),
+        finite_output_fixture("printf 'GPU fixture, 42\\n'", 16),
         Duration::from_secs(2),
     );
     assert_eq!(observed.len(), 1);
@@ -149,7 +149,7 @@ fn complete_gpu_csv_requires_successful_exit_and_valid_utf8() {
     )
     .is_empty());
     assert!(collect_gpus(
-        fixture("printf 'GPU fixture, 42\\n'; printf '\\377'"),
+        finite_output_fixture("printf 'GPU fixture, 42\\n'; printf '\\377'", 17),
         Duration::from_secs(2)
     )
     .is_empty());
