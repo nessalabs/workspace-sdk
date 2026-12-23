@@ -1,0 +1,67 @@
+# Moving a project's folder between machines: quality and adversarial review
+
+## Scope
+
+The change against `main` at `8c9968e`: `src/moving`, `workspace-supervisor --serve-folder`, the names of secret files in `src/checkpoint/domain/secret_names.rs`, and the state page [folder-move](../state/folder-move.md) with its model.
+
+An independent code-quality reviewer (Q) and a separate adversarial reviewer (A) read each version. They were new subagents every time, worked in clones of their own, and never saw each other's findings. Codex was not available for this change.
+
+## Rounds
+
+| Round | Version | P1 | P2 | Decision | What was behind the findings |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `e8de2e5` | not counted | not counted | Neither accepted | What the disk and git can do was assumed instead of asked: crashes between two steps, rules from the other machine, files only staged |
+| 2 | `3bf2c41` | 8 | 9 | Neither accepted | The repository that was there was changed where it is, so undoing it could go wrong in many ways |
+| 3 | `d54ad04` | 5 | 9 | A did not accept; Q accepted with two fixes | Each unusual way of keeping a repository was handled where it was met, and some were not |
+| 4 | `a292787` | 4 | 8 | The new structure held; A and Q accepted once the findings were fixed | Repositories that other worktrees share: undoing asked fewer questions than doing |
+| 5 | `b640405` | 0 | 4 | A and Q accepted once the findings were fixed | Which branches stay was decided twice when undoing, and one name stood for two ways of comparing |
+
+Each time the shared cause was changed instead of its cases:
+
+- After round 1, every step is saved before it starts and has one that undoes it, and nothing that arrives is asked when a move is given up.
+- After round 2, a repository is prepared as a copy beside the old one, and the two change places by renaming.
+- After round 3, `layout.rs` alone decides whether a repository is copied, stays where it is, or cannot move at all. Both ends ask it before anything changes. A copy is compared with its original.
+
+## Findings that changed the design
+
+| Finding | Disposition |
+| --- | --- |
+| Stashes, commits or settings at the destination were lost or mixed when a move failed halfway | Fixed: the old `.git` is not touched, and is kept until `let_go` |
+| A setting the other machine sent could make git fail in the repository here, and giving up with it | Fixed: only the copy ever has it |
+| A machine that only said "working" kept the other one shut | Fixed: both are told at once, and one of them may be missing |
+| Work that had arrived could be replaced by a third folder | Fixed: a folder is replaced only while its work is away |
+| What someone changed in what had arrived was thrown away when rules ignored it | Fixed: every name counts, whatever is ignored |
+| git cleaning up during the copy left a broken repository that was called complete | Fixed: the original's files are compared before and after the copy, and before the swap |
+| Worktrees of a repository deeper in the folder lost their repository, or it could never be given up | Fixed: refused before anything leaves |
+| A `.git` with links to another one was changed through the copy | Fixed: refused before anything leaves |
+| After a crash, the move went on over work done since | Fixed: what was there is put back and looked at again |
+| In a repository that stays where it is, staged files and commits on no branch were written over after a crash, or while git held a lock | Fixed: one question is asked before every such write, and "it cannot be told" counts as someone's work |
+| Giving up took a branch away from another worktree or from the folder itself, or failed for ever because of a new one | Fixed: such a branch is left alone, and what it was is kept |
+| A worktree that had been renamed counted as deleted, and its branch moved under it | Fixed: refused until `git worktree prune` |
+| New branches at the source were not seen when its repository is kept outside the folder | Fixed: only other worktrees are a reason not to look |
+| Hooks and commits made in a repository that had just arrived were deleted by giving up | Fixed: everything in its `.git` is compared, not only what travels |
+| A worktree in an ignored folder lost its place when the folder did not come back | Fixed: refused |
+| A setting in a file of the project made git run a program during the move | Fixed: git is told not to look at signatures, the one way that was found |
+| The name of a setting can hold a token | Fixed: such a setting stays, and its name is not shown |
+
+## Checks
+
+All on Linux with git 2.43 and Rust 1.97, debug builds, without network. The version is the one the state page names; only a test changed after it.
+
+| Command | Result |
+| --- | --- |
+| The library's tests under `moving::`, as a user without special rights | 114 passed, 1 left out (it needs a small disk, next row) |
+| `a_disk_that_is_really_full` on a 40 MB disk | Passed |
+| `a_full_disk_at_any_step_leaves_what_was_there` with `MOVE_EVERY_STEP=1` | Passed |
+| `random_folders_arrive_whole_or_not_at_all` with `MOVE_SEEDS=3000..4000` | Passed: 955 moves arrived, 1,044 were given up and put back. Seeds 0 to 3,000 passed on the versions before |
+| 17 rules removed from the code, one at a time | A test failed for every one |
+| `check.mjs --models` and `probe-models.mjs` | Every rule of the seven models held, and every broken version was caught |
+| Every command of `scripts/quality-gate.sh`, one by one | Passed, except `terminal_path_search_skips_a_non_executable_shadow_before_a_valid_program`, which fails as root, because root passes over file permissions. It passes as root without that right (`setpriv --bounding-set=-dac_override,-dac_read_search`). It is not part of this change |
+
+Tests that call `ssh` need its client installed.
+
+## Limits
+
+- It never ran on a real cloud: that costs money and waits for the owner. Nor on macOS, on a disk without hard links, or through a real power cut. Crashes are simulated at every step, and by killing the processes at both ends.
+- What a program does in the folder in the moment between the last look and the swap is not seen by the move. It is in what is kept until `let_go`.
+- The limits of the design itself are on the [state page](../state/folder-move.md#limits-an-application-has-to-know).

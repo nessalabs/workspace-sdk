@@ -25,6 +25,8 @@ pub mod checkpoint;
 pub mod file_entry;
 pub mod reconciliation;
 pub mod restore;
+#[cfg(feature = "portability")]
+mod secret_names;
 pub mod tree_archive;
 
 #[cfg(feature = "portability")]
@@ -39,4 +41,6 @@ pub use reconciliation::{
     ConflictRecord, ConflictSide, Reconciliation, ReconciliationRef, ReconciliationStatus,
 };
 pub use restore::{RestoreReceipt, RestoreTreeReceipt};
+#[cfg(feature = "portability")]
+pub(crate) use secret_names::{never_carried_secret, SECRET_DIRECTORIES};
 pub use tree_archive::{TreeArchive, TreeArchiveEntry};

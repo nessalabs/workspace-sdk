@@ -18,6 +18,7 @@ diagramLinks:
   Evidence: verification-current
   Files: workspace-files
   Clouds: machine-key
+  Moving: folder-move
   Waking: machine-wake
 ---
 
@@ -30,6 +31,7 @@ flowchart TD
     Workspace --> Sync[File sync and handoff]
     Workspace --> Files[Browse and observe files]
     App --> Clouds[Machines on any cloud]
+    App --> Moving[Move a project between machines]
     Clouds --> Waking[Wake one and know it is ready]
     Files --> Editing[Managed local editing]
     Workspace --> Preparation[Runtime preparation]
@@ -55,6 +57,7 @@ Source checkpoint: inspected baseline `0b7bbc0a9be0cce0713df05be56f2a63d6c14c30`
 - If a file poll failed halfway, [retain the last complete view](directory-baseline.md).
 - If a run is Lost, [do not hand it off as stopped](handoff.md).
 - If a cloud machine's creation or removal had no answer, [ask again with its key](machine-key.md).
+- If a move between machines stopped halfway, [carry it again or give it up](folder-move.md). Both are safe.
 - If a cloud machine did not become ready, [know what was left running](machine-wake.md).
 - Compare [provider boundaries](providers.md) before promising isolation or deletion.
 - Keep [private receipts and leases](persistence.md) outside transferred projects.

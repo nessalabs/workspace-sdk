@@ -18,5 +18,7 @@ pub use domain::*;
 pub use infrastructure::{
     cleanup_transfer, export_remote_tree, import_remote_tree, GitCheckpointEngine,
 };
+#[cfg(all(feature = "portability", unix))]
+pub(crate) use infrastructure::{ignored, load_ignore};
 #[cfg(feature = "portability")]
 pub use ports::ICheckpointEngine;

@@ -2,7 +2,7 @@ use crate::supervisor::protocol::{SupervisorResponse, SupervisorValue};
 use crate::{Error, ProviderOptions, ResourceRequirements, Result};
 
 pub(in crate::providers) const MAX_CHUNK: usize = 256 * 1024;
-pub(in crate::providers) fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 pub(in crate::providers) fn validate_remote_path(value: &str) -> Result<()> {
