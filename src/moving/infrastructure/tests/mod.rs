@@ -2,6 +2,7 @@
 //! listing files and by asking git.
 mod git_cases;
 mod lab;
+mod layouts;
 mod line;
 mod named;
 mod own_things;

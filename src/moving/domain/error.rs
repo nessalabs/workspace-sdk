@@ -20,7 +20,8 @@ pub enum Refusal {
     #[error("its owner cannot read it: {0:?}")]
     Unreadable(String),
     /// This machine has a file of its own here, one that never travels, and
-    /// another one arrives with the same name. Move this machine's away first.
+    /// another one arrives with the same name, or the folder it is in did not
+    /// come back. Move this machine's away first.
     #[error("this machine keeps a file of its own here: {0:?}")]
     OwnFile(String),
     /// A folder that git would take for a repository although it has no
@@ -34,6 +35,15 @@ pub enum Refusal {
     /// missing cannot be carried.
     #[error("a partial clone cannot be moved: {0:?}")]
     PartialClone(String),
+    /// A repository is kept on the disk in a way that could not come back
+    /// whole, for example because a nested one has worktrees. This says which
+    /// and why.
+    #[error("a repository that cannot be moved as it is kept: {0}")]
+    Layout(String),
+    /// A `.gitignore` or `.workspaceignore` that cannot be read, so nobody
+    /// knows what stays.
+    #[error("rules about what to ignore that cannot be read: {0}")]
+    IgnoreRules(String),
     /// `.git` is a link or not a repository git can read, or the repository was
     /// made again in another format on the other machine.
     #[error("not a readable repository: {0:?}")]
@@ -55,10 +65,15 @@ pub enum Refusal {
 /// - [`Self::Lost`], [`Self::Busy`], [`Self::Damaged`], and [`Self::NoSpace`],
 ///   [`Self::Disk`], [`Self::Git`] and [`Self::Records`] once their cause is
 ///   gone: ask again.
-/// - [`Self::HasWork`] and [`Self::Refused`]: remove the cause and ask again. If
-///   the cause is in the source, the checkpoint is already taken: give up.
+/// - [`Self::HasWork`] and [`Self::Refused`]: remove the cause and ask again.
+///   If the destination refuses something of the source, give up: the
+///   checkpoint is taken already.
 /// - [`Self::Changed`] and [`Self::Disturbed`]: give up. What someone wrote is
 ///   kept.
+/// - [`Self::Held`]: end the other move first. [`Self::Away`]: work where it
+///   went, or bring it back.
+/// - [`Self::MoveEnded`] and [`Self::Decided`]: nothing is left to do.
+/// - [`Self::InvalidInput`]: neither helps, a program did something wrong.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[non_exhaustive]
 pub enum MoveError {

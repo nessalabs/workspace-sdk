@@ -4,6 +4,7 @@ mod control;
 mod disk;
 mod folder;
 mod git;
+mod layout;
 mod place;
 mod records;
 mod remote;

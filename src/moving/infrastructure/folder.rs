@@ -3,7 +3,7 @@ use super::{
     control::{Control, WorkPermit},
     disk::{digest_file, open_file, present, Disk},
     git::Git,
-    place::{keeps, note_repositories, tidy, unprotect, Arrival, Plan},
+    place::{keeps, note_protected, tidy, unprotect, Arrival, Plan},
     walk::{capture, difference, Compare},
 };
 use crate::{
@@ -181,7 +181,7 @@ impl Inner {
         }
         self.control.wait_for_work(self.stop_within)?;
         let keep = self.fresh(moving, "git")?;
-        let captured = capture(&self.git, &self.root, &keep, &self.control.disk)?;
+        let (captured, _) = capture(&self.git, &self.root, &keep, &self.control.disk)?;
         // What another machine would refuse is refused here.
         captured.check()?;
         super::wire::text(&captured)?;
@@ -358,7 +358,7 @@ impl Inner {
         self.control.wait_for_work(self.stop_within)?;
         let keep = self.fresh(moving, "git")?;
         let disk = &self.control.disk;
-        let before = capture(&self.git, &self.root, &keep, disk)?;
+        let (before, git_stays) = capture(&self.git, &self.root, &keep, disk)?;
         let last: Option<Checkpoint> = self.control.load(&self.control.path("last.json"))?;
         let nothing = Checkpoint {
             entries: vec![],
@@ -388,8 +388,15 @@ impl Inner {
             }
         }
         self.tells_names_apart(moving, incoming)?;
-        let plan = Plan::new(&self.root, &self.git, &base, before, incoming.clone())?;
-        note_repositories(&self.control, moving, &plan)?;
+        let plan = Plan::new(
+            &self.root,
+            &self.git,
+            &base,
+            before,
+            incoming.clone(),
+            git_stays,
+        )?;
+        note_protected(&self.control, moving, &plan)?;
         self.control.store(&self.of(moving, "plan.json"), &plan)?;
         self.control.change(|ledger| {
             ledger.stage(moving)?;
@@ -510,21 +517,33 @@ impl Inner {
 
     fn arrive(&self, moving: &MoveKey, packed: &Packed) -> Result<()> {
         let stage = self.control.ledger()?.stage(moving)?;
-        let plan = match stage {
-            Stage::Arrived => return Ok(()),
-            Stage::Undoing(_) => {
-                return Err(MoveError::InvalidInput("it is being put back".into()))
-            }
-            Stage::Held | Stage::Checked | Stage::Placing(_) => self.plan(moving)?,
-        };
+        if stage == Stage::Arrived {
+            return Ok(());
+        }
+        let plan = self.plan(moving)?;
         let arrival = self.arrival(moving, &plan);
-        let phase = if let Stage::Placing(phase) = stage {
-            phase
-        } else {
-            arrival.build(packed)?;
-            Phase::Refs
+        if let Stage::Placing(phase) = stage {
+            if phase > Phase::Clearing {
+                return arrival.place(phase);
+            }
+        }
+        // Not everything that was there is out of the way yet. Someone may have
+        // worked in it since, so it is put back and looked at again.
+        let saved = self.of(moving, "packed.json");
+        let packed = match stage {
+            Stage::Placing(phase) | Stage::Undoing(phase) => {
+                if phase > Phase::Clearing {
+                    return Err(MoveError::InvalidInput("it is being put back".into()));
+                }
+                arrival.nothing_new()?;
+                arrival.put_back(phase)?;
+                self.control.load(&saved)?.unwrap_or_default()
+            }
+            _ => packed.clone(),
         };
-        arrival.place(phase)
+        self.control.store(&saved, &packed)?;
+        arrival.build(&packed)?;
+        arrival.place(Phase::Refs)
     }
     fn arrival<'a>(&'a self, moving: &'a MoveKey, plan: &'a Plan) -> Arrival<'a> {
         Arrival {

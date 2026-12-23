@@ -2,6 +2,7 @@
 use super::{
     disk::{digest_file, present, Disk},
     git::Git,
+    layout::{is_linked_worktree, own_git_stays},
 };
 use crate::{
     checkpoint::{ignored, load_ignore},
@@ -91,7 +92,9 @@ pub(crate) fn walk(git: &Git, root: &Path) -> Result<Seen> {
             rules.git.clear();
         }
         let load = |name| {
-            load_ignore(&at, name).map_err(|error| MoveError::InvalidInput(error.to_string()))
+            load_ignore(&at, name).map_err(|error| {
+                Refusal::IgnoreRules(format!("{}: {error}", joined(&folder, name)))
+            })
         };
         rules.workspace.extend(load(".workspaceignore")?);
         if rules.repository.is_none() {
@@ -175,6 +178,9 @@ fn stays(
             return Ok(Some(Why::Secret));
         }
     }
+    if kind.is_dir() && is_linked_worktree(&full)? {
+        return Ok(Some(Why::Worktree));
+    }
     let rebuilt = kind.is_dir() && repository.is_none() && rebuilt_name(name);
     Ok(rebuilt.then_some(Why::Rebuilt))
 }
@@ -206,9 +212,16 @@ fn entry(child: &DirEntry, path: &str) -> Result<Option<Entry>> {
 }
 
 /// Take the checkpoint of `root`. Git's own files that travel are kept in
-/// `keep`.
-pub(crate) fn capture(git: &Git, root: &Path, keep: &Path, disk: &Disk) -> Result<Checkpoint> {
+/// `keep`. Also answers whether the folder's own repository stays where it is
+/// when something arrives.
+pub(crate) fn capture(
+    git: &Git,
+    root: &Path,
+    keep: &Path,
+    disk: &Disk,
+) -> Result<(Checkpoint, bool)> {
     let seen = walk(git, root)?;
+    let git_stays = own_git_stays(git, root, &seen.repositories)?;
     let mut left_behind = seen.left_behind;
     let mut repositories = Vec::new();
     for path in seen.repositories {
@@ -217,11 +230,12 @@ pub(crate) fn capture(git: &Git, root: &Path, keep: &Path, disk: &Disk) -> Resul
         repositories.push(read.repository);
     }
     left_behind.dedup();
-    Ok(Checkpoint {
+    let checkpoint = Checkpoint {
         entries: seen.entries.into_values().collect(),
         repositories,
         left_behind,
-    })
+    };
+    Ok((checkpoint, git_stays))
 }
 
 /// What of a repository has to be as the checkpoint says.

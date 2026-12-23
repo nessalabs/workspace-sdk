@@ -12,6 +12,7 @@ sources:
     "src/moving/domain/ledger.rs",
     "src/moving/application/mover.rs",
     "src/moving/infrastructure/folder.rs",
+    "src/moving/infrastructure/layout.rs",
     "src/moving/infrastructure/place.rs"
   ]
 diagramLinks: { Decided: "machine-move" }
@@ -68,7 +69,7 @@ stateDiagram-v2
 | FOLDER-001 | Programs work in at most one of the two folders. Each asks the folder itself, and gets a permit only while the folder is not held and its work has not left. | `OnlyOneWorks`, `WorksOnTheLatest` (controls `work-in-a-held-folder`, `open-the-folder-the-work-left`); `every_reachable_ledger_keeps_the_rules` |
 | FOLDER-002 | The checkpoint is taken after the folder was held and the last permit came back. | `OnlyOneWorks` (control `capture-while-someone-works`); `nothing_is_captured_while_a_program_works_and_none_starts_after` |
 | FOLDER-003 | The source's files, and what is checked out, staged and under way there, are compared with the checkpoint once more before the decision. So are its own branches, tags and stashes, unless other worktrees share them. A program that asked nobody, such as an editor, stops the move instead of losing what it wrote. | `NothingLeftBehind` (control `decide-without-another-look`); `a_file_that_changes_on_the_way_stops_the_move` |
-| FOLDER-004 | A checkpoint is put only into a folder that is empty, or that is exactly what it was when its work last left it. That is looked at twice: before anything is sent, and again when everything has been received. | `NothingReplaced` (controls `arrive-over-new-work`, `place-without-another-look`); `work_that_did_not_come_from_a_move_is_never_replaced`, `work_that_arrived_is_not_replaced_by_another_project`, `an_edit_at_the_destination_during_the_transfer_is_not_replaced` |
+| FOLDER-004 | A checkpoint is put only into a folder that is empty, or that is exactly what it was when its work last left it. That is looked at twice: before anything is sent, and again when everything has been received. After a crash before everything that was there is out of the way, it is put back and looked at again. | `NothingReplaced` (controls `arrive-over-new-work`, `place-without-another-look`); `work_that_did_not_come_from_a_move_is_never_replaced`, `work_that_arrived_is_not_replaced_by_another_project`, `an_edit_at_the_destination_during_the_transfer_is_not_replaced`, `work_done_after_a_crash_is_not_replaced` |
 | FOLDER-005 | One decision is saved for each move, by the `Mover`, before either folder is told. The first one saved stands. Then both are told at once, and neither waits for the other. | `OnlyOneWorks` (control `decide-twice`); `two_decisions_at_once_save_one`, `neither_end_waits_for_the_other_to_be_told` |
 | FOLDER-006 | "Moved" is decided only after everything is in place and was compared with the checkpoint. | `PutBackWhole`, `WorksOnTheLatest` (control `decide-before-it-is-in-place`); `an_edit_while_everything_is_put_in_place_stops_the_move`; the random folders below |
 | FOLDER-007 | An ended move stays ended in both folders. A request that comes late answers `MoveEnded` and changes nothing. A key is for one direction: asked the other way round, both folders refuse. | `NeverStuck` (controls `forget-an-ended-departure`, `forget-an-ended-arrival`); `a_request_that_comes_after_the_end_changes_nothing`, `a_key_is_not_used_for_the_way_back` |
@@ -109,27 +110,34 @@ A history that was cut short (`git clone --depth`) arrives as short as it is. On
 
 ## How a repository is replaced
 
-When the work comes back, the destination has an older version of the same repository. It is not changed. Its `.git` is copied beside it, with links to the same objects so that the copy is quick and small. The copy gets the new commits, branches, stashes and settings, and what is staged. Then the two change places by renaming, together with the files. Giving up only renames them back, so nothing that arrived can damage what was there, and hooks, sign-ins and logs of branches are in both. The old `.git` is kept until `let_go`. A submodule comes along with the `.git` that holds it.
+When the work comes back, the destination has an older version of the same repository. It is not changed. Its `.git` is copied beside it. Files of commits are written once, so the copy links to the same ones and is quick and small. The copy gets the new commits, branches, stashes and settings, and what is staged. Then it is made sure that nothing in the original changed since the copy began: not a setting or a hook, and that git did not clean it up or add a worktree. If something did, the answer is `Busy`, and asking again makes a new copy. Then the two change places by renaming, together with the files.
 
-A linked worktree, or a repository that has some, cannot be copied like that: the other worktrees need the same `.git` all the time. It is changed where it is, but only in ways that take nothing away:
+Giving up only renames them back, so nothing that arrived can damage what was there. The old `.git` is kept until `let_go`. A submodule comes along with the `.git` that holds it.
+
+That cannot be done where other worktrees need the same `.git` all the time. So the folder's own repository stays where it is when it has other worktrees, is one, or is kept outside the folder. It is changed only in ways that take nothing away:
 
 - Its settings stay as they are.
 - New stashes are added on top. None is removed, also when the move is given up.
 - Branches change in one step, and never one that another worktree has checked out.
-- What each branch was is kept under `refs/workspace-sdk/kept`. Giving up puts the branches back. When someone changed one meanwhile, theirs stays, and what it was is kept until `let_go`.
+- What each branch was is kept under `refs/workspace-sdk`. Giving up puts the branches back. When someone changed one meanwhile, theirs stays, and what it was is kept until `let_go`. So is what someone committed on no branch, or staged.
 
-Checked by `other_worktrees_can_be_used_at_every_step`, `stashes_that_worktrees_share_are_only_added_to`, `a_branch_someone_changed_meanwhile_hides_no_commit`, `a_branch_checked_out_elsewhere_during_the_transfer_is_not_moved` and `a_submodule_goes_there_and_comes_back`.
+A linked worktree inside the folder is another piece of work. It stays with everything in it, is named in `left_behind`, and its branch travels with the repository. While something arrives it is out of its place for a moment, like everything else that stays.
+
+`layout.rs` is the one place that decides which of the two a repository is, or that it is neither. Both ends ask it before anything changes, so a repository that could not come back does not leave.
+
+Checked by `what_could_not_come_back_does_not_leave`, `cleaning_up_during_the_copy_makes_it_start_again`, `what_changes_in_a_repository_after_the_copy_is_not_lost`, `a_worktree_that_is_added_after_the_copy_keeps_its_repository`, `a_worktree_in_the_folder_stays_with_its_work`, `other_worktrees_can_be_used_at_every_step`, `stashes_that_worktrees_share_are_only_added_to`, `a_branch_someone_changed_meanwhile_hides_no_commit`, `work_on_no_branch_in_a_shared_repository_is_kept`, `a_branch_checked_out_elsewhere_during_the_transfer_is_not_moved` and `a_submodule_goes_there_and_comes_back`.
 
 ## What is refused
 
 Before any file changes:
 
 - names that are not UTF-8, or that the destination's disk cannot tell apart, and more than 250,000 entries;
-- files their owner cannot read, and folders their owner cannot open;
+- files their owner cannot read, folders their owner cannot open, and rules about what to ignore that cannot be read;
 - partial clones, and plain files that git would take for a repository without a `.git`, since its settings could run a program;
-- a submodule that names its repository by a full path in the folder, or that keeps it in the folder but not in the `.git` of the repository it belongs to;
+- repositories kept in a way that could not come back whole: a repository deeper in the folder, or a submodule, that has other worktrees; a submodule of a repository that has some; a submodule that names its repository by a full path or keeps it outside the repository around it; links in `.git`, but in its hooks; and objects borrowed from another repository by a relative path;
+- a repository that other worktrees need here, or that holds a submodule that arrives, when it does not come back;
 - a branch, stash or setting that changed on both machines in different ways, or a branch that another worktree has checked out there;
-- a file that arrives where the destination has another one of its own that never travels. Move that one away first.
+- a file that arrives where the destination has another one of its own that never travels, or where a worktree in the folder has lost the folder it is in. Move that one away first.
 
 ## Which routes are real today
 

@@ -155,6 +155,10 @@ pub enum Why {
     Setting,
     /// A hook, which would run on the other machine.
     Hook,
+    /// A linked worktree inside the folder: another piece of work, on a branch
+    /// of its own. Its commits travel with the repository it belongs to, if
+    /// that does, and what is not committed there stays.
+    Worktree,
 }
 
 /// Something that did not travel.
@@ -255,13 +259,11 @@ impl Checkpoint {
     }
     /// The blobs of git's own files.
     pub(crate) fn git_files(&self) -> impl Iterator<Item = &Blob> {
-        self.repositories.iter().flat_map(|r| {
-            r.index
-                .iter()
-                .map(|index| &index.file)
-                .chain(r.state.iter().map(|file| &file.blob))
-                .chain(&r.shallow)
-        })
+        self.repositories.iter().flat_map(Repository::git_files)
+    }
+    /// The paths of all repositories.
+    pub(crate) fn repository_paths(&self) -> BTreeSet<String> {
+        self.repositories.iter().map(|r| r.path.clone()).collect()
     }
     /// The repository at `path`.
     pub fn repository(&self, path: &str) -> Option<&Repository> {
@@ -306,6 +308,10 @@ impl Checkpoint {
             }
         }
         let mut repositories = BTreeSet::new();
+        // One around another comes first, and is made first.
+        if !self.repositories.is_sorted_by(|a, b| a.path < b.path) {
+            return Err(invalid("repositories", "not in order"));
+        }
         for repository in &self.repositories {
             if !folders.contains(repository.path.as_str()) || !repositories.insert(&repository.path)
             {
@@ -353,6 +359,13 @@ impl Checkpoint {
 }
 
 impl Repository {
+    /// The blobs of its own files.
+    pub(crate) fn git_files(&self) -> impl Iterator<Item = &Blob> {
+        let index = self.index.iter().map(|index| &index.file);
+        index
+            .chain(self.state.iter().map(|file| &file.blob))
+            .chain(&self.shallow)
+    }
     /// Every object that has to exist for it, with all they refer to.
     pub(crate) fn tips(&self) -> BTreeSet<&str> {
         let head = match &self.head {

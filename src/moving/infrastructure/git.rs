@@ -47,13 +47,11 @@ pub(crate) struct Read {
 /// What changes in one repository that is there already.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RepositoryPlan {
-    /// Other worktrees share it, or it is kept outside the folder. It is
-    /// changed where it is. Any other repository is changed in a copy, which
-    /// then takes its place.
-    pub in_place: bool,
     pub refs: BTreeMap<String, Change<String>>,
+    /// Nothing for one that stays where it is.
     pub settings: BTreeMap<String, Change<Vec<String>>>,
-    /// `None` when the source did not change them.
+    /// `None` when the source did not change them, or for one that stays where
+    /// it is: there they are only added to.
     pub stashes: Option<Change<Stashes>>,
 }
 
@@ -709,13 +707,19 @@ impl Git {
         if changes.is_empty() {
             return Ok(());
         }
-        let file = self.places(at)?.shared.join("config");
-        let name = file
-            .to_str()
-            .ok_or_else(|| Refusal::Name(file.to_string_lossy().into()))?;
+        let places = self.places(at)?;
+        let file = places.shared.join("config");
+        // A sparse checkout is written in the second one, which wins.
+        let mut files = Vec::new();
+        for file in [&file, &places.own.join("config.worktree")] {
+            if present(file)?.is_some() {
+                let name = file.to_str().map(str::to_owned);
+                files.push(name.ok_or_else(|| Refusal::Name(file.to_string_lossy().into()))?);
+            }
+        }
         let mut added = String::new();
         for (key, change) in changes {
-            if change.from.is_some() {
+            for name in files.iter().filter(|_| change.from.is_some()) {
                 disk.step("git config")?;
                 let output = self.ask(at, &["config", "--file", name, "--unset-all", key], b"")?;
                 // 5: it is not in this file.
@@ -779,7 +783,7 @@ impl Git {
         Ok(())
     }
     /// Set where the history is cut. Nothing says it is not cut at all.
-    pub fn cut_at(&self, at: &Path, shallow: &[u8], disk: &Disk) -> Result<()> {
+    fn cut_at(&self, at: &Path, shallow: &[u8], disk: &Disk) -> Result<()> {
         let file = self.places(at)?.shared.join("shallow");
         if shallow.is_empty() {
             disk.remove(&file)
@@ -815,60 +819,6 @@ impl Git {
         }
         self.cut_at(at, left.as_bytes(), disk)
     }
-    /// Copy what is at `from`, the `.git` of a repository, to `to`. Neither git
-    /// nor Git LFS writes to an object it has, so the two share those files.
-    pub fn copy(from: &Path, to: &Path, disk: &Disk) -> Result<()> {
-        let mut waiting = vec![(from.to_owned(), to.to_owned(), false)];
-        while let Some((from, to, is_object)) = waiting.pop() {
-            disk.step("git copy")?;
-            let Some(found) = present(&from)? else {
-                continue;
-            };
-            if from.extension() == Some(OsStr::new("lock")) {
-                return Err(MoveError::Busy(format!("git holds {}", from.display())));
-            }
-            if found.is_dir() {
-                fs::create_dir(&to)?;
-                fs::set_permissions(&to, found.permissions())?;
-                for child in fs::read_dir(&from)? {
-                    let name = child?.file_name();
-                    let is_object = (is_object || name == "objects") && name != "info";
-                    waiting.push((from.join(&name), to.join(&name), is_object));
-                }
-            } else if found.is_symlink() {
-                std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
-            } else if found.is_file() && !(is_object && fs::hard_link(&from, &to).is_ok()) {
-                fs::copy(&from, &to)?;
-            }
-        }
-        Ok(())
-    }
-    /// Whether the repository at `at` has to be changed where it is. The
-    /// repositories at `copied` are not.
-    pub fn is_in_place(&self, at: &Path, root: &Path, copied: &[PathBuf]) -> Result<bool> {
-        if self.is_shared(at)? {
-            return Ok(true);
-        }
-        let link = at.join(".git");
-        if present(&link)?.is_some_and(|found| found.is_dir()) {
-            return Ok(false);
-        }
-        // A submodule's is kept in the repository it is a part of.
-        let own = fs::canonicalize(self.places(at)?.own)?;
-        let inside = |folder: &Path| own.starts_with(folder.join(".git"));
-        if !copied.iter().any(|other| inside(other)) {
-            return if own.starts_with(root) && !inside(root) {
-                Err(Refusal::Repository(at.to_string_lossy().into_owned()).into())
-            } else {
-                Ok(true)
-            };
-        }
-        let written = read_small(&link)?.unwrap_or_default();
-        if written.starts_with(b"gitdir: /") {
-            return Err(Refusal::Repository(at.to_string_lossy().into_owned()).into());
-        }
-        Ok(false)
-    }
     /// Whether other worktrees share this repository's branches and stashes.
     pub fn is_shared(&self, at: &Path) -> Result<bool> {
         let listed = self.lines(at, &["worktree", "list", "--porcelain"])?;
@@ -882,12 +832,16 @@ impl Git {
     /// The branches that other worktrees of the same repository have checked
     /// out.
     pub fn checked_out_elsewhere(&self, at: &Path) -> Result<BTreeSet<String>> {
-        let own = fs::canonicalize(at)?;
+        // One whose `.git` is kept elsewhere is listed by where that is.
+        let own = [
+            fs::canonicalize(at)?,
+            fs::canonicalize(self.places(at)?.own)?,
+        ];
         let mut elsewhere = BTreeSet::new();
         let mut here = false;
         for line in self.lines(at, &["worktree", "list", "--porcelain"])? {
             if let Some(path) = line.strip_prefix("worktree ") {
-                here = fs::canonicalize(path).is_ok_and(|path| path == own);
+                here = fs::canonicalize(path).is_ok_and(|path| own.contains(&path));
             } else if let Some(branch) = line.strip_prefix("branch ").filter(|_| !here) {
                 elsewhere.insert(branch.to_owned());
             }
@@ -910,6 +864,48 @@ impl Git {
         disk.step("git protect")?;
         self.run(at, &["update-ref", "--stdin", "-z"], batch.as_bytes())
             .map(drop)
+    }
+    /// What someone checked out or staged at `at`, where that is neither what
+    /// `known` say nor a mix of them: files to keep, and objects nothing else
+    /// names any more.
+    pub fn own_work(
+        &self,
+        at: &Path,
+        known: [&Repository; 2],
+        look: &Path,
+        disk: &Disk,
+    ) -> Result<Option<(BTreeMap<String, PathBuf>, BTreeSet<String>)>> {
+        let now = self.read(at, "", look, disk)?.repository;
+        let listing = |r: &Repository| r.index.as_ref().map(|index| index.listing.clone());
+        let is_known = known.iter().any(|r| r.head == now.head)
+            && (now.index.is_none() || known.iter().any(|r| listing(r) == listing(&now)))
+            && now
+                .state
+                .iter()
+                .all(|file| known.iter().any(|r| r.state.contains(file)));
+        if is_known {
+            return Ok(None);
+        }
+        let places = self.places(at)?;
+        let mut files = state_files(&places)?;
+        let mut objects = BTreeSet::new();
+        for name in ["HEAD", "index"] {
+            files.insert(name.to_owned(), places.own.join(name));
+        }
+        if let Head::Commit(commit) = now.head {
+            objects.insert(commit);
+        }
+        let committed: BTreeSet<_> = self.committed(at)?.into_values().collect();
+        for line in self.names(at, &["ls-files", "--stage", "-z"])? {
+            let line = String::from_utf8_lossy(&line).into_owned();
+            let mut words = line.split(' ');
+            if let (Some(mode), Some(object)) = (words.next(), words.next()) {
+                if mode != "160000" && !committed.contains(object) {
+                    objects.insert(object.to_owned());
+                }
+            }
+        }
+        Ok(Some((files, objects)))
     }
     pub fn unprotect(&self, at: &Path, name: &str, disk: &Disk) -> Result<()> {
         let refs = self.lines(

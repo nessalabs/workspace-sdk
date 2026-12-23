@@ -4,6 +4,7 @@ use super::{
     control::{Control, CONTROL},
     disk::{digest_file, open_file, present},
     git::{kept_bytes, Git, RepositoryPlan, Stashes},
+    layout::{needs, own_git_stays, Copied},
     walk::{difference, has_strays, joined, Compare},
 };
 use crate::{
@@ -16,11 +17,14 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+
+/// Says that a repository keeps commits for a move.
+const PROTECTED: &str = "protected.json";
 
 type Result<T> = std::result::Result<T, MoveError>;
 
@@ -33,6 +37,10 @@ pub(crate) struct Plan {
     pub before: Checkpoint,
     /// What changes in the repositories that are there already, by path.
     repositories: BTreeMap<String, RepositoryPlan>,
+    /// Whether the folder's own repository is changed where it is, because other
+    /// worktrees need it all the time. Any other is changed in a copy, which
+    /// then takes its place.
+    git_stays: bool,
     /// What stays on this machine and goes back to where it was.
     pub locals: BTreeSet<String>,
 }
@@ -45,9 +53,14 @@ impl Plan {
         base: &Checkpoint,
         before: Checkpoint,
         incoming: Checkpoint,
+        git_stays: bool,
     ) -> Result<Self> {
+        let refused = |path: &str, why: &str| Refusal::Layout(format!("{path}: {why}"));
+        if git_stays && incoming.repository("").is_none() {
+            return Err(refused(".", "other worktrees need it, and it did not come back").into());
+        }
+        let there_all = before.repository_paths();
         let mut repositories = BTreeMap::new();
-        let mut copied = Vec::new();
         for wanted in &incoming.repositories {
             let Some(there) = before.repository(&wanted.path) else {
                 continue;
@@ -56,23 +69,23 @@ impl Plan {
             if there.format != wanted.format {
                 return Err(Refusal::Repository(wanted.path.clone()).into());
             }
-            let at = root.join(&wanted.path);
-            let in_place = git.is_in_place(&at, root, &copied)?;
-            let changes = RepositoryPlan {
-                in_place,
+            if let Some(outer) = needs(root, &wanted.path, &there_all)? {
+                if incoming.repository(&outer).is_none() {
+                    let why = "the repository it is kept in did not come back";
+                    return Err(refused(&wanted.path, why).into());
+                }
+            }
+            let stays = git_stays && wanted.path.is_empty();
+            let mut changes = RepositoryPlan {
                 refs: plan(&based.refs, &there.refs, &wanted.refs)?,
-                settings: plan(&based.settings, &there.settings, &wanted.settings)?,
-                // Where others share them they are only added to.
-                stashes: if in_place {
-                    None
-                } else {
-                    stash_plan(&based.stashes, &there.stashes, &wanted.stashes)?
-                },
+                settings: BTreeMap::new(),
+                stashes: None,
             };
-            if in_place {
-                not_elsewhere(git, &at, wanted, &changes)?;
+            if stays {
+                not_elsewhere(git, root, wanted, &changes)?;
             } else {
-                copied.push(at);
+                changes.settings = plan(&based.settings, &there.settings, &wanted.settings)?;
+                changes.stashes = stash_plan(&based.stashes, &there.stashes, &wanted.stashes)?;
             }
             repositories.insert(wanted.path.clone(), changes);
         }
@@ -81,14 +94,14 @@ impl Plan {
             incoming,
             before,
             repositories,
+            git_stays,
             locals,
         })
     }
-    /// The repositories that are changed where they are, by path.
-    fn in_place(&self) -> impl Iterator<Item = (&String, &RepositoryPlan)> {
-        self.repositories
-            .iter()
-            .filter(|(_, changes)| changes.in_place)
+    /// The repository that is changed where it is, if any.
+    fn staying(&self) -> Option<(&Repository, &RepositoryPlan)> {
+        let found = self.incoming.repository("").zip(self.repositories.get(""));
+        found.filter(|_| self.git_stays)
     }
     /// Files the destination has already, by their contents.
     pub fn own_files(&self) -> BTreeMap<&Blob, &str> {
@@ -151,7 +164,11 @@ fn locals(root: &Path, before: &Checkpoint, incoming: &Checkpoint) -> Result<BTr
     let mut locals = BTreeSet::new();
     while let Some((path, why)) = waiting.pop() {
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        if !is_real_folder(root, folder)? || !(folder.is_empty() || is_folder(folder)) {
+        let is_there = is_real_folder(root, folder)?;
+        if is_there && !folder.is_empty() && !is_folder(folder) && why == Why::Worktree {
+            return Err(Refusal::OwnFile(path).into());
+        }
+        if !is_there || !(folder.is_empty() || is_folder(folder)) {
             continue;
         }
         let at = root.join(&path);
@@ -218,25 +235,35 @@ impl Arrival<'_> {
     /// Build everything beside the folder, so that what can fail fails before
     /// anything in it changes.
     pub fn build(&self, packed: &Packed) -> Result<()> {
+        let there = self.plan.before.repository_paths();
+        if own_git_stays(self.git, self.root, &there)? != self.plan.git_stays {
+            return Err(MoveError::HasWork(".git (worktrees)".into()));
+        }
         let disk = &self.control.disk;
         let new = self.at("new");
         disk.remove(&new)?;
         disk.folder(&new)?;
         self.files(&new)?;
         let mut made = Vec::new();
+        let mut copies = Vec::new();
         for wanted in &self.plan.incoming.repositories {
             let pack = packed
                 .get(&wanted.path)
                 .map(|blob| self.received(blob))
                 .transpose()?;
-            self.check_state(wanted)?;
+            // git's own files have all to be there.
+            for blob in wanted.git_files() {
+                self.received(blob)?;
+            }
             let at = new.join(&wanted.path);
             match self.plan.repositories.get(&wanted.path) {
-                Some(changes) if changes.in_place => {
+                Some(_) if self.plan.git_stays && wanted.path.is_empty() => {
                     self.join(wanted, pack.as_deref())?;
                     continue;
                 }
-                Some(changes) => self.renew(&at, wanted, changes, pack.as_deref())?,
+                Some(changes) => {
+                    copies.push(self.renew(&at, wanted, changes, pack.as_deref())?);
+                }
                 None => self.make(&at, wanted, pack.as_deref())?,
             }
             let look = self.fresh("look")?;
@@ -250,11 +277,11 @@ impl Arrival<'_> {
             }
         }
         disk.flush(&new)?;
-        self.look_again()
+        self.look_again(&copies)
     }
     /// What is about to be replaced has to be what was written down. Copying
     /// took a while, and an editor asks nobody.
-    fn look_again(&self) -> Result<()> {
+    fn look_again(&self, copies: &[Copied]) -> Result<()> {
         let look = self.fresh("look")?;
         let found = difference(
             self.git,
@@ -266,7 +293,10 @@ impl Arrival<'_> {
             &self.control.disk,
         )?;
         self.control.disk.remove(&look)?;
-        found.map_or(Ok(()), |found| Err(MoveError::HasWork(found)))
+        if let Some(found) = found {
+            return Err(MoveError::HasWork(found));
+        }
+        copies.iter().try_for_each(Copied::still_the_same)
     }
     fn fresh(&self, name: &str) -> Result<PathBuf> {
         let folder = self.at(name);
@@ -334,24 +364,12 @@ impl Arrival<'_> {
         }
         Ok(())
     }
-    /// The git files of `wanted` have all to be there.
-    fn check_state(&self, wanted: &Repository) -> Result<()> {
-        let index = wanted.index.iter().map(|index| &index.file);
-        for blob in index
-            .chain(wanted.state.iter().map(|file| &file.blob))
-            .chain(&wanted.shallow)
-        {
-            self.received(blob)?;
-        }
-        Ok(())
-    }
     /// A repository the destination does not have.
     fn make(&self, at: &Path, wanted: &Repository, pack: Option<&Path>) -> Result<()> {
         let disk = &self.control.disk;
         self.git.create(at, &wanted.format, disk)?;
         let none = BTreeMap::new();
         let changes = RepositoryPlan {
-            in_place: false,
             refs: plan(&none, &none, &wanted.refs)?,
             settings: plan(&BTreeMap::new(), &BTreeMap::new(), &wanted.settings)?,
             stashes: Some(Change {
@@ -369,10 +387,11 @@ impl Arrival<'_> {
         wanted: &Repository,
         changes: &RepositoryPlan,
         pack: Option<&Path>,
-    ) -> Result<()> {
+    ) -> Result<Copied> {
         let there = self.root.join(&wanted.path).join(".git");
-        Git::copy(&there, &at.join(".git"), &self.control.disk)?;
-        self.fill(at, wanted, changes, pack)
+        let copied = Copied::new(&there, &at.join(".git"), &self.control.disk)?;
+        self.fill(at, wanted, changes, pack)?;
+        Ok(copied)
     }
     fn fill(
         &self,
@@ -403,15 +422,14 @@ impl Arrival<'_> {
     /// Until its refs change nothing else sees them.
     fn join(&self, wanted: &Repository, pack: Option<&Path>) -> Result<()> {
         let disk = &self.control.disk;
-        let at = self.root.join(&wanted.path);
-        if let Some(before) = self.plan.before.repository(&wanted.path) {
+        if let Some(before) = self.plan.before.repository("") {
             self.git
-                .protect(&at, self.moving.as_str(), &before.tips(), disk)?;
+                .protect(self.root, self.moving.as_str(), &before.tips(), disk)?;
         }
         if let Some(pack) = pack {
-            self.git.unpack(&at, pack, disk)?;
+            self.git.unpack(self.root, pack, disk)?;
         }
-        self.git.complete(&at, wanted, &self.at("incoming"))
+        self.git.complete(self.root, wanted, &self.at("incoming"))
     }
 
     /// Go on from `phase` until everything is in place, and compare it.
@@ -420,15 +438,12 @@ impl Arrival<'_> {
             self.advance(Stage::Placing(phase))?;
             match phase {
                 Phase::Refs => {
-                    for (path, changes) in self.plan.in_place() {
-                        let Some(wanted) = self.plan.incoming.repository(path) else {
-                            continue;
-                        };
-                        let at = self.root.join(path);
+                    if let Some((wanted, changes)) = self.plan.staying() {
                         let disk = &self.control.disk;
-                        not_elsewhere(self.git, &at, wanted, changes)?;
-                        self.git.change_refs(&at, &changes.refs, false, disk)?;
-                        self.git.add_stashes(&at, &wanted.stashes, disk)?;
+                        not_elsewhere(self.git, self.root, wanted, changes)?;
+                        self.git
+                            .change_refs(self.root, &changes.refs, false, disk)?;
+                        self.git.add_stashes(self.root, &wanted.stashes, disk)?;
                     }
                 }
                 Phase::Clearing => {
@@ -439,8 +454,8 @@ impl Arrival<'_> {
                 Phase::Filling => self.shift_all(&self.at("new"), self.root)?,
                 Phase::Locals => {
                     let old = self.at("old");
-                    for path in self.returning() {
-                        self.shift(&old.join(&path), &self.root.join(&path))?;
+                    for path in &self.plan.locals {
+                        self.shift(&old.join(path), &self.root.join(path))?;
                     }
                 }
                 Phase::Git => self.check_out(&self.plan.incoming, &self.at("incoming"))?,
@@ -468,14 +483,17 @@ impl Arrival<'_> {
     /// back and reads what this machine wrote down: whatever arrived, it can be
     /// undone.
     pub fn put_back(&self, phase: Phase) -> Result<()> {
+        if phase == Phase::Git {
+            self.keep_own_work()?;
+        }
         for phase in Phase::ALL.into_iter().rev().filter(|next| *next <= phase) {
             self.advance(Stage::Undoing(phase))?;
             match phase {
                 Phase::Git => self.check_out(&self.plan.before, &self.at("git"))?,
                 Phase::Locals => {
                     let old = self.at("old");
-                    for path in self.returning() {
-                        let (from, to) = (self.root.join(&path), old.join(&path));
+                    for path in &self.plan.locals {
+                        let (from, to) = (self.root.join(path), old.join(path));
                         // One that never came back, or that someone deleted,
                         // does not stop the rest.
                         if present(&from)?.is_some() && present(&to)?.is_none() {
@@ -491,7 +509,7 @@ impl Arrival<'_> {
                         .load(&self.at("made.json"))?
                         .unwrap_or_default();
                     let disk = &self.control.disk;
-                    let stays = self.root_is_in_place();
+                    let stays = self.plan.git_stays;
                     if has_strays(
                         self.git,
                         self.root,
@@ -531,10 +549,9 @@ impl Arrival<'_> {
                     self.shift_all(&old, self.root)?;
                 }
                 Phase::Refs => {
-                    for (path, changes) in self.plan.in_place() {
-                        let at = self.root.join(path);
+                    if let Some((_, changes)) = self.plan.staying() {
                         let disk = &self.control.disk;
-                        self.git.change_refs(&at, &changes.refs, true, disk)?;
+                        self.git.change_refs(self.root, &changes.refs, true, disk)?;
                     }
                 }
             }
@@ -544,45 +561,68 @@ impl Arrival<'_> {
     }
 
     fn check_out(&self, wanted: &Checkpoint, kept: &Path) -> Result<()> {
-        for (path, _) in self.plan.in_place() {
-            if let Some(wanted) = wanted.repository(path) {
-                let at = self.root.join(path);
-                self.git.check_out(&at, wanted, kept, &self.control.disk)?;
+        match wanted.repository("").filter(|_| self.plan.git_stays) {
+            Some(wanted) => self
+                .git
+                .check_out(self.root, wanted, kept, &self.control.disk),
+            None => Ok(()),
+        }
+    }
+    /// What someone committed on no branch, staged or began in a repository that
+    /// stays where it is. It is about to be written over.
+    fn keep_own_work(&self) -> Result<()> {
+        let Some((wanted, _)) = self.plan.staying() else {
+            return Ok(());
+        };
+        let Some(before) = self.plan.before.repository("") else {
+            return Ok(());
+        };
+        let disk = &self.control.disk;
+        let look = self.fresh("look")?;
+        let found = self.git.own_work(self.root, [wanted, before], &look, disk);
+        disk.remove(&look)?;
+        // One that git cannot read any more does not stop the rest.
+        let Some((files, objects)) = found.unwrap_or_default() else {
+            return Ok(());
+        };
+        let name = format!("{}/given-up", self.moving.as_str());
+        let objects = objects.iter().map(String::as_str).collect();
+        self.git.protect(self.root, &name, &objects, disk)?;
+        let keep = self.set_aside_as(OsStr::new("git"))?;
+        for (name, file) in files {
+            let to = keep.join(name);
+            fs::create_dir_all(to.parent().unwrap_or(&keep))?;
+            if present(&file)?.is_some() {
+                fs::copy(&file, &to)?;
             }
         }
         Ok(())
     }
-    /// Whether every ref that was changed where it is, is what it was. One
-    /// that someone else changed meanwhile is left to them, and then what it
-    /// was stays kept.
-    pub fn is_put_back(&self) -> Result<bool> {
-        for (path, changes) in self.plan.in_place() {
-            if !self.git.has_refs(&self.root.join(path), &changes.refs)? {
-                return Ok(false);
+    /// Make sure that nobody made something new where part of what was there is
+    /// out of the way.
+    pub fn nothing_new(&self) -> Result<()> {
+        for name in names(&self.at("old"))? {
+            if present(&self.root.join(&name))?.is_some() {
+                return Err(MoveError::HasWork(name.to_string_lossy().into_owned()));
             }
         }
-        Ok(true)
+        Ok(())
     }
-    /// What goes back to its place. Nothing in it is in another part of it.
-    fn returning(&self) -> Vec<String> {
-        let repositories = self
-            .plan
-            .in_place()
-            .filter(|(path, _)| !path.is_empty())
-            .map(|(path, _)| joined(path, ".git"));
-        repositories
-            .chain(self.plan.locals.iter().cloned())
-            .collect()
+    /// Whether everything of a repository that stays where it is, is what it
+    /// was. A branch that someone else changed meanwhile is left to them, and
+    /// then what it was stays kept. So does what someone did here.
+    pub fn is_put_back(&self) -> Result<bool> {
+        match self.plan.staying() {
+            Some((_, changes)) => Ok(present(&self.at("given-up"))?.is_none()
+                && self.git.has_refs(self.root, &changes.refs)?),
+            None => Ok(true),
+        }
     }
-    /// The names in the folder, but a `.git` that is changed where it is: other
-    /// worktrees need it all the time.
+    /// The names in the folder, but a `.git` that stays where it is.
     fn names_here(&self) -> Result<Vec<OsString>> {
         let mut names = names(self.root)?;
-        names.retain(|name| !(name == ".git" && self.root_is_in_place()));
+        names.retain(|name| !(name == ".git" && self.plan.git_stays));
         Ok(names)
-    }
-    fn root_is_in_place(&self) -> bool {
-        self.plan.in_place().any(|(path, _)| path.is_empty())
     }
     /// Move everything in `from` to `to`, but what stays where it is.
     fn shift_all(&self, from: &Path, to: &Path) -> Result<()> {
@@ -608,17 +648,20 @@ impl Arrival<'_> {
     fn set_aside(&self, name: &OsString) -> Result<()> {
         self.set_aside_from(self.root, name)
     }
-    fn set_aside_from(&self, from: &Path, name: &OsString) -> Result<()> {
+    fn set_aside_from(&self, from: &Path, name: &OsStr) -> Result<()> {
+        let to = self.set_aside_as(name)?;
+        self.control.disk.shift(&from.join(name), &to)
+    }
+    /// A place for something called `name` that is kept.
+    fn set_aside_as(&self, name: &OsStr) -> Result<PathBuf> {
         let given_up = self.at("given-up");
-        fs::create_dir_all(&given_up)?;
-        for n in 0.. {
-            let to = given_up.join(format!("{n}")).join(name);
-            if present(&to)?.is_none() {
-                fs::create_dir_all(given_up.join(format!("{n}")))?;
-                return self.control.disk.shift(&from.join(name), &to);
-            }
+        let mut n = 0;
+        while present(&given_up.join(format!("{n}")).join(name))?.is_some() {
+            n += 1;
         }
-        Ok(())
+        let folder = given_up.join(format!("{n}"));
+        fs::create_dir_all(&folder)?;
+        Ok(folder.join(name))
     }
 }
 
@@ -650,7 +693,7 @@ pub(crate) fn tidy(control: &Control, moving: &MoveKey) -> Result<()> {
             if fs::read_dir(own.join(&name))?.next().is_none() {
                 fs::remove_dir(own.join(&name))?;
             }
-        } else if name != "repositories.json" {
+        } else if name != PROTECTED {
             control.disk.remove(&own.join(&name))?;
         }
     }
@@ -662,29 +705,25 @@ pub(crate) fn tidy(control: &Control, moving: &MoveKey) -> Result<()> {
 /// Whether something is still kept of `moving`.
 pub(crate) fn keeps(control: &Control, moving: &MoveKey) -> Result<bool> {
     let own = control.of(moving);
-    for name in ["old", "given-up", "repositories.json"] {
+    for name in ["old", "given-up", PROTECTED] {
         if present(&own.join(name))?.is_some() {
             return Ok(true);
         }
     }
     Ok(false)
 }
-/// Save which repositories that are changed where they are keep the commits
-/// they had before `moving`.
-pub(crate) fn note_repositories(control: &Control, moving: &MoveKey, plan: &Plan) -> Result<()> {
-    let paths: Vec<_> = plan.in_place().map(|(path, _)| path).collect();
-    if paths.is_empty() {
-        return Ok(());
+/// Save that the folder's own repository keeps the commits it had before
+/// `moving`, if it is changed where it is.
+pub(crate) fn note_protected(control: &Control, moving: &MoveKey, plan: &Plan) -> Result<()> {
+    if plan.git_stays {
+        control.store(&control.of(moving).join(PROTECTED), &true)?;
     }
-    control.store(&control.of(moving).join("repositories.json"), &paths)
+    Ok(())
 }
 pub(crate) fn unprotect(root: &Path, git: &Git, control: &Control, moving: &MoveKey) -> Result<()> {
-    let noted = control.of(moving).join("repositories.json");
-    for path in control.load::<Vec<String>>(&noted)?.unwrap_or_default() {
-        let at = root.join(path);
-        if present(&at)?.is_some() && Git::is_repository(&at)? {
-            git.unprotect(&at, moving.as_str(), &control.disk)?;
-        }
+    let noted = control.of(moving).join(PROTECTED);
+    if present(&noted)?.is_some() && Git::is_repository(root)? {
+        git.unprotect(root, moving.as_str(), &control.disk)?;
     }
     control.disk.remove(&noted)
 }
