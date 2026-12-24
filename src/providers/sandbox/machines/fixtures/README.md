@@ -22,11 +22,17 @@ particular, an environment's `access` is a ResourceAccess object, while a VM's
 credential flags; admission verifies agreement with the declared flags.
 Boat later added `network`, `null` for its default network; admission accepts
 only that value.
+A sandbox answer later gained `network` too: an object, whose default is
+`source: default`, open both ways, with an empty `allow`. The value in
+`boat-v1-sandbox.json` was read from two stopped VMs on 2026-12-24; for a running VM there is only Boat's
+documentation, which lets `apiBound` be true or false. Admission
+accepts the default, `null`, or no `network` at all, and refuses any other policy.
 No environment contents, secret files, repository data or live identifiers were
 copied into this fixture.
 
 The provider's published schema and credential-profile documentation define
 personal ResourceAccess, immutable environment versions and the explicit
 `credentialProfileId: null` default profile. The currently returned `effective`
-shape is additionally pinned by this observed fixture; extra fields or different
-computed flags refuse admission.
+shape is additionally pinned by this observed fixture; different computed flags
+refuse admission, and so does a setting admission doesn't know, unless it is
+off (`null`, `false` or empty).

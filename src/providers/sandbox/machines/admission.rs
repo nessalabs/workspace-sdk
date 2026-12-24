@@ -1,7 +1,8 @@
 //! Strict provider receipts. Nothing runs on, or is handed out for, a VM that
 //! has not passed them: the account's environment posture, the creation
-//! acknowledgement and the complete info receipt are each read as raw JSON so
-//! a new credential or access field cannot be dropped by a lenient decoder.
+//! acknowledgement and the info receipt. A setting of the environment that is
+//! not known here refuses unless it is off; a detail of a VM that is not known
+//! here is left alone.
 use super::{
     account::{Boat, Created, Disposition},
     diagnostics::{self, Diagnostic, Stage},
@@ -24,6 +25,7 @@ use sandbox_client::{
 use serde_json::Value;
 use tokio::time::Instant;
 
+/// The fields of a VM that a diagnostic may name when one cannot be decoded.
 const SANDBOX_FIELDS: &[&str] = &[
     "id",
     "name",
@@ -75,12 +77,67 @@ const SANDBOX_FIELDS: &[&str] = &[
     "stop",
 ];
 
+/// Why `network` is not Boat's default: open both ways, because nobody set a
+/// policy. Any other policy is a posture this admission has not reviewed.
+///
+/// Boat documents `network`, `inbound` and `source` as optional, so a missing
+/// one is the default. `status`, `updatedAt` and `pendingReason` tell how far
+/// Boat applied a policy, and there is none. `apiBound` tells whether the VM
+/// reaches Boat's API only as itself; both answers are admitted, because the
+/// environment passes the VM no Boat credentials.
+fn network_problem(network: Option<&Value>) -> Option<&'static str> {
+    let policy = match network {
+        None | Some(Value::Null) => return None,
+        Some(Value::Object(policy)) => policy,
+        Some(_) => return Some("expected_object"),
+    };
+    let is_or_absent = |field: &str, default: &str| {
+        policy
+            .get(field)
+            .is_none_or(|told| told.as_str() == Some(default))
+    };
+    let default = policy.get("mode").and_then(Value::as_str) == Some("open")
+        && policy
+            .get("allow")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && is_or_absent("inbound", "open")
+        && is_or_absent("source", "default");
+    (!default).then_some("unreviewed_policy")
+}
+
 fn invalid_receipt(boat: &Boat, diagnostic: Diagnostic) -> MachineFailure {
     diagnostic.emit(boat);
     MachineFailure::AdmissionRejected(AdmissionRejection::new(
         AdmissionRefusal::InvalidReceipt,
         None,
     ))
+}
+
+/// Whether a setting says that nothing is on: `null`, `false` or empty.
+fn is_off(setting: &Value) -> bool {
+    match setting {
+        Value::Null => true,
+        Value::Bool(on) => !on,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        Value::Number(_) => false,
+    }
+}
+
+/// Whether `told` is an object that says what `expected` does, and nothing
+/// more that is on.
+fn says_only(told: Option<&Value>, expected: &Value) -> bool {
+    let (Some(Value::Object(told)), Value::Object(expected)) = (told, expected) else {
+        return false;
+    };
+    expected
+        .iter()
+        .all(|(field, value)| told.get(field) == Some(value))
+        && told
+            .iter()
+            .all(|(field, value)| expected.contains_key(field) || is_off(value))
 }
 
 /// The account's environment named by `spec`, admitted only in the one
@@ -94,8 +151,7 @@ pub(super) async fn environment(
         .environments()
         .await
         .map_err(|error| MachineFailure::of(&error))?;
-    if response.extra.len() != 2
-        || response.extra.get("ok") != Some(&Value::Bool(true))
+    if response.extra.get("ok") != Some(&Value::Bool(true))
         || response.extra.get("type").and_then(Value::as_str) != Some("environments.list")
     {
         return Err(MachineFailure::EnvironmentUnavailable);
@@ -135,13 +191,16 @@ pub(super) async fn environment(
     // proxyAiCredentials applies only to safe-for-third-parties environments.
     // Personal-scope ResourceAccess is an object, unlike a VM's string access.
     // Verify the provider's computed flags agree with its declared configuration.
-    if env.extra.get("access") != Some(&serde_json::json!({"restricted":false,"members":[]}))
-        || env.extra.get("effective")
-            != Some(&serde_json::json!({
-                "passGithub":env.pass_github,"passSecrets":env.pass_secrets,
-                "passSandboxCredentials":env.pass_sandbox_credentials,"passAgentsCredentials":env.pass_agents_credentials
-            }))
-        || env.extra.keys().any(|key| {
+    let access = serde_json::json!({"restricted":false,"members":[]});
+    let effective = serde_json::json!({
+        "passGithub":env.pass_github,"passSecrets":env.pass_secrets,
+        "passSandboxCredentials":env.pass_sandbox_credentials,"passAgentsCredentials":env.pass_agents_credentials
+    });
+    if !says_only(env.extra.get("access"), &access)
+        || !says_only(env.extra.get("effective"), &effective)
+        // A setting this admission does not know may pass the VM something it
+        // has not reviewed, unless it is off.
+        || env.extra.iter().any(|(key, value)| {
             !matches!(
                 key.as_str(),
                 "credentialProfileId"
@@ -151,12 +210,11 @@ pub(super) async fn environment(
                     | "latestVersionNumber"
                     | "safetyAnsweredAt"
                     | "network"
-            )
+            ) && !is_off(value)
         })
         // Boat's default network is `null`; any network policy is a posture
         // this admission has not reviewed.
         || env.extra.get("network").is_some_and(|v| !v.is_null())
-        || env.versions.iter().any(|v| !v.extra.is_empty())
     {
         return Err(MachineFailure::EnvironmentUnavailable);
     }
@@ -498,15 +556,17 @@ pub(super) async fn info(boat: &Boat, vm: &str) -> Result<Value, MachineFailure>
     }
 }
 
-/// The SDK's Sandbox decoder ignores unknown fields. Read the actual JSON once
-/// through the injected client so new credential/access fields cannot disappear.
+/// Reads the actual JSON, because the client's `Sandbox` leaves out some of
+/// what is judged here. What Boat adds to a VM later is left alone, so that a
+/// new detail stops no VM. A new way to share one VM would pass unseen, until
+/// it is judged here.
 async fn receipt(
     boat: &Boat,
     vm: &str,
     maximum_ttl: Option<u32>,
 ) -> Result<SandboxInfoResponse, MachineFailure> {
     let value = info(boat, vm).await?;
-    let envelope = value.as_object().ok_or_else(|| {
+    value.as_object().ok_or_else(|| {
         invalid_receipt(
             boat,
             Diagnostic::field(
@@ -534,16 +594,8 @@ async fn receipt(
             )
         })?;
 
+    let network = network_problem(sandbox.get("network"));
     let checks = [
-        (
-            envelope
-                .keys()
-                .any(|k| !matches!(k.as_str(), "ok" | "type" | "sandbox" | "giftLimitNotice")),
-            "envelope",
-            "unknown",
-            "unknown_field",
-            None,
-        ),
         (
             value.get("ok") != Some(&Value::Bool(true)),
             "envelope",
@@ -557,15 +609,6 @@ async fn receipt(
             "type",
             "invalid_value",
             value.get("type"),
-        ),
-        (
-            sandbox
-                .keys()
-                .any(|k| !SANDBOX_FIELDS.contains(&k.as_str())),
-            "sandbox",
-            "unknown",
-            "unknown_field",
-            None,
         ),
         (
             sandbox.get("id").and_then(Value::as_str) != Some(vm),
@@ -604,6 +647,13 @@ async fn receipt(
             "holdsCreatorLogins",
             "expected_boolean",
             sandbox.get("holdsCreatorLogins"),
+        ),
+        (
+            network.is_some(),
+            "sandbox",
+            "network",
+            network.unwrap_or_default(),
+            sandbox.get("network"),
         ),
         (
             sandbox.get("wipePendingUntilRestart") != Some(&Value::Bool(false)),
