@@ -147,8 +147,8 @@ Before any file changes:
 | --- | --- | --- |
 | Folder to folder on one machine | Works | |
 | Between two machines, over any connection that runs `workspace-supervisor --serve-folder` there | Works. Tested with that program in processes of its own, killed at random | |
-| A person's computer to their own Cloud Box and back | Every part is here. It never ran on a real box | Saurav's yes to run on a real cloud, and a supervisor built from this version in the box |
-| Between a Boat box and an Agent37 box | The same, through the application in the middle | The same |
+| A person's computer to their own Cloud Box and back | Works for the SDK. A test project went from a Mac to a real Boat box and back, with cut lines and a box that came back on another host | An application that installs this version's supervisor in the box and asks for a `WorkPermit` |
+| Between a Boat box and an Agent37 box | Every part is here. It never ran on a real Agent37 box | A run there, and the same as above |
 | Moving a whole machine with everything on it | Not offered | A cloud that can refuse a wake |
 | Windows | Not offered | Locks and permissions there |
 | A chat with its files | Not offered | The piece that moves chats, which also has to make Nessa ask for a `WorkPermit` |
