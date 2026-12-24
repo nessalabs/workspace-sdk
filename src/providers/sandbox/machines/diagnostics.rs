@@ -45,7 +45,7 @@ pub struct Diagnostic {
     pub scope: &'static str,
     /// A known field name, or `unknown` for a key Boat made up.
     pub field: &'static str,
-    /// What was wrong, such as `unknown_field` or `invalid_value`.
+    /// What was wrong, such as `expected_null` or `invalid_value`.
     pub problem: &'static str,
     /// The JSON kind found, such as `string` or `missing`; `not_collected`
     /// when it was not looked at.

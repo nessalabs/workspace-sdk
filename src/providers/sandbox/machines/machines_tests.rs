@@ -33,7 +33,7 @@ async fn cold_receipt_diagnostics_distinguish_stages_without_values_or_unknown_k
         (0, "create_decode", "memoryGB", "string"),
         (1, "info_validation", "setupStatus", "string"),
         (2, "info_decode", "giftLimitNotice", "object"),
-        (3, "info_validation", "unknown", "not_collected"),
+        (3, "info_validation", "access", "string"),
         (4, "create_validation", "status", "string"),
         (5, "create_validation", "state", "string"),
         (6, "info_validation", "state", "string"),
@@ -52,7 +52,8 @@ async fn cold_receipt_diagnostics_distinguish_stages_without_values_or_unknown_k
                 2 => state.receipt["giftLimitNotice"] = json!({"value":"SENTINEL_NOTICE_VALUE"}),
                 3 => {
                     state.receipt["sandbox"]["UNTRUSTED_FIELD_SECRET"] =
-                        json!("SENTINEL_UNKNOWN_VALUE")
+                        json!("SENTINEL_UNKNOWN_VALUE");
+                    state.receipt["sandbox"]["access"] = json!("SENTINEL_ACCESS_VALUE");
                 }
                 4 => state.creation_ack["status"] = json!("SENTINEL_ACK_VALUE"),
                 5 => cold["sandbox"]["state"] = json!("SENTINEL_CREATE_STATE"),
@@ -476,6 +477,126 @@ async fn a_shorter_provider_lifetime_satisfies_the_selected_maximum() {
     assert_eq!(server.state.lock().unwrap().commands, 0);
 }
 
+/// The network of a VM for which nobody set a policy, as two stopped VMs
+/// showed it.
+fn default_network() -> Value {
+    json!({"mode":"open","allow":[],"inbound":"open","source":"default",
+           "status":"none","updatedAt":null,"apiBound":null})
+}
+
+/// Boat's documentation lets a running VM's `apiBound` be true or false, and
+/// `inbound`, `source` and `network` itself be missing.
+#[tokio::test]
+async fn a_vm_on_boats_default_network_is_admitted_new_and_woken() {
+    let with = |field: &str, value: Value| {
+        let mut network = default_network();
+        network[field] = value;
+        network
+    };
+    for told in [
+        None,
+        Some(Value::Null),
+        Some(default_network()),
+        Some(with("apiBound", json!(true))),
+        Some(with("apiBound", json!(false))),
+        Some(json!({"mode":"open","allow":[],"status":"none","updatedAt":null})),
+    ] {
+        let server = server().await;
+        {
+            let mut state = server.state.lock().unwrap();
+            let vm = state.receipt["sandbox"].as_object_mut().unwrap();
+            match &told {
+                Some(told) => vm.insert("network".into(), told.clone()),
+                None => vm.remove("network"),
+            };
+        }
+        let created = server.machines.create(&spec(), KEY).await.unwrap();
+        assert_eq!(created.refusal(), None, "{told:?}");
+        server.state.lock().unwrap().receipt["sandbox"]["state"] = json!("archived");
+        server
+            .machines
+            .ready(&spec(), VM, created.admission())
+            .await
+            .unwrap();
+        assert_eq!(server.state.lock().unwrap().resumed, 1);
+    }
+}
+
+/// Boat adds details to its answers. One it adds later stops no VM, and the
+/// same goes for a setting of the environment, as long as it is off.
+#[tokio::test]
+async fn a_detail_boat_adds_later_refuses_no_vm() {
+    let server = server().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        let later = json!({"any":["thing"]});
+        state.receipt["later"] = later.clone();
+        state.receipt["sandbox"]["later"] = later.clone();
+        let mut network = default_network();
+        network["later"] = later.clone();
+        state.receipt["sandbox"]["network"] = network;
+        let mut env = environment();
+        env["versions"][0]["later"] = later;
+        for (field, off) in [
+            ("laterFlag", json!(false)),
+            ("laterName", Value::Null),
+            ("laterText", json!("")),
+            ("laterList", json!([])),
+            ("laterObject", json!({})),
+        ] {
+            env[field] = off;
+        }
+        state.environment = env;
+    }
+    server.machines.prepare(&spec()).await.unwrap();
+    let created = server.machines.create(&spec(), KEY).await.unwrap();
+    assert_eq!(created.refusal(), None);
+    server
+        .machines
+        .ready(&spec(), VM, created.admission())
+        .await
+        .unwrap();
+}
+
+/// Each case changes one thing in the default, and the diagnostic says that
+/// the network was the reason.
+#[tokio::test]
+async fn a_vm_on_any_other_network_is_refused_for_its_network() {
+    for (field, value) in [
+        ("mode", Some(json!("deny"))),
+        ("mode", Some(json!("allow"))),
+        ("mode", None),
+        ("allow", Some(json!(["example.com"]))),
+        ("allow", None),
+        ("inbound", Some(json!("boat-only"))),
+        ("source", Some(json!("sandbox"))),
+        ("source", Some(json!("environment"))),
+    ] {
+        let server = server().await;
+        let mut network = default_network();
+        match value.clone() {
+            Some(value) => network[field] = value,
+            None => {
+                network.as_object_mut().unwrap().remove(field);
+            }
+        }
+        server.state.lock().unwrap().receipt["sandbox"]["network"] = network;
+        let created = server.machines.create(&spec(), KEY).await.unwrap();
+        assert_eq!(
+            created.refusal().unwrap().cause(),
+            AdmissionRefusal::InvalidReceipt
+        );
+        assert!(
+            server.events.0.lock().unwrap().iter().any(|event| matches!(
+                event,
+                MachineEvent::ReceiptRejected(told)
+                    if told.field == "network" && told.problem == "unreviewed_policy"
+            )),
+            "{field} {value:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_environment_on_boats_default_network_is_admitted() {
     let server = server().await;
@@ -510,6 +631,8 @@ async fn full_agent_only_posture_rejects_each_extra_credential_and_setup_path_be
             json!({"passGithub":true,"passSecrets":false,"passSandboxCredentials":false,"passAgentsCredentials":true}),
         ),
         ("futureCredentialSource", json!(true)),
+        ("futureCredentialSource", json!("all")),
+        ("futureCredentialSource", json!({"passed":false})),
         ("network", json!({"egress":"open"})),
         ("network", json!("restricted")),
         ("latestVersionNumber", json!(3)),
@@ -609,11 +732,6 @@ async fn mismatched_vm_receipts_retain_targets_without_admitting_them() {
             AdmissionRefusal::InvalidReceipt,
         ),
         ("state", json!("unknown"), AdmissionRefusal::InvalidReceipt),
-        (
-            "futureCredentialSource",
-            json!(true),
-            AdmissionRefusal::InvalidReceipt,
-        ),
         (
             "team",
             json!({"id":"other","name":"Other"}),

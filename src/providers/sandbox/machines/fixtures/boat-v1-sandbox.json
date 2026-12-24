@@ -45,6 +45,15 @@
     "holdsCreatorLogins": true,
     "visibility": null,
     "wipePendingUntilRestart": false,
+    "network": {
+      "mode": "open",
+      "allow": [],
+      "status": "none",
+      "updatedAt": null,
+      "inbound": "open",
+      "source": "default",
+      "apiBound": null
+    },
     "setupStatus": null,
     "setupError": null,
     "environment": "agents",
