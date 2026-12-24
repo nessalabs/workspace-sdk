@@ -16,4 +16,13 @@ Change: `network` in Boat's sandbox answer (`src/providers/sandbox/machines/admi
 - P2 kept: an answer admission can't read is reported as a passing failure, so a caller may ask again while the VM runs. It says nothing about the VM, as `refused` in `cloud.rs` explains. The diagnostic names the field.
 - P3 kept: an organization's VMs (`team.rs`) are never judged by their network. That was so before.
 
+## Third review (separate agent, both views)
+- P2 an added detail inside an environment's `access` or `effective` still refused every VM. Fixed: added parts refuse only when they are on.
+- P2 the module said that no new field can be dropped. Fixed; what passes unseen is named where the answer is read.
+- P3 no test held the network judged before the wipe. Fixed.
+- P3 kept: a new setting of an environment's version is left alone, and an environment refused for a setting that is on gives no diagnostic that names it.
+
+## Evidence
+The descriptions of two real stopped VMs, read on 2026-12-24 and put into the fake server: 4750690 refuses both as `unknown_field`, and accepts both once `network` is taken out. 5507b72 accepts both with `network` in place. The test gives each VM the state `ready` and the fake account's identity and environment, so what a running VM answers is not shown by it.
+
 Remaining limitation: no running VM's answer was seen, only two stopped ones and Boat's documentation.

@@ -522,6 +522,33 @@ async fn a_vm_on_boats_default_network_is_admitted_new_and_woken() {
     }
 }
 
+/// Waking a VM ends its pending wipe, but a VM on another network is not
+/// woken for that.
+#[tokio::test]
+async fn a_pending_wipe_wakes_no_vm_on_another_network() {
+    let server = server().await;
+    let created = server.machines.create(&spec(), KEY).await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        let mut network = default_network();
+        network["mode"] = json!("deny");
+        let vm = &mut state.receipt["sandbox"];
+        vm["network"] = network;
+        vm["state"] = json!("archived");
+        vm["wipePendingUntilRestart"] = json!(true);
+    }
+    let spec = spec();
+    let ready = server.machines.ready(&spec, VM, created.admission());
+    assert_eq!(
+        ready.await.err(),
+        Some(MachineFailure::AdmissionRejected(AdmissionRejection::new(
+            AdmissionRefusal::InvalidReceipt,
+            None
+        )))
+    );
+    assert_eq!(server.state.lock().unwrap().resumed, 0);
+}
+
 /// Boat adds details to its answers. One it adds later stops no VM, and the
 /// same goes for a setting of the environment, as long as it is off.
 #[tokio::test]
@@ -537,6 +564,8 @@ async fn a_detail_boat_adds_later_refuses_no_vm() {
         state.receipt["sandbox"]["network"] = network;
         let mut env = environment();
         env["versions"][0]["later"] = later;
+        env["access"]["laterTeams"] = json!([]);
+        env["effective"]["passLater"] = json!(false);
         for (field, off) in [
             ("laterFlag", json!(false)),
             ("laterName", Value::Null),
@@ -631,6 +660,14 @@ async fn full_agent_only_posture_rejects_each_extra_credential_and_setup_path_be
             json!({"passGithub":true,"passSecrets":false,"passSandboxCredentials":false,"passAgentsCredentials":true}),
         ),
         ("futureCredentialSource", json!(true)),
+        (
+            "access",
+            json!({"restricted":false,"members":[],"teams":["other"]}),
+        ),
+        (
+            "effective",
+            json!({"passGithub":false,"passSecrets":false,"passSandboxCredentials":false,"passAgentsCredentials":true,"passLater":true}),
+        ),
         ("futureCredentialSource", json!("all")),
         ("futureCredentialSource", json!({"passed":false})),
         ("network", json!({"egress":"open"})),

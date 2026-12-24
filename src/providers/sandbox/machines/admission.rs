@@ -1,7 +1,8 @@
 //! Strict provider receipts. Nothing runs on, or is handed out for, a VM that
 //! has not passed them: the account's environment posture, the creation
-//! acknowledgement and the complete info receipt are each read as raw JSON so
-//! a new credential or access field cannot be dropped by a lenient decoder.
+//! acknowledgement and the info receipt. A setting of the environment that is
+//! not known here refuses unless it is off; a detail of a VM that is not known
+//! here is left alone.
 use super::{
     account::{Boat, Created, Disposition},
     diagnostics::{self, Diagnostic, Stage},
@@ -24,6 +25,7 @@ use sandbox_client::{
 use serde_json::Value;
 use tokio::time::Instant;
 
+/// The fields of a VM that a diagnostic may name when one cannot be decoded.
 const SANDBOX_FIELDS: &[&str] = &[
     "id",
     "name",
@@ -73,8 +75,8 @@ const SANDBOX_FIELDS: &[&str] = &[
     "environment",
     "environmentVersion",
     "stop",
-    "network",
 ];
+
 /// Why `network` is not Boat's default: open both ways, because nobody set a
 /// policy. Any other policy is a posture this admission has not reviewed.
 ///
@@ -122,6 +124,20 @@ fn is_off(setting: &Value) -> bool {
         Value::Object(fields) => fields.is_empty(),
         Value::Number(_) => false,
     }
+}
+
+/// Whether `told` is an object that says what `expected` does, and nothing
+/// more that is on.
+fn says_only(told: Option<&Value>, expected: &Value) -> bool {
+    let (Some(Value::Object(told)), Value::Object(expected)) = (told, expected) else {
+        return false;
+    };
+    expected
+        .iter()
+        .all(|(field, value)| told.get(field) == Some(value))
+        && told
+            .iter()
+            .all(|(field, value)| expected.contains_key(field) || is_off(value))
 }
 
 /// The account's environment named by `spec`, admitted only in the one
@@ -175,12 +191,13 @@ pub(super) async fn environment(
     // proxyAiCredentials applies only to safe-for-third-parties environments.
     // Personal-scope ResourceAccess is an object, unlike a VM's string access.
     // Verify the provider's computed flags agree with its declared configuration.
-    if env.extra.get("access") != Some(&serde_json::json!({"restricted":false,"members":[]}))
-        || env.extra.get("effective")
-            != Some(&serde_json::json!({
-                "passGithub":env.pass_github,"passSecrets":env.pass_secrets,
-                "passSandboxCredentials":env.pass_sandbox_credentials,"passAgentsCredentials":env.pass_agents_credentials
-            }))
+    let access = serde_json::json!({"restricted":false,"members":[]});
+    let effective = serde_json::json!({
+        "passGithub":env.pass_github,"passSecrets":env.pass_secrets,
+        "passSandboxCredentials":env.pass_sandbox_credentials,"passAgentsCredentials":env.pass_agents_credentials
+    });
+    if !says_only(env.extra.get("access"), &access)
+        || !says_only(env.extra.get("effective"), &effective)
         // A setting this admission does not know may pass the VM something it
         // has not reviewed, unless it is off.
         || env.extra.iter().any(|(key, value)| {
@@ -540,8 +557,9 @@ pub(super) async fn info(boat: &Boat, vm: &str) -> Result<Value, MachineFailure>
 }
 
 /// Reads the actual JSON, because the client's `Sandbox` leaves out some of
-/// what is judged here. What Boat adds later is left alone: what a VM may have
-/// is decided by its environment, and Boat adds details that do not change it.
+/// what is judged here. What Boat adds to a VM later is left alone, so that a
+/// new detail stops no VM. A new way to share one VM would pass unseen, until
+/// it is judged here.
 async fn receipt(
     boat: &Boat,
     vm: &str,
