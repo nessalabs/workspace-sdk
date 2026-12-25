@@ -71,5 +71,9 @@ axum = "0.8"
 tokio = { version = "1", features = ["test-util"] }
 
 [[example]]
+name = "move_there_and_back"
+required-features = ["portability"]
+
+[[example]]
 name = "local_workflow"
 required-features = ["portability"]
