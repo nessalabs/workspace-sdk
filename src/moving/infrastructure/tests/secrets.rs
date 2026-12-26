@@ -146,6 +146,30 @@ async fn a_secret_in_a_folder_that_is_ignored_there_now_is_not_taken_for_deleted
 }
 
 #[tokio::test]
+async fn a_repository_in_an_ignored_folder_keeps_its_place() {
+    for deleted in [false, true] {
+        let lab = Lab::trusting();
+        project(&lab.a);
+        write(&lab.a, ".gitignore", "data/*\n");
+        fs::remove_file(lab.a.join(".env")).unwrap();
+        write(&lab.a, "data/x.log", "...");
+        repository(&lab.a.join("data/lib"));
+        write(&lab.a, "data/lib/work", "days of it");
+        if deleted {
+            write(&lab.a, "data/.env", "KEY=1");
+        }
+        lab.carry("there", &lab.a, &lab.b).await.unwrap();
+        if deleted {
+            fs::remove_file(lab.b.join("data/.env")).unwrap();
+            write(&lab.b, "data/y.log", "made there");
+        }
+        lab.carry("back", &lab.b, &lab.a).await.unwrap();
+        assert_eq!(read(&lab.a, "data/lib/work"), "days of it");
+        assert!(!lab.a.join("data/.env").exists());
+    }
+}
+
+#[tokio::test]
 async fn what_an_older_version_saved_keeps_secrets_where_they_are() {
     let mut lab = Lab::new();
     project(&lab.a);

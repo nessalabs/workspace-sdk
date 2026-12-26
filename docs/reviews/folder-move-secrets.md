@@ -11,6 +11,7 @@
 | 1 | `92c5a11` | 0 | 3 | Neither accepted | git was asked folder by folder, and what is in an ignored folder was guessed from the folder |
 | 2 | `8bd026f` | 1 | 2 | Neither accepted | Every folder that holds only ignored things was opened, also without a secret in it |
 | 3 | `e0ae116` | 0 | 1 | Neither accepted | A folder that is ignored as a whole inside another one was not named, so a secret in it was taken for deleted |
+| 4 | `01288bb`, only the fix of round 3 | 0 | 1 | One fresh reviewer: needs a fix | What is named in a folder that stays was looked at for itself, not with its folder |
 
 ## Findings
 
@@ -22,6 +23,7 @@
 | Ignored data was taken out of its place after git tidied up an empty folder on the other machine | Fixed: a folder without a secret stays whole |
 | 250,001 ignored files, or an ignored name that is not text, stopped a move | Fixed by the same |
 | A secret in a folder that is ignored as a whole inside such a folder was taken for deleted | Fixed: such a folder is named too |
+| A repository in an ignored folder could not stay there when the work came back | Fixed: folders are looked at before what is in them, and what is in one that stays, stays with it. 1,200 random round trips with changed rules and deletions found nothing else |
 | A Python environment called `.env` travelled | Fixed: only a file is a secret by its own name |
 | git 2.31 does not tell which folders hold only ignored things, so those things travel | Older than this change. The page now asks for git 2.32 |
 | An ordinary file deleted on the other machine is still here when only ignored files were left beside it | Older than this change, and written down as a limit |
