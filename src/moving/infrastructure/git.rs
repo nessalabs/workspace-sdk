@@ -95,6 +95,22 @@ fn names_of(listing: &[u8]) -> impl Iterator<Item = String> + '_ {
         String::from_utf8_lossy(name.unwrap_or_default()).into_owned()
     })
 }
+/// What stays because git ignores it, by its path in the repository.
+pub(crate) struct Staying(BTreeMap<Vec<u8>, Why>);
+impl Staying {
+    pub fn why(&self, path: &[u8]) -> Option<Why> {
+        self.0.get(path).copied()
+    }
+    /// The folders in `folder` that are ignored as a whole.
+    pub fn whole_in(&self, folder: &[u8]) -> impl Iterator<Item = &[u8]> {
+        let start = [folder, b"/"].concat();
+        self.0
+            .range(start.clone()..)
+            .take_while(move |(name, _)| name.starts_with(&start))
+            .filter(|(_, why)| **why == Why::Ignored)
+            .map(|(name, _)| name.as_slice())
+    }
+}
 /// The folders that `path` is in.
 fn folders_of(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     let ends = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
@@ -222,9 +238,10 @@ impl Git {
         })
     }
 
-    /// The paths git ignores in the repository at `at`: a whole folder where
-    /// everything in it is.
-    pub fn ignored(&self, at: &Path) -> Result<BTreeSet<Vec<u8>>> {
+    /// The paths git ignores in the repository at `at`, each with whether it is
+    /// a folder: a whole one where everything in it is. What is in one is named
+    /// too, unless a rule names the folder.
+    fn ignored(&self, at: &Path) -> Result<BTreeMap<Vec<u8>, bool>> {
         let names = self.names(
             at,
             &[
@@ -239,56 +256,50 @@ impl Git {
         Ok(names
             .into_iter()
             .map(|mut name| {
-                if name.ends_with(b"/") {
+                let is_folder = name.ends_with(b"/");
+                if is_folder {
                     name.pop();
                 }
-                name
+                (name, is_folder)
             })
             .collect())
     }
-    /// What stays in the repository at `at` because git ignores it, and how
-    /// each thing is ignored.
+    /// What stays in the repository at `at` because git ignores it.
     ///
     /// Where secrets travel they are not among it, and neither is a folder that
     /// is only ignored because everything in it is, when a secret is in it: the
     /// other things in it are, one by one. Asks git once.
-    pub fn staying(&self, at: &Path, secrets: Secrets) -> Result<BTreeMap<Vec<u8>, Why>> {
-        let mut left: BTreeMap<_, _> = self
-            .ignored(at)?
-            .into_iter()
-            .map(|name| (name, Why::Ignored))
-            .collect();
+    pub fn staying(&self, at: &Path, secrets: Secrets) -> Result<Staying> {
+        let mut left = self.ignored(at)?;
         if secrets == Secrets::Stay {
-            return Ok(left);
+            let things = left.into_keys().map(|name| (name, Why::Ignored)).collect();
+            return Ok(Staying(things));
         }
-        let mut secret = Vec::new();
-        for name in left.keys() {
-            let Ok(path) = str::from_utf8(name) else {
-                continue;
-            };
-            // Only a file can be one by its own name.
-            let is_secret = holds_secrets(path, true)
-                || (holds_secrets(path, false)
-                    && !present(&at.join(path))?.is_some_and(|found| found.is_dir()));
-            if is_secret {
-                secret.push(name.clone());
-            }
-        }
+        let secret: Vec<Vec<u8>> = left
+            .iter()
+            .filter(|(name, is_folder)| {
+                str::from_utf8(name).is_ok_and(|path| holds_secrets(path, **is_folder))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         for name in secret {
             for folder in folders_of(&name) {
                 left.remove(folder);
             }
             left.remove(&name);
         }
-        // git names what is in such a folder beside the folder itself.
-        let inside: BTreeSet<Vec<u8>> = left
-            .keys()
-            .flat_map(|name| folders_of(name))
-            .filter(|folder| left.contains_key(*folder))
-            .map(<[u8]>::to_vec)
-            .collect();
-        left.extend(inside.into_iter().map(|name| (name, Why::IgnoredInside)));
-        Ok(left)
+        let inside: BTreeSet<&[u8]> = left.keys().flat_map(|name| folders_of(name)).collect();
+        let why = |name: &[u8]| match inside.contains(name) {
+            true => Why::IgnoredInside,
+            false => Why::Ignored,
+        };
+        // A file that stays with the folder it is in needs no name.
+        let named = left.iter().filter(|(name, is_folder)| {
+            **is_folder || !folders_of(name).any(|folder| left.contains_key(folder))
+        });
+        Ok(Staying(
+            named.map(|(name, _)| (name.clone(), why(name))).collect(),
+        ))
     }
     /// The files of the commit that is checked out, each with the object it is
     /// there. The index is not asked: it can be told to say nothing.

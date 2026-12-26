@@ -1,0 +1,31 @@
+# Secrets that travel with a moved folder: quality and adversarial review
+
+## Scope
+
+`Secrets::Travel` in `src/moving`: rule FOLDER-011 of [folder-move](../state/folder-move.md), against `cb6decf`. An independent code-quality reviewer (Q) and a separate adversarial reviewer (A) read each version in clones of their own.
+
+## Rounds
+
+| Round | Version | P1 | P2 | Decision | What was behind the findings |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `92c5a11` | 0 | 3 | Neither accepted | git was asked folder by folder, and what is in an ignored folder was guessed from the folder |
+| 2 | `8bd026f` | 1 | 2 | Neither accepted | Every folder that holds only ignored things was opened, also without a secret in it |
+| 3 | `e0ae116` | 0 | 1 | Neither accepted | A folder that is ignored as a whole inside another one was not named, so a secret in it was taken for deleted |
+
+## Findings
+
+| Finding | Disposition |
+| --- | --- |
+| A rule such as `conf/*` kept the secret in `conf` behind | Fixed: git's list of what is ignored is asked once and decides, not a second question about each folder |
+| One or two programs were started for each ignored folder | Fixed by the same |
+| A secret deleted on the other machine stayed here when only ignored files were left beside it | Fixed: the checkpoint says of a folder that no secret is in it (`Why::IgnoredInside`) |
+| Ignored data was taken out of its place after git tidied up an empty folder on the other machine | Fixed: a folder without a secret stays whole |
+| 250,001 ignored files, or an ignored name that is not text, stopped a move | Fixed by the same |
+| A secret in a folder that is ignored as a whole inside such a folder was taken for deleted | Fixed: such a folder is named too |
+| A Python environment called `.env` travelled | Fixed: only a file is a secret by its own name |
+| git 2.31 does not tell which folders hold only ignored things, so those things travel | Older than this change. The page now asks for git 2.32 |
+| An ordinary file deleted on the other machine is still here when only ignored files were left beside it | Older than this change, and written down as a limit |
+
+## Checks
+
+On Linux with git 2.43, debug builds, without network. The secret tests also with git 2.32.7 and 2.51.0, built from source.

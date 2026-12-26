@@ -137,7 +137,8 @@ pub enum Why {
     /// git ignores it.
     Ignored,
     /// A folder in which git ignores each thing there is, but not the folder.
-    /// Said where secrets travel: none is in it, so one that was is deleted.
+    /// Said where secrets travel: none is in it, so one that was is deleted. A
+    /// folder in it that is ignored as a whole is named too, and may hold some.
     IgnoredInside,
     /// `.workspaceignore` names it.
     WorkspaceIgnore,

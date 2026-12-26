@@ -1,7 +1,7 @@
 //! What a folder holds: taking its checkpoint, and comparing it with one.
 use super::{
     disk::{digest_file, present, Disk},
-    git::Git,
+    git::{Git, Staying},
     layout::{is_linked_worktree, own_git_stays, stamp, stays_in_place},
 };
 use crate::{
@@ -34,7 +34,7 @@ pub(crate) struct Seen {
 /// What one repository says about the files in it.
 struct Known {
     at: String,
-    ignored: BTreeMap<Vec<u8>, Why>,
+    ignored: Staying,
     committed: BTreeMap<Vec<u8>, String>,
 }
 impl Known {
@@ -44,6 +44,17 @@ impl Known {
         } else {
             &path.as_bytes()[self.at.len() + 1..]
         }
+    }
+    /// The folders in `folder` that git ignores as a whole. No work can have
+    /// left from one whose name is not text.
+    fn whole_in<'a>(&'a self, folder: &'a str) -> impl Iterator<Item = LeftBehind> + 'a {
+        let names = self.ignored.whole_in(self.inside(folder));
+        names
+            .filter_map(|name| str::from_utf8(name).ok())
+            .map(|name| LeftBehind {
+                path: joined(&self.at, name),
+                why: Why::Ignored,
+            })
     }
     fn commits_in(&self, path: &str) -> bool {
         let mut folder = self.inside(path).to_vec();
@@ -116,6 +127,11 @@ pub(crate) fn walk(git: &Git, root: &Path, secrets: Secrets) -> Result<Seen> {
             }
             let is_folder = child.file_type()?.is_dir();
             if let Some(why) = stays(git, &rules, root, secrets, &path, &child)? {
+                if let Some(known) = rules.repository.as_deref() {
+                    if why == Why::IgnoredInside {
+                        seen.left_behind.extend(known.whole_in(&path));
+                    }
+                }
                 seen.left_behind.push(LeftBehind { path, why });
             } else {
                 match entry(&child, &path)? {
@@ -156,9 +172,9 @@ fn stays(
     let full = root.join(path);
     let repository = rules.repository.as_deref();
     let travels = secrets == Secrets::Travel && holds_secrets(path, kind.is_dir());
-    let why = repository.and_then(|known| known.ignored.get(known.inside(path)));
+    let why = repository.and_then(|known| known.ignored.why(known.inside(path)));
     if why.is_some() {
-        return Ok(why.copied());
+        return Ok(why);
     }
     if !travels && ignored(&rules.git, &full, kind.is_dir()) {
         return Ok(Some(Why::Ignored));

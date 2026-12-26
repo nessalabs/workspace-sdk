@@ -151,6 +151,8 @@ fn stash_plan(
 fn locals(root: &Path, before: &Checkpoint, incoming: &Checkpoint) -> Result<BTreeSet<String>> {
     let entries: BTreeMap<&str, &Entry> = incoming.entries.iter().map(|e| (e.path(), e)).collect();
     let is_folder = |path: &str| matches!(entries.get(path), Some(Entry::Folder { .. }));
+    // What is named in such a folder stays with it.
+    let inside = ignored_inside(incoming);
     let own = before
         .left_behind
         .iter()
@@ -159,7 +161,7 @@ fn locals(root: &Path, before: &Checkpoint, incoming: &Checkpoint) -> Result<BTr
     let theirs = incoming
         .left_behind
         .iter()
-        .filter(|left| check_path(&left.path).is_ok())
+        .filter(|left| check_path(&left.path).is_ok() && !in_one_of(&left.path, &inside))
         .map(|left| (left.path.clone(), Why::Ignored));
     let mut waiting: Vec<(String, Why)> = own.chain(theirs).collect();
     let mut locals = BTreeSet::new();
@@ -217,25 +219,37 @@ fn deleted_secrets(
     if before.secrets == Secrets::Stay {
         return BTreeSet::new();
     }
-    let without: BTreeSet<&str> = incoming
+    let mut emptied = ignored_inside(incoming);
+    emptied.retain(|folder| locals.contains(*folder));
+    // Nobody looked into these.
+    let whole: BTreeSet<&str> = incoming
         .left_behind
         .iter()
-        .filter(|left| left.why == Why::IgnoredInside && locals.contains(&left.path))
+        .filter(|left| left.why != Why::IgnoredInside)
         .map(|left| left.path.as_str())
         .collect();
-    let in_one = |path: &str| {
-        path.match_indices('/')
-            .any(|(end, _)| without.contains(&path[..end]))
-    };
     let files = before
         .entries
         .iter()
         .filter(|entry| !matches!(entry, Entry::Folder { .. }));
     files
         .map(Entry::path)
-        .filter(|path| holds_secrets(path, false) && in_one(path))
+        .filter(|path| holds_secrets(path, false))
+        .filter(|path| in_one_of(path, &emptied) && !in_one_of(path, &whole))
         .map(str::to_owned)
         .collect()
+}
+fn ignored_inside(incoming: &Checkpoint) -> BTreeSet<&str> {
+    incoming
+        .left_behind
+        .iter()
+        .filter(|left| left.why == Why::IgnoredInside)
+        .map(|left| left.path.as_str())
+        .collect()
+}
+fn in_one_of(path: &str, folders: &BTreeSet<&str>) -> bool {
+    path.match_indices('/')
+        .any(|(end, _)| folders.contains(&path[..end]))
 }
 /// Whether `folder` and all it is in are folders and not links to some.
 fn is_real_folder(root: &Path, folder: &str) -> Result<bool> {
@@ -265,10 +279,7 @@ impl Arrival<'_> {
     fn deleted(&self) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
         let kept = self.at("deleted");
         let paths = self.plan.deleted.iter().enumerate();
-        paths.map(move |(n, path)| {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            (self.root.join(path), kept.join(format!("{n}-{name}")))
-        })
+        paths.map(move |(n, path)| (self.root.join(path), kept.join(n.to_string())))
     }
     fn advance(&self, to: Stage) -> Result<()> {
         self.control.change(|ledger| {

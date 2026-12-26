@@ -122,6 +122,46 @@ async fn a_secret_deleted_there_is_deleted_here_whatever_else_is_in_its_folder()
     assert_eq!(read(&lab.b, "conf/there.log"), "made there");
 }
 
+#[tokio::test]
+async fn a_secret_in_a_folder_that_is_ignored_there_now_is_not_taken_for_deleted() {
+    for rule in ["conf/deep/\n*.log\n", "conf/*\n", "conf/\n", "*\n"] {
+        let lab = Lab::trusting();
+        repository(&lab.a);
+        write(&lab.a, ".gitignore", ".env*\n*.log\n");
+        write(&lab.a, "conf/deep/.env", "KEY=1");
+        write(&lab.a, "conf/gone/.env", "KEY=2");
+        write(&lab.a, "conf/here.log", "made here");
+        commit(&lab.a, "first");
+        lab.carry("there", &lab.a, &lab.b).await.unwrap();
+        write(&lab.b, ".gitignore", rule);
+        write(&lab.b, "conf/there.log", "made there");
+        fs::remove_dir_all(lab.b.join("conf/gone")).unwrap();
+        lab.carry("back", &lab.b, &lab.a).await.unwrap();
+        assert_eq!(read(&lab.a, "conf/deep/.env"), "KEY=1", "{rule}");
+        assert_eq!(read(&lab.a, "conf/here.log"), "made here", "{rule}");
+        // Only a rule that leaves out all of `conf` hides that it is deleted.
+        let hidden = matches!(rule, "conf/\n" | "*\n");
+        assert_eq!(lab.a.join("conf/gone/.env").exists(), hidden, "{rule}");
+    }
+}
+
+#[tokio::test]
+async fn what_an_older_version_saved_keeps_secrets_where_they_are() {
+    let mut lab = Lab::new();
+    project(&lab.a);
+    lab.carry("there", &lab.a, &lab.b).await.unwrap();
+    let saved = lab.a.join(".workspace-sdk/move/last.json");
+    let text = fs::read_to_string(&saved).unwrap();
+    let mut last: serde_json::Value = serde_json::from_str(&text).unwrap();
+    last.as_object_mut().unwrap().remove("secrets").unwrap();
+    fs::write(&saved, last.to_string()).unwrap();
+    write(&lab.b, "main.js", "2");
+    lab.mover = lab.mover.secrets(Secrets::Travel);
+    lab.carry("back", &lab.b, &lab.a).await.unwrap();
+    assert_eq!(read(&lab.a, "main.js"), "2");
+    assert_eq!(read(&lab.a, ".env"), "KEY=1");
+}
+
 /// The move back is given up after the secret was put aside.
 #[tokio::test]
 async fn a_deleted_secret_is_back_when_the_move_is_given_up() {
