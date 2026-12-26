@@ -20,6 +20,7 @@ pub use domain::{
     Refusal, Repository, Secrets, Standing, StateFile, Why, MAX_BATCH, MAX_ENTRIES,
 };
 pub use infrastructure::{
-    serve, FileMoveRecords, Folder, FolderBuilder, RemoteFolder, WorkPermit, SERVE_ARGUMENT,
+    ignored_secrets, serve, FileMoveRecords, Folder, FolderBuilder, RemoteFolder, WorkPermit,
+    SERVE_ARGUMENT,
 };
 pub use ports::{IFolder, IMoveRecords, Packed};

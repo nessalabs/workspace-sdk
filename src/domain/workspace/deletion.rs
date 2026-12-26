@@ -14,22 +14,6 @@ identifier!(
     OperationId
 );
 
-#[cfg(test)]
-mod operation_id_tests {
-    use super::*;
-    #[test]
-    fn validates_direct_and_deserialized_ids() {
-        for value in ["", ".", "..", "../unsafe", "space name"] {
-            assert!(OperationId::new(value).is_err());
-            assert!(serde_json::from_value::<OperationId>(serde_json::json!(value)).is_err());
-        }
-        assert_eq!(
-            OperationId::new("valid-id_1").unwrap().as_str(),
-            "valid-id_1"
-        );
-    }
-}
-
 /// A workspace-qualified handle for a provider lifecycle operation.
 ///
 /// An [`OperationId`] alone cannot identify which provider and workspace to poll.
@@ -71,4 +55,20 @@ pub enum DeleteState {
     Completed,
     /// The provider cannot give a recognized, reliable deletion state.
     Unknown,
+}
+
+#[cfg(test)]
+mod operation_id_tests {
+    use super::*;
+    #[test]
+    fn validates_direct_and_deserialized_ids() {
+        for value in ["", ".", "..", "../unsafe", "space name"] {
+            assert!(OperationId::new(value).is_err());
+            assert!(serde_json::from_value::<OperationId>(serde_json::json!(value)).is_err());
+        }
+        assert_eq!(
+            OperationId::new("valid-id_1").unwrap().as_str(),
+            "valid-id_1"
+        );
+    }
 }
