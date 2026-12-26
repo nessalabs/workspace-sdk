@@ -122,7 +122,7 @@ With `Travel`, a secret that was changed or deleted there is changed or deleted 
 
 A folder that is ignored only because each thing in it is, stays whole when no secret is in it. When one is, the folder travels with the secret, and each other thing in it is named as what stays. `Why::IgnoredInside` tells the two kinds of whole folder apart, and one of the other kind in it is named too, so that a secret that was deleted there is not taken for one that stayed.
 
-An application that makes a worktree or a copy of a project itself asks `moving::ignored_secrets` which secrets git ignores there. Of what git ignores, it names the files that `Travel` carries, but not those in another repository in this one.
+An application that makes a worktree or a copy of a project itself asks `moving::ignored_secrets` which secrets git ignores there. Of what git ignores, it names the files that `Travel` carries, but not those in another repository in this one, unless it is in a folder for sign-ins.
 
 The bytes of a secret are then also in what a move keeps in `.workspace-sdk/move` on both machines, until `let_go`.
 

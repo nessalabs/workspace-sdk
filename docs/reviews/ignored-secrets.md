@@ -16,6 +16,18 @@
 | P3: a file that is gone after git listed it failed the call | A | Fixed: it is passed over |
 | P3: the tests moved in `deletion.rs` have nothing to do with this | Q | Kept: without it clippy of Rust 1.101 stops on main. The pull request says so |
 
+## Findings on `b7f2982`
+
+Both reviewers accepted it, with no P1 or P2 open. 600 random repositories gave the same names as a real move.
+
+| Finding | By | Disposition |
+| --- | --- | --- |
+| P3: a repository in a folder for sign-ins is opened, and the page said it is not | Q, A | The page is right now: a move carries it too |
+| P3: a missing root and a worktree whose repository is gone answer errors that were not named | Q, A | Written down |
+| P3: a folder in the repository was still answered when a path above it has a `:` | A | Fixed: the folder is looked at before git is asked |
+| P3: a folder for sign-ins that goes away in between failed the call | A | Fixed: it is empty then |
+| P3: no limit on the number of files | Q | Kept: the caller decides what it copies |
+
 ## Checks
 
 On Linux, debug build, without network: the tests about secrets, and clippy with every feature and target.

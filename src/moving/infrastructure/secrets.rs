@@ -25,7 +25,8 @@ use std::{
 /// - what is in a folder that a rule of git names, such as `node_modules`,
 ///   unless the folder is one for sign-ins, such as `.aws`
 /// - what `.workspaceignore` names
-/// - what is in another repository in this one
+/// - what is in another repository in this one, unless it is in a folder for
+///   sign-ins
 /// - a link, which is never followed either
 /// - a path that is not text, a folder that git may not read, and a file that
 ///   is gone before it is looked at
@@ -36,9 +37,15 @@ use std::{
 /// # Errors
 /// [`MoveError::Git`] when `root` is not the top folder of a repository that
 /// git can read, [`Refusal::IgnoreRules`] for a `.workspaceignore` that makes
-/// no sense, and [`MoveError::Disk`] when a folder for sign-ins cannot be read.
+/// no sense, [`Refusal::Layout`] for a worktree on the way to a secret whose
+/// repository is gone, and [`MoveError::Disk`] when `root` or a folder for
+/// sign-ins cannot be read.
 pub fn ignored_secrets(root: &Path) -> Result<Vec<String>, MoveError> {
     let root = &fs::canonicalize(root)?;
+    if !Git::is_repository(root)? {
+        let why = format!("{} is not the top folder of a repository", root.display());
+        return Err(MoveError::Git(why));
+    }
     let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut whole = BTreeSet::new();
     for (path, is_folder) in Git::new("git").ignored(root)? {
@@ -108,7 +115,11 @@ fn kind_of(path: &Path) -> io::Result<Option<FileType>> {
 
 fn names_in(folder: &Path) -> io::Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    for child in fs::read_dir(folder)? {
+    let children = match fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(names),
+        children => children?,
+    };
+    for child in children {
         names.extend(child?.file_name().into_string().ok());
     }
     Ok(names)
