@@ -2,7 +2,7 @@
 //! and which end is told what.
 use super::lab::*;
 use crate::moving::{
-    Decision, End, IFolder, MoveError, Packed, Refusal, Standing, Why, WorkPermit,
+    Decision, End, IFolder, MoveError, Packed, Refusal, Secrets, Standing, Why, WorkPermit,
 };
 use std::{
     fs, io,
@@ -216,7 +216,7 @@ async fn a_late_request_to_arrive_does_not_bring_back_what_was_undone() {
     write(&lab.a, "x", "1");
     let (from, to) = (open(&lab.a), open(&lab.b));
     let one = key("one");
-    let checkpoint = from.leave(&one).await.unwrap();
+    let checkpoint = from.leave(&one, Secrets::Stay).await.unwrap();
     let need = to.need(&one, &checkpoint).await.unwrap();
     let blobs = need.blobs.into_iter().map(|(blob, _)| blob).collect();
     send(&one, &from, &to, blobs).await;
@@ -260,7 +260,7 @@ async fn neither_end_waits_for_the_other_to_be_told() {
     let lab = Lab::new();
     write(&lab.a, "x", "1");
     let one = key("one");
-    let checkpoint = open(&lab.a).leave(&one).await.unwrap();
+    let checkpoint = open(&lab.a).leave(&one, Secrets::Stay).await.unwrap();
     open(&lab.b).need(&one, &checkpoint).await.unwrap();
     let hour = Duration::from_secs(3600);
     let (stuck, to) = (busy_for_ever(&lab.a), open(&lab.b));
@@ -279,7 +279,10 @@ async fn a_side_that_is_gone_does_not_hold_the_other() {
     let lab = Lab::new();
     write(&lab.a, "x", "1");
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
-    let checkpoint = open(&lab.b).leave(&key("two")).await.unwrap();
+    let checkpoint = open(&lab.b)
+        .leave(&key("two"), Secrets::Stay)
+        .await
+        .unwrap();
     let laptop = open(&lab.a);
     laptop.need(&key("two"), &checkpoint).await.unwrap();
     let answer = lab.mover.give_up(&key("two"), None, Some(&laptop)).await;
@@ -386,7 +389,7 @@ async fn a_key_is_not_used_for_the_way_back() {
     assert_eq!(read(&lab.b, "x"), "2");
     // Nor can one end be told what is for the other while it is held.
     let two = key("two");
-    open(&lab.b).leave(&two).await.unwrap();
+    open(&lab.b).leave(&two, Secrets::Stay).await.unwrap();
     let wrong = open(&lab.b).release(&two, End::Destination).await;
     assert!(matches!(wrong, Err(MoveError::InvalidInput(_))));
     assert_eq!(open(&lab.b).standing().await, Ok(Standing::Leaving(two)));

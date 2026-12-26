@@ -5,7 +5,10 @@
 //! the highest first, then the text as JSON, then the bytes.
 use crate::{
     domain::machines::MoveKey,
-    moving::{Blob, Checkpoint, End, MoveError, Need, Packed, Piece, Refusal, Standing, MAX_BATCH},
+    moving::{
+        Blob, Checkpoint, End, MoveError, Need, Packed, Piece, Refusal, Secrets, Standing,
+        MAX_BATCH,
+    },
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap, io, time::Duration};
@@ -18,7 +21,7 @@ type Result<T> = std::result::Result<T, MoveError>;
 
 /// Said first by the machine that has the folder. Both sides are built from
 /// the same version of this crate.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 /// The longest text of a frame. A checkpoint whose list is longer is refused
 /// when it is taken.
 pub(crate) const MAX_TEXT: usize = 64 * 1024 * 1024;
@@ -26,7 +29,7 @@ pub(crate) const MAX_TEXT: usize = 64 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request<'a> {
     Standing,
-    Leave(Cow<'a, MoveKey>),
+    Leave(Cow<'a, MoveKey>, Secrets),
     Read(Cow<'a, MoveKey>, Cow<'a, [Piece]>),
     Pack(Cow<'a, MoveKey>, Cow<'a, BTreeMap<String, Vec<String>>>),
     Unchanged(Cow<'a, MoveKey>),

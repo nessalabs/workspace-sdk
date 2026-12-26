@@ -7,7 +7,7 @@
 //! and leaves other work on the same machine alone. A [`Mover`] carries a
 //! [`Checkpoint`] between two ends and saves which of them goes on working.
 //!
-//! The rules (FOLDER-001 to FOLDER-010) and the order they are kept in are in
+//! The rules (FOLDER-001 to FOLDER-011) and the order they are kept in are in
 //! `docs/state/folder-move.md`.
 mod application;
 mod domain;
@@ -17,7 +17,7 @@ mod ports;
 pub use application::{Carried, Mover};
 pub use domain::{
     Blob, Checkpoint, Decision, End, Entry, Head, Index, LeftBehind, MoveError, Need, Piece,
-    Refusal, Repository, Standing, StateFile, Why, MAX_BATCH, MAX_ENTRIES,
+    Refusal, Repository, Secrets, Standing, StateFile, Why, MAX_BATCH, MAX_ENTRIES,
 };
 pub use infrastructure::{
     serve, FileMoveRecords, Folder, FolderBuilder, RemoteFolder, WorkPermit, SERVE_ARGUMENT,

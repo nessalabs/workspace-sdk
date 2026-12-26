@@ -7,4 +7,5 @@ mod line;
 mod named;
 mod own_things;
 mod random;
+mod secrets;
 mod untrusted;

@@ -41,6 +41,18 @@ pub(crate) fn secret_path(path: &str) -> bool {
         || (name.starts_with("service-account") && name.ends_with(".json"))
 }
 
+/// Whether what is at `path` travels as a secret although git ignores it: such
+/// a file, or a folder that holds sign-ins and what is in it. A folder that has
+/// only the name of such a file, like a Python environment called `.env`, is
+/// none.
+pub(crate) fn holds_secrets(path: &str, is_folder: bool) -> bool {
+    let for_sign_ins = path
+        .to_lowercase()
+        .split('/')
+        .any(|folder| SECRET_DIRECTORIES.contains(&folder));
+    for_sign_ins || (!is_folder && secret_path(path))
+}
+
 /// Whether a folder called `name` is made again from the project's own files.
 /// Only asked where no repository says what to ignore.
 pub(crate) fn rebuilt_name(name: &str) -> bool {

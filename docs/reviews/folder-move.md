@@ -71,6 +71,6 @@ After the fixes of rounds 6 to 9, on the version that the state page names now: 
 
 ## Limits
 
-- It never ran on a real cloud: that costs money and waits for the owner. Nor on macOS, on a disk without hard links, or through a real power cut. Crashes are simulated at every step, and by killing the processes at both ends.
+- It ran on a real cloud once, from a Mac to a Boat box and back, on 2026-12-25. It never ran on a disk without hard links, or through a real power cut. Crashes are simulated at every step, and by killing the processes at both ends.
 - What a program does in the folder in the moment between the last look and the swap is not seen by the move. It is in what is kept until `let_go`.
 - The limits of the design itself are on the [state page](../state/folder-move.md#limits-an-application-has-to-know).

@@ -141,7 +141,14 @@ fn own_things(dice: &mut Dice, at: &Path, machine: &str) {
         write(at, "ignored/build", format!("built on {machine}"));
     }
 }
-const OWN: [&str; 2] = [".env", "ignored"];
+/// What each machine keeps, without secrets and with them.
+fn own(travel: bool) -> &'static [&'static str] {
+    if travel {
+        &["ignored"]
+    } else {
+        &[".env", "ignored"]
+    }
+}
 
 /// How often each step was made to fail.
 static FAILED: Mutex<BTreeMap<&str, u32>> = Mutex::new(BTreeMap::new());
@@ -211,7 +218,8 @@ impl Round<'_> {
 
 /// One folder there, changed there, and back, each with failures.
 async fn there_and_back(seed: u64) -> [u32; 2] {
-    let lab = Lab::new();
+    let travel = seed % 2 == 1;
+    let lab = if travel { Lab::trusting() } else { Lab::new() };
     let dice = Arc::new(Mutex::new(Dice::new(seed + 1)));
     let has_git;
     {
@@ -258,15 +266,15 @@ async fn there_and_back(seed: u64) -> [u32; 2] {
                 ended[0] += 1;
                 let arrived = listing(&to);
                 same(
-                    &without(source, &OWN),
-                    &without(arrived.clone(), &OWN),
+                    &without(source, own(travel)),
+                    &without(arrived.clone(), own(travel)),
                     "what arrived",
                 );
-                for own in [".env", "ignored/build"] {
+                for own in [".env", "ignored/build"].iter().skip(travel.into()) {
                     if to.join(own.split('/').next().unwrap()).exists()
-                        || destination.contains_key(own)
+                        || destination.contains_key(*own)
                     {
-                        assert_eq!(destination.get(own), arrived.get(own), "its own {own}");
+                        assert_eq!(destination.get(*own), arrived.get(*own), "its own {own}");
                     }
                 }
                 assert_eq!((at_from, at_to), (Standing::Away, Standing::Free));

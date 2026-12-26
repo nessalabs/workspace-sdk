@@ -1,7 +1,7 @@
 //! One end of a move, on this machine or another.
 use crate::{
     domain::machines::MoveKey,
-    moving::{Blob, Checkpoint, End, MoveError, Need, Piece, Standing},
+    moving::{Blob, Checkpoint, End, MoveError, Need, Piece, Secrets, Standing},
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -38,14 +38,15 @@ pub trait IFolder: Send + Sync {
 
     /// Hold the folder as the source of `moving`, wait until nothing works in
     /// it, and then take its checkpoint. Asked again for the same move, it
-    /// answers the same one.
+    /// answers the same one, also when `secrets` is another: what was asked first
+    /// is in [`Checkpoint::secrets`].
     ///
     /// # Errors
     /// [`MoveError::Busy`] when a program did not stop in time: the folder
     /// stays held, so no other can start. [`MoveError::Refused`] for files
     /// that cannot be moved. [`MoveError::Held`], [`MoveError::Away`] and
     /// [`MoveError::MoveEnded`] with nothing changed.
-    async fn leave(&self, moving: &MoveKey) -> Result<Checkpoint, MoveError>;
+    async fn leave(&self, moving: &MoveKey, secrets: Secrets) -> Result<Checkpoint, MoveError>;
 
     /// The bytes of `pieces`, one after another, at most
     /// [`crate::moving::MAX_BATCH`] together. The receiver checks them.

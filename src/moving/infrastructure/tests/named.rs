@@ -2,7 +2,7 @@
 use super::lab::*;
 use crate::moving::{
     Decision, End, FileMoveRecords, Folder, IFolder, IMoveRecords, LeftBehind, MoveError, Piece,
-    Refusal, Standing, Why,
+    Refusal, Secrets, Standing, Why,
 };
 use std::{
     fs, io,
@@ -17,7 +17,10 @@ use std::{
 /// Everything the lab's tests put behind.
 async fn left_behind(root: &Path) -> Vec<(String, Why)> {
     let folder = open(root);
-    let checkpoint = folder.leave(&key("look-only")).await.unwrap();
+    let checkpoint = folder
+        .leave(&key("look-only"), Secrets::Stay)
+        .await
+        .unwrap();
     folder
         .release(&key("look-only"), End::Source)
         .await
@@ -58,12 +61,15 @@ async fn nothing_is_captured_while_a_program_works_and_none_starts_after() {
     write(&lab.a, "x", "1");
     let folder = open(&lab.a);
     let permit = folder.work().unwrap();
-    let error = folder.leave(&key("one")).await.unwrap_err();
+    let error = folder.leave(&key("one"), Secrets::Stay).await.unwrap_err();
     assert!(matches!(error, MoveError::Busy(_)), "{error}");
     assert_eq!(folder.work().unwrap_err(), MoveError::Held);
     drop(permit);
-    folder.leave(&key("one")).await.unwrap();
-    assert_eq!(folder.leave(&key("two")).await, Err(MoveError::Held));
+    folder.leave(&key("one"), Secrets::Stay).await.unwrap();
+    assert_eq!(
+        folder.leave(&key("two"), Secrets::Stay).await,
+        Err(MoveError::Held)
+    );
 }
 
 #[tokio::test]
@@ -74,9 +80,12 @@ async fn a_request_that_comes_after_the_end_changes_nothing() {
     let (a, b) = (open(&lab.a), open(&lab.b));
     let one = key("one");
     let before = (listing(&lab.a), listing(&lab.b));
-    assert_eq!(a.leave(&one).await, Err(MoveError::MoveEnded));
+    assert_eq!(
+        a.leave(&one, Secrets::Stay).await,
+        Err(MoveError::MoveEnded)
+    );
     // It was the destination, and a key is never used the other way round.
-    let other = b.leave(&one).await;
+    let other = b.leave(&one, Secrets::Stay).await;
     assert!(
         matches!(other, Err(MoveError::InvalidInput(_))),
         "{other:?}"
@@ -94,7 +103,10 @@ async fn a_request_that_comes_after_the_end_changes_nothing() {
 async fn a_move_given_up_while_its_requests_are_on_the_way_stays_given_up() {
     let lab = Lab::new();
     write(&lab.a, "x", "1");
-    let checkpoint = open(&lab.a).leave(&key("one")).await.unwrap();
+    let checkpoint = open(&lab.a)
+        .leave(&key("one"), Secrets::Stay)
+        .await
+        .unwrap();
     lab.give_up("one", &lab.a, &lab.b).await.unwrap();
     let late = open(&lab.b).need(&key("one"), &checkpoint).await;
     assert_eq!(late, Err(MoveError::MoveEnded));
@@ -303,10 +315,11 @@ fn meddle(root: &Path, at: &'static str, nth: u64) -> Folder {
 }
 #[tokio::test]
 async fn a_file_that_changes_on_the_way_stops_the_move() {
-    // After the checkpoint was saved, and before the files are read.
+    // After the checkpoint was saved, and before the files are read. The hold
+    // and what happens with secrets are saved before it.
     let lab = Lab::new();
     write(&lab.a, "x", vec![7; 200_000]);
-    let from = meddle(&lab.a, "publish", 1);
+    let from = meddle(&lab.a, "publish", 2);
     let error = lab
         .mover
         .carry(&key("one"), &from, &open(&lab.b))
@@ -319,7 +332,7 @@ async fn a_file_that_changes_on_the_way_stops_the_move() {
     // The same length, so only the contents say so.
     let lab = Lab::new();
     write(&lab.a, "x", "CHANGED");
-    let from = meddle(&lab.a, "publish", 1);
+    let from = meddle(&lab.a, "publish", 2);
     let error = lab
         .mover
         .carry(&key("one"), &from, &open(&lab.b))
@@ -454,7 +467,7 @@ async fn a_disk_that_is_really_full() {
     // Room that goes away only once the bytes are on their way.
     write(&lab.a, "big", vec![1; 15_000_000]);
     let (from, to) = (open(&lab.a), open(&b));
-    let checkpoint = from.leave(&key("two")).await.unwrap();
+    let checkpoint = from.leave(&key("two"), Secrets::Stay).await.unwrap();
     to.need(&key("two"), &checkpoint).await.unwrap();
     let filler = small.join("filler");
     fs::write(&filler, vec![0; 30_000_000]).unwrap();
@@ -543,7 +556,10 @@ async fn an_unchanged_file_is_never_sent_twice() {
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
     write(&lab.b, "small", "new");
     commit(&lab.b, "second");
-    let checkpoint = open(&lab.b).leave(&key("two")).await.unwrap();
+    let checkpoint = open(&lab.b)
+        .leave(&key("two"), Secrets::Stay)
+        .await
+        .unwrap();
     let counted = Counted(open(&lab.a), AtomicU64::new(0));
     let need = counted.0.need(&key("two"), &checkpoint).await.unwrap();
     for (blob, _) in &need.blobs {
@@ -571,7 +587,7 @@ async fn a_transfer_goes_on_where_it_stopped() {
     );
     let (from, to) = (open(&lab.a), open(&lab.b));
     let one = key("one");
-    let checkpoint = from.leave(&one).await.unwrap();
+    let checkpoint = from.leave(&one, Secrets::Stay).await.unwrap();
     let need = to.need(&one, &checkpoint).await.unwrap();
     let (blob, done) = need.blobs[0].clone();
     assert_eq!(done, 0);
@@ -686,17 +702,21 @@ async fn steps_wait_for_one_another() {
     );
     let one = key("one");
     // Asked once, and then nobody waits for the answer.
-    let asked = tokio::time::timeout(Duration::from_millis(1), slow.leave(&one)).await;
+    let asked =
+        tokio::time::timeout(Duration::from_millis(1), slow.leave(&one, Secrets::Stay)).await;
     assert!(asked.is_err());
     has_started.recv().unwrap();
-    let waited = open(&lab.a).leave(&one).await;
+    let waited = open(&lab.a).leave(&one, Secrets::Stay).await;
     assert!(matches!(waited, Err(MoveError::Busy(_))), "{waited:?}");
     drop(go_on);
     let checkpoint = loop {
-        match open(&lab.a).leave(&one).await {
+        match open(&lab.a).leave(&one, Secrets::Stay).await {
             Err(MoveError::Busy(_)) => {}
             answer => break answer.unwrap(),
         }
     };
-    assert_eq!(checkpoint, open(&lab.a).leave(&one).await.unwrap());
+    assert_eq!(
+        checkpoint,
+        open(&lab.a).leave(&one, Secrets::Stay).await.unwrap()
+    );
 }

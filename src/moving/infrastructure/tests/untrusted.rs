@@ -3,7 +3,7 @@
 use super::lab::*;
 use crate::moving::{
     domain::sha256, Blob, Checkpoint, Entry, IFolder, LeftBehind, MoveError, Refusal, RemoteFolder,
-    Repository, Standing, Why,
+    Repository, Secrets, Standing, Why,
 };
 use std::{fs, path::Path, process::Command};
 
@@ -174,7 +174,10 @@ async fn a_size_that_is_not_so_is_refused() {
     // The size of the history is only known later.
     let lab = Lab::new();
     write(&lab.b, "x", "1");
-    let checkpoint = open(&lab.b).leave(&key("one")).await.unwrap();
+    let checkpoint = open(&lab.b)
+        .leave(&key("one"), Secrets::Stay)
+        .await
+        .unwrap();
     let to = open(&lab.a);
     to.need(&key("one"), &checkpoint).await.unwrap();
     let pack = Blob {
@@ -328,7 +331,7 @@ async fn a_history_with_a_part_missing_is_not_taken() {
     git(&lab.b, &["add", "staged"]);
     let staged = git(&lab.b, &["rev-parse", ":staged"]).trim().to_owned();
     let (from, to, one) = (open(&lab.b), open(&lab.a), key("one"));
-    let checkpoint = from.leave(&one).await.unwrap();
+    let checkpoint = from.leave(&one, Secrets::Stay).await.unwrap();
     let need = to.need(&one, &checkpoint).await.unwrap();
     let has = [(String::new(), vec![staged])].into();
     let packed = from.pack(&one, &has).await.unwrap();

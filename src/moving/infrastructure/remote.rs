@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     domain::machines::MoveKey,
-    moving::{Blob, Checkpoint, End, IFolder, MoveError, Need, Packed, Piece, Standing},
+    moving::{Blob, Checkpoint, End, IFolder, MoveError, Need, Packed, Piece, Secrets, Standing},
     ports::{ConnectionInput, ConnectionOutput, IConnection, IConnectionProcess},
     providers::quote,
 };
@@ -132,8 +132,11 @@ impl IFolder for RemoteFolder {
             _ => Err(MoveError::Lost),
         }
     }
-    async fn leave(&self, moving: &MoveKey) -> Result<Checkpoint> {
-        match self.ask(Request::Leave(Cow::Borrowed(moving)), &[]).await? {
+    async fn leave(&self, moving: &MoveKey, secrets: Secrets) -> Result<Checkpoint> {
+        match self
+            .ask(Request::Leave(Cow::Borrowed(moving), secrets), &[])
+            .await?
+        {
             (Answer::Checkpoint(checkpoint), _) => Ok(checkpoint),
             _ => Err(MoveError::Lost),
         }
