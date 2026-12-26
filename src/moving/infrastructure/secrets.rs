@@ -1,76 +1,115 @@
-//! The secrets of a project that git does not carry.
-use super::git::Git;
+//! The secrets of a project that git ignores.
+use super::{git::Git, layout::is_linked_worktree, walk::joined};
 use crate::{
     checkpoint::{ignored, load_ignore},
     moving::{
-        domain::{git_name, holds_secrets, MAX_PATH},
+        domain::{control_name, git_name, holds_secrets, MAX_PATH},
         MoveError, Refusal,
     },
 };
-use std::{fs, path::Path};
+use ::ignore::gitignore::Gitignore;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, FileType},
+    io::{self, ErrorKind},
+    path::Path,
+};
 
 /// The files in the repository at `root` that hold a secret and that git
 /// ignores, by their paths there, in order.
 ///
-/// These are what a new worktree or a clone lacks, and what
-/// [`Secrets::Travel`](super::super::Secrets::Travel) carries although git
-/// ignores it. What `.workspaceignore` names is not among them, nor is what is
-/// in a folder that a rule of git names, such as `node_modules`, unless the
-/// folder is one for sign-ins, such as `.aws`. Only files are named. A link is
-/// not, and is never followed. A path that is not text is passed over.
+/// Of what git ignores, these are the files that
+/// [`Secrets::Travel`](super::super::Secrets::Travel) carries. Not among them:
 ///
-/// `root` is the repository's own top folder. Any other answers
-/// [`MoveError::Git`].
+/// - a secret that git does not ignore, tracked or not
+/// - what is in a folder that a rule of git names, such as `node_modules`,
+///   unless the folder is one for sign-ins, such as `.aws`
+/// - what `.workspaceignore` names
+/// - what is in another repository in this one
+/// - a link, which is never followed either
+/// - a path that is not text, a folder that git may not read, and a file that
+///   is gone before it is looked at
 ///
-/// Runs git once and blocks. O(n) in the paths that git lists and those in
-/// folders for sign-ins.
+/// Runs git once and blocks. O(n log n) in the paths that git lists and those
+/// in folders for sign-ins. Each `.workspaceignore` is read once.
 ///
 /// # Errors
-/// [`MoveError::Git`] when git cannot read the repository,
-/// [`Refusal::IgnoreRules`] for a `.workspaceignore` that makes no sense, and
-/// [`MoveError::Io`] when a folder cannot be read.
+/// [`MoveError::Git`] when `root` is not the top folder of a repository that
+/// git can read, [`Refusal::IgnoreRules`] for a `.workspaceignore` that makes
+/// no sense, and [`MoveError::Disk`] when a folder for sign-ins cannot be read.
 pub fn ignored_secrets(root: &Path) -> Result<Vec<String>, MoveError> {
-    let mut found = Vec::new();
-    let mut open: Vec<(String, bool)> = Git::new("git")
-        .ignored(root)?
-        .into_iter()
-        .filter_map(|(name, is_folder)| Some((String::from_utf8(name).ok()?, is_folder)))
-        .filter(|(path, is_folder)| holds_secrets(path, *is_folder))
-        .collect();
-    while let Some((path, is_folder)) = open.pop() {
-        if path.len() > MAX_PATH || says_no(root, &path, is_folder)? {
+    let root = &fs::canonicalize(root)?;
+    let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut whole = BTreeSet::new();
+    for (path, is_folder) in Git::new("git").ignored(root)? {
+        let Ok(path) = String::from_utf8(path) else {
+            continue;
+        };
+        if !holds_secrets(&path, is_folder) {
             continue;
         }
-        if !is_folder {
-            if fs::symlink_metadata(root.join(&path))?.is_file() {
-                found.push(path);
+        if is_folder {
+            whole.insert(path.clone());
+        }
+        let mut child = path.as_str();
+        while !child.is_empty() {
+            let (folder, name) = child.rsplit_once('/').unwrap_or(("", child));
+            let known = named.entry(folder.to_owned()).or_default();
+            if !known.insert(name.to_owned()) {
+                break;
             }
-            continue;
+            child = folder;
         }
-        for child in fs::read_dir(root.join(&path))? {
-            let child = child?;
-            let Ok(name) = child.file_name().into_string() else {
+    }
+    let mut found = Vec::new();
+    let mut folders = vec![(String::new(), Vec::<Gitignore>::new(), false)];
+    while let Some((folder, mut rules, all)) = folders.pop() {
+        let own = load_ignore(&root.join(&folder), ".workspaceignore");
+        rules.extend(own.map_err(|error| Refusal::IgnoreRules(format!("{folder}: {error}")))?);
+        let names = match all {
+            true => names_in(&root.join(&folder))?,
+            false => named.remove(&folder).unwrap_or_default(),
+        };
+        for name in names {
+            let path = joined(&folder, &name);
+            let full = root.join(&path);
+            let Some(kind) = kind_of(&full)? else {
                 continue;
             };
-            if !git_name(&name) {
-                open.push((format!("{path}/{name}"), child.file_type()?.is_dir()));
+            if control_name(&name)
+                || git_name(&name)
+                || path.len() > MAX_PATH
+                || ignored(&rules, &full, kind.is_dir())
+            {
+                continue;
+            }
+            if kind.is_file() {
+                found.push(path);
+            } else if kind.is_dir() && !is_linked_worktree(root, &path)? {
+                let all = all || whole.contains(&path);
+                folders.push((path, rules.clone(), all));
             }
         }
     }
     found.sort();
-    found.dedup();
     Ok(found)
 }
 
-/// Whether a `.workspaceignore` on the way to `path` names it.
-fn says_no(root: &Path, path: &str, is_folder: bool) -> Result<bool, MoveError> {
-    let mut rules = Vec::new();
-    let ends = path.match_indices('/').map(|(end, _)| end);
-    for folder in std::iter::once("").chain(ends.map(|end| &path[..end])) {
-        rules.extend(
-            load_ignore(&root.join(folder), ".workspaceignore")
-                .map_err(|error| Refusal::IgnoreRules(format!("{folder}: {error}")))?,
-        );
+/// What is at `path`, or `None` when it is gone.
+fn kind_of(path: &Path) -> io::Result<Option<FileType>> {
+    match fs::symlink_metadata(path) {
+        Ok(found) => Ok(Some(found.file_type())),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
-    Ok(ignored(&rules, &root.join(path), is_folder))
+}
+
+fn names_in(folder: &Path) -> io::Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for child in fs::read_dir(folder)? {
+        names.extend(child?.file_name().into_string().ok());
+    }
+    Ok(names)
 }

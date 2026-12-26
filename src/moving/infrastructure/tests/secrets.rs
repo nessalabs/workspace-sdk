@@ -504,11 +504,16 @@ async fn a_move_given_up_leaves_secrets_where_they_were() {
     );
 }
 
-#[test]
-fn the_secrets_that_a_new_worktree_lacks_are_named() {
-    let lab = Lab::new();
+#[tokio::test]
+async fn the_ignored_secrets_are_the_ones_that_a_move_carries() {
+    let lab = Lab::trusting();
     project(&lab.a);
-    write(&lab.a, ".gitignore", ".env*\nnode_modules/\n.aws\nconf/*\n");
+    write(
+        &lab.a,
+        ".gitignore",
+        ".env*\nnode_modules/\n.aws\nconf/*\nkept/*\n.workspace/\n",
+    );
+    write(&lab.a, ".workspaceignore", "kept\n!kept/server.pem\n");
     write(&lab.a, "app/.env.local", "KEY=2");
     write(&lab.a, "app/.env.example", "KEY=");
     write(&lab.a, "app/.env.mine", "KEY=3");
@@ -516,20 +521,45 @@ fn the_secrets_that_a_new_worktree_lacks_are_named() {
     write(&lab.a, "node_modules/pkg/.env", "someone else's");
     write(&lab.a, "conf/server.pem", "key");
     write(&lab.a, "conf/notes.txt", "text");
+    write(&lab.a, "kept/server.pem", "key");
     write(&lab.a, ".aws/sso/cache", "token");
-    write(&lab.a, "open.key", "git carries it");
-    link(&lab.a, "/etc/passwd", ".env.linked");
-    assert_eq!(
-        ignored_secrets(&lab.a).unwrap(),
-        [
-            ".aws/sso/cache",
-            ".env",
-            "app/.env.local",
-            "conf/server.pem"
-        ]
-    );
-    assert!(matches!(
-        ignored_secrets(&lab.a.join("app")),
-        Err(MoveError::Git(_))
-    ));
+    write(&lab.a, ".aws/.workspaceignore", "old\n");
+    write(&lab.a, ".aws/old/cache", "token");
+    write(&lab.a, ".workspace/.env", "the SDK's own");
+    link(&lab.a, "/etc/hostname", ".env.linked");
+    let named = ignored_secrets(&lab.a).unwrap();
+    let expected = [
+        ".aws/.workspaceignore",
+        ".aws/sso/cache",
+        ".env",
+        "app/.env.local",
+        "conf/server.pem",
+    ];
+    assert_eq!(named, expected);
+
+    write(&lab.a, "open.key", "git does not ignore it");
+    fs::remove_file(lab.a.join(".env.linked")).unwrap();
+    let ignored = git(&lab.a, &["ls-files", "-oi", "--exclude-standard"]);
+    lab.carry("there", &lab.a, &lab.b).await.unwrap();
+    let carried: Vec<&str> = ignored
+        .lines()
+        .filter(|path| lab.b.join(path).exists())
+        .collect();
+    assert_eq!(carried, expected);
+    assert!(lab.b.join("open.key").exists());
+}
+
+#[test]
+fn only_the_top_folder_of_a_repository_is_asked_for_its_ignored_secrets() {
+    let lab = Lab::new();
+    project(&lab.a);
+    write(&lab.a, "app/.env", "KEY=2");
+    std::os::unix::fs::symlink(lab.a.join("app"), lab.a.join("link")).unwrap();
+    std::os::unix::fs::symlink(&lab.a, lab.a.join("top")).unwrap();
+    for other in ["app", "app/../app", "link"] {
+        let answer = ignored_secrets(&lab.a.join(other));
+        assert!(matches!(answer, Err(MoveError::Git(_))), "{other}");
+    }
+    let named = ignored_secrets(&lab.a.join("top")).unwrap();
+    assert_eq!(named, [".env", "app/.env"]);
 }
