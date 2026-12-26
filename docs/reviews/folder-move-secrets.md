@@ -30,6 +30,7 @@
 | A first try that only waited for a program did not keep its choice | Fixed, found on the pull request: it is saved before the wait |
 | A repository in a folder of sign-ins hid that folder's name, so its ignored files stayed | Fixed, found on the pull request |
 | Giving up stopped, or followed a link, when someone had replaced the folder of a deleted secret | Fixed, found on the pull request: such a secret stays among what is kept |
+| Going on after a stop took a file from elsewhere when someone had put a link in place of the folder of a deleted secret | Fixed, found on the pull request: the path is looked at again right before, and the move says what was disturbed |
 | The example guessed from the clock when a move was under way | Fixed, found on the pull request: its line hangs after so many bytes |
 
 ## Checks
@@ -38,7 +39,7 @@ On Linux with git 2.43, debug builds, without network. The secret tests also wit
 
 | Command | Result |
 | --- | --- |
-| The library's tests under `moving::` | 140 passed, 1 left out (it needs a small disk) |
+| The library's tests under `moving::` | 141 passed, 1 left out (it needs a small disk) |
 | Random folders, 100 seeds, every second one with `Travel` | Passed |
 | `examples/move_there_and_back` on one machine, the supervisor in a process of its own | Passed three times. It was not run on a real cloud with `Travel` |
 

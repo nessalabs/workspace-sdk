@@ -291,6 +291,18 @@ impl Arrival<'_> {
         }
         Ok(true)
     }
+    /// Refuse a `path` in the root when someone put a file or a link where one
+    /// of the folders above it was.
+    fn within(&self, path: &str) -> Result<()> {
+        let at = self.root.join(path);
+        let above = at.ancestors().skip(1);
+        for folder in above.take_while(|folder| *folder != self.root) {
+            if present(folder)?.is_some_and(|found| !found.is_dir()) {
+                return Err(MoveError::Disturbed(path.to_owned()));
+            }
+        }
+        Ok(())
+    }
     fn advance(&self, to: Stage) -> Result<()> {
         self.control.change(|ledger| {
             ledger.stage(self.moving)?;
@@ -524,12 +536,14 @@ impl Arrival<'_> {
                 Phase::Locals => {
                     let old = self.at("old");
                     for path in &self.plan.locals {
+                        self.within(path)?;
                         self.shift(&old.join(path), &self.root.join(path))?;
                     }
                     if !self.plan.deleted.is_empty() {
                         fs::create_dir_all(self.at("deleted"))?;
                     }
-                    for (here, kept) in self.deleted() {
+                    for (path, (here, kept)) in self.plan.deleted.iter().zip(self.deleted()) {
+                        self.within(path)?;
                         self.shift(&here, &kept)?;
                     }
                 }

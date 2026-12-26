@@ -266,6 +266,52 @@ async fn a_replaced_folder_does_not_stop_giving_up_or_take_the_secret_away() {
     }
 }
 
+/// The move stopped between putting the folder back and taking the deleted
+/// secret away, and by the next try the folder is a link or a file.
+#[tokio::test]
+async fn going_on_takes_nothing_away_through_a_replaced_folder() {
+    for link in [false, true] {
+        let lab = Lab::trusting();
+        project(&lab.a);
+        write(&lab.a, ".gitignore", ".env*\n*.log\n");
+        write(&lab.a, "conf/.env", "KEY=1");
+        write(&lab.a, "conf/here.log", "made here");
+        lab.carry("there", &lab.a, &lab.b).await.unwrap();
+        fs::remove_file(lab.b.join("conf/.env")).unwrap();
+        write(&lab.b, "conf/there.log", "made there");
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(elsewhere.path(), ".env", "NOT OURS");
+        let of_move = lab.a.join(".workspace-sdk/move/moves/move-back");
+        let (secret, kept) = (lab.a.join("conf/.env"), of_move.join("deleted"));
+        let watched = (secret.clone(), kept.clone());
+        let to = open_with(
+            &lab.a,
+            Some(std::sync::Arc::new(move |_| {
+                match watched.0.exists() && watched.1.exists() {
+                    true => Err(std::io::Error::other("stopped")),
+                    false => Ok(()),
+                }
+            })),
+        );
+        let answer = lab.mover.carry(&key("back"), &open(&lab.b), &to).await;
+        assert!(answer.is_err() && secret.exists(), "{answer:?}");
+        fs::rename(lab.a.join("conf"), lab.a.join("moved")).unwrap();
+        match link {
+            true => std::os::unix::fs::symlink(elsewhere.path(), lab.a.join("conf")).unwrap(),
+            false => fs::write(lab.a.join("conf"), "a file").unwrap(),
+        }
+        let answer = lab.carry("back", &lab.b, &lab.a).await;
+        let disturbed =
+            matches!(&answer, Err(MoveError::Disturbed(path)) if path.starts_with("conf"));
+        assert!(disturbed, "{answer:?}");
+        assert_eq!(read(elsewhere.path(), ".env"), "NOT OURS");
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 0);
+        lab.give_up("back", &lab.b, &lab.a).await.unwrap();
+        assert_eq!(read(elsewhere.path(), ".env"), "NOT OURS");
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn ignored_things_stay_in_place_after_git_cleaned_up_there() {
     for rule in ["data/*\n", "*.bin\n"] {
