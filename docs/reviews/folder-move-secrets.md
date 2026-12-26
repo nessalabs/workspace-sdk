@@ -27,6 +27,10 @@
 | A Python environment called `.env` travelled | Fixed: only a file is a secret by its own name |
 | git 2.31 does not tell which folders hold only ignored things, so those things travel | Older than this change. The page now asks for git 2.32 |
 | An ordinary file deleted on the other machine is still here when only ignored files were left beside it | Older than this change, and written down as a limit |
+| A first try that only waited for a program did not keep its choice | Fixed, found on the pull request: it is saved before the wait |
+| A repository in a folder of sign-ins hid that folder's name, so its ignored files stayed | Fixed, found on the pull request |
+| Giving up stopped, or followed a link, when someone had replaced the folder of a deleted secret | Fixed, found on the pull request: such a secret stays among what is kept |
+| The example guessed from the clock when a move was under way | Fixed, found on the pull request: its line hangs after so many bytes |
 
 ## Checks
 
@@ -34,7 +38,7 @@ On Linux with git 2.43, debug builds, without network. The secret tests also wit
 
 | Command | Result |
 | --- | --- |
-| The library's tests under `moving::` | 137 passed, 1 left out (it needs a small disk) |
+| The library's tests under `moving::` | 140 passed, 1 left out (it needs a small disk) |
 | Random folders, 100 seeds, every second one with `Travel` | Passed |
 | `examples/move_there_and_back` on one machine, the supervisor in a process of its own | Passed three times. It was not run on a real cloud with `Travel` |
 

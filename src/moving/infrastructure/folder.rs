@@ -179,6 +179,17 @@ impl Inner {
         if let Some(checkpoint) = self.control.load(&saved)? {
             return Ok(checkpoint);
         }
+        // Saved before anything can end this step early, so that asking again
+        // is bound by what was asked first.
+        let asked = self.of(moving, "secrets.json");
+        let secrets = match self.control.load(&asked)? {
+            Some(first) => first,
+            None => {
+                fs::create_dir_all(self.control.of(moving))?;
+                self.control.store(&asked, &secrets)?;
+                secrets
+            }
+        };
         self.control.wait_for_work(self.stop_within)?;
         let keep = self.fresh(moving, "git")?;
         let (captured, _) = capture(&self.git, &self.root, secrets, &keep, &self.control.disk)?;

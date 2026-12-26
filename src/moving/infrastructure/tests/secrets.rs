@@ -224,6 +224,48 @@ async fn a_deleted_secret_is_back_when_the_move_is_given_up() {
     assert_eq!(read(&lab.a, "conf/here.log"), "made here");
 }
 
+/// While the folder was held someone put a file or a link where the folder of
+/// the deleted secret was.
+#[tokio::test]
+async fn a_replaced_folder_does_not_stop_giving_up_or_take_the_secret_away() {
+    for link in [false, true] {
+        let lab = Lab::trusting();
+        project(&lab.a);
+        write(&lab.a, ".gitignore", ".env*\n*.log\n");
+        write(&lab.a, "conf/.env", "KEY=1");
+        write(&lab.a, "conf/here.log", "made here");
+        lab.carry("there", &lab.a, &lab.b).await.unwrap();
+        fs::remove_file(lab.b.join("conf/.env")).unwrap();
+        write(&lab.b, "conf/there.log", "made there");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let kept = lab.a.join(".workspace-sdk/move/moves/move-back/deleted/0");
+        let watched = kept.clone();
+        let to = open_with(
+            &lab.a,
+            Some(std::sync::Arc::new(move |_| match watched.exists() {
+                true => Err(std::io::Error::other("stopped")),
+                false => Ok(()),
+            })),
+        );
+        let answer = lab.mover.carry(&key("back"), &open(&lab.b), &to).await;
+        assert!(answer.is_err() && kept.exists(), "{answer:?}");
+        fs::rename(lab.a.join("conf"), lab.a.join("moved")).unwrap();
+        match link {
+            true => std::os::unix::fs::symlink(elsewhere.path(), lab.a.join("conf")).unwrap(),
+            false => fs::write(lab.a.join("conf"), "a file").unwrap(),
+        }
+        lab.give_up("back", &lab.b, &lab.a).await.unwrap();
+        assert_eq!(open(&lab.a).standing().await.unwrap(), Standing::Away);
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        assert!(!open(&lab.a).kept().await.unwrap().is_empty());
+        let old = lab.a.join("conf/.env");
+        assert!(
+            kept.exists() || read(&lab.a, "conf/.env") == "KEY=1",
+            "{old:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn ignored_things_stay_in_place_after_git_cleaned_up_there() {
     for rule in ["data/*\n", "*.bin\n"] {
@@ -252,6 +294,19 @@ async fn folders_named_like_secrets() {
     assert!(!lab.b.join(".env").exists());
     assert_eq!(read(&lab.b, ".aws/config"), "a sign-in");
     assert_eq!(read(&lab.b, "fixtures.pem/notes"), "no secret");
+}
+
+#[tokio::test]
+async fn a_folder_of_sign_ins_that_is_a_repository_keeps_its_name() {
+    let lab = Lab::trusting();
+    project(&lab.a);
+    write(&lab.a, ".gitignore", ".env*\n.aws/\n");
+    repository(&lab.a.join(".aws"));
+    write(&lab.a, ".aws/.gitignore", "config\n");
+    commit(&lab.a.join(".aws"), "first");
+    write(&lab.a, ".aws/config", "region");
+    lab.carry("there", &lab.a, &lab.b).await.unwrap();
+    assert_eq!(read(&lab.b, ".aws/config"), "region");
 }
 
 #[tokio::test]
@@ -340,6 +395,30 @@ async fn a_move_is_not_taken_up_with_another_choice() {
     lab.mover = lab.mover.secrets(Secrets::Travel);
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
     assert_eq!(read(&lab.b, ".env"), "KEY=1");
+}
+
+/// The first try only got as far as waiting for a program to stop.
+#[tokio::test]
+async fn the_first_choice_counts_also_when_a_program_was_at_work() {
+    for (first, second) in [
+        (Secrets::Stay, Secrets::Travel),
+        (Secrets::Travel, Secrets::Stay),
+    ] {
+        let lab = Lab::new();
+        project(&lab.a);
+        let (moving, folder) = (key("one"), open(&lab.a));
+        let working = folder.work().unwrap();
+        let answer = folder.leave(&moving, first).await;
+        assert!(matches!(answer, Err(MoveError::Busy(_))), "{answer:?}");
+        drop(working);
+        let checkpoint = open(&lab.a).leave(&moving, second).await.unwrap();
+        assert_eq!(checkpoint.secrets, first);
+        let travels = checkpoint
+            .entries
+            .iter()
+            .any(|entry| entry.path() == ".env");
+        assert_eq!(travels, first == Secrets::Travel);
+    }
 }
 
 #[tokio::test]

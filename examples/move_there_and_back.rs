@@ -11,11 +11,17 @@ use std::{
     fs,
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Command as Run, Stdio},
     sync::Arc,
+    task::{ready, Context, Poll},
     time::Instant,
 };
-use tokio::process::{Child, Command};
+use tokio::{
+    io::AsyncWrite,
+    process::{Child, ChildStdin, Command},
+    sync::Notify,
+};
 use workspace_sdk::{
     domain::machines::MoveKey,
     moving::{
@@ -27,6 +33,7 @@ use workspace_sdk::{
 type Done<T> = Result<T, Box<dyn Error>>;
 
 const FILES: usize = 1500;
+const LARGE: usize = 8 * 1024 * 1024;
 const LOOK: &str = r#"set -e
 git log --all --format='%H %D %s' | LC_ALL=C sort
 echo "-- status"; git -c core.quotePath=false status --porcelain -b
@@ -60,6 +67,12 @@ impl There {
         )
     }
     async fn folder(&self) -> Done<(Child, RemoteFolder)> {
+        let (line, folder, _) = self.folder_until(usize::MAX).await?;
+        Ok((line, folder))
+    }
+    /// The folder there over a line that takes `most` bytes and then hangs,
+    /// and what says that it does.
+    async fn folder_until(&self, most: usize) -> Done<(Child, RemoteFolder, Arc<Notify>)> {
         let line = format!(
             "exec {} {SERVE_ARGUMENT} {}",
             quoted(&self.supervisor),
@@ -72,9 +85,49 @@ impl There {
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
-        let input = Box::new(child.stdin.take().ok_or("no input")?);
+        let hangs = Arc::new(Notify::new());
+        let input = Box::new(Hanging {
+            line: child.stdin.take().ok_or("no input")?,
+            left: most,
+            hangs: Arc::clone(&hangs),
+        });
         let output = Box::new(child.stdout.take().ok_or("no output")?);
-        Ok((child, RemoteFolder::over(input, output).await?))
+        Ok((child, RemoteFolder::over(input, output).await?, hangs))
+    }
+}
+
+/// A line that hangs after so many bytes.
+struct Hanging {
+    line: ChildStdin,
+    left: usize,
+    hangs: Arc<Notify>,
+}
+impl AsyncWrite for Hanging {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        waiting: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.left == 0 {
+            self.hangs.notify_one();
+            return Poll::Pending;
+        }
+        let bytes = &bytes[..bytes.len().min(self.left)];
+        let sent = ready!(Pin::new(&mut self.line).poll_write(waiting, bytes))?;
+        self.left -= sent;
+        Poll::Ready(Ok(sent))
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        waiting: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.line).poll_flush(waiting)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        waiting: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.line).poll_shutdown(waiting)
     }
 }
 
@@ -133,7 +186,7 @@ fn project(at: &Path) -> Done<()> {
         fs::create_dir_all(&folder)?;
         fs::write(folder.join(format!("file-{n}.txt")), bytes(200 + n * 5))?;
     }
-    fs::write(at.join("large.bin"), bytes(8 * 1024 * 1024))?;
+    fs::write(at.join("large.bin"), bytes(LARGE))?;
     fs::write(at.join("naïve name with spaces.txt"), "unicode")?;
     fs::write(at.join("run.sh"), "#!/bin/sh\necho hi\n")?;
     fs::set_permissions(at.join("run.sh"), fs::Permissions::from_mode(0o755))?;
@@ -200,7 +253,7 @@ async fn main() -> Done<()> {
     let here = lab.join("project");
     project(&here)?;
     let empty = There {
-        folder: "/".into(),
+        folder: ".".into(),
         program: there.program.clone(),
         supervisor: String::new(),
     };
@@ -217,10 +270,7 @@ async fn main() -> Done<()> {
 
     println!("\n1. There");
     let (_line, theirs) = there.folder().await?;
-    let began = Instant::now();
     let carried = carry(&mover, &key("there")?, &mine, &theirs, "there").await?;
-    // How long a line lasts below depends on how fast these machines are.
-    let whole = began.elapsed();
     println!("stayed here: {}", left(&carried));
     same(
         "the project there is the one that left",
@@ -285,11 +335,12 @@ echo "left open" > open-there.txt; echo SECRET=changed-there > .env"#)?;
     let cut = key("cut")?;
     let mut cuts = 0_u32;
     loop {
-        let (mut line, theirs) = there.folder().await?;
-        let alive = whole / 8 * (cuts + 1);
+        // Less than what is left to send, so the first lines are always cut.
+        let most = if cuts < 5 { LARGE / 8 } else { usize::MAX };
+        let (mut line, theirs, hangs) = there.folder_until(most).await?;
         let answer = tokio::select! {
             answer = mover.carry(&cut, &mine, &theirs) => Some(answer),
-            () = tokio::time::sleep(alive), if cuts < 5 => None,
+            () = hangs.notified() => None,
         };
         match answer {
             Some(answer) => {
@@ -303,7 +354,7 @@ echo "left open" > open-there.txt; echo SECRET=changed-there > .env"#)?;
                 line.kill().await?;
                 cuts += 1;
                 println!(
-                    "cut after {alive:?}; here it stands at {:?}",
+                    "cut after {most} bytes; here it stands at {:?}",
                     mine.standing().await?
                 );
             }
@@ -323,9 +374,14 @@ echo "left open" > open-there.txt; echo SECRET=changed-there > .env"#)?;
     )?;
     let before = sh(&here, LOOK)?;
     let old_there = there.sh(LOOK)?;
-    let halfway = tokio::time::timeout(whole / 4, mover.carry(&quit, &mine, &theirs)).await;
-    yes("it was not done yet", halfway.is_err())?;
     drop(theirs);
+    let (hanging, theirs, hangs) = there.folder_until(LARGE).await?;
+    let halfway = tokio::select! {
+        answer = mover.carry(&quit, &mine, &theirs) => Some(answer),
+        () = hangs.notified() => None,
+    };
+    yes("it was not done yet", halfway.is_none())?;
+    drop((hanging, theirs));
     let (_line, theirs) = there.folder().await?;
     mover.give_up(&quit, Some(&mine), Some(&theirs)).await?;
     same("here is as it was", &before, &sh(&here, LOOK)?)?;

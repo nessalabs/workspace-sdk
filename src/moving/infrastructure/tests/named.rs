@@ -315,10 +315,11 @@ fn meddle(root: &Path, at: &'static str, nth: u64) -> Folder {
 }
 #[tokio::test]
 async fn a_file_that_changes_on_the_way_stops_the_move() {
-    // After the checkpoint was saved, and before the files are read.
+    // After the checkpoint was saved, and before the files are read. The hold
+    // and what happens with secrets are saved before it.
     let lab = Lab::new();
     write(&lab.a, "x", vec![7; 200_000]);
-    let from = meddle(&lab.a, "publish", 1);
+    let from = meddle(&lab.a, "publish", 2);
     let error = lab
         .mover
         .carry(&key("one"), &from, &open(&lab.b))
@@ -331,7 +332,7 @@ async fn a_file_that_changes_on_the_way_stops_the_move() {
     // The same length, so only the contents say so.
     let lab = Lab::new();
     write(&lab.a, "x", "CHANGED");
-    let from = meddle(&lab.a, "publish", 1);
+    let from = meddle(&lab.a, "publish", 2);
     let error = lab
         .mover
         .carry(&key("one"), &from, &open(&lab.b))

@@ -1,6 +1,7 @@
 //! Repositories as git itself reads and writes them, so that linked
 //! worktrees, submodules and every way of storing refs look the same.
 use super::disk::{open_file, present, read_small, Disk};
+use super::walk::joined;
 use crate::moving::domain::{
     every_repository_has, holds_secrets, may_be_tracked, sha256, travelling_state, travels,
     without_address, without_credentials, Blob, Change, Head, Index, LeftBehind, MoveError,
@@ -264,12 +265,13 @@ impl Git {
             })
             .collect())
     }
-    /// What stays in the repository at `at` because git ignores it.
+    /// What stays in the repository at `at`, which is `path` in the folder,
+    /// because git ignores it.
     ///
     /// Where secrets travel they are not among it, and neither is a folder that
     /// is only ignored because everything in it is, when a secret is in it: the
     /// other things in it are, one by one. Asks git once.
-    pub fn staying(&self, at: &Path, secrets: Secrets) -> Result<Staying> {
+    pub fn staying(&self, at: &Path, path: &str, secrets: Secrets) -> Result<Staying> {
         let mut left = self.ignored(at)?;
         if secrets == Secrets::Stay {
             let things = left.into_keys().map(|name| (name, Why::Ignored)).collect();
@@ -278,7 +280,8 @@ impl Git {
         let secret: Vec<Vec<u8>> = left
             .iter()
             .filter(|(name, is_folder)| {
-                str::from_utf8(name).is_ok_and(|path| holds_secrets(path, **is_folder))
+                str::from_utf8(name)
+                    .is_ok_and(|name| holds_secrets(&joined(path, name), **is_folder))
             })
             .map(|(name, _)| name.clone())
             .collect();

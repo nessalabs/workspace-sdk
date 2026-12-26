@@ -280,6 +280,17 @@ impl Arrival<'_> {
         let paths = self.plan.deleted.iter().enumerate();
         paths.map(move |(n, path)| (self.root.join(path), kept.join(n.to_string())))
     }
+    /// Whether every folder from the root to `path` is a real one. Through a
+    /// link the path would be somewhere else.
+    fn is_reached(&self, path: &Path) -> Result<bool> {
+        let above = path.ancestors().skip(1);
+        for folder in above.take_while(|folder| folder.starts_with(self.root)) {
+            if !present(folder)?.is_some_and(|found| found.is_dir()) {
+                return Ok(folder == self.root);
+            }
+        }
+        Ok(true)
+    }
     fn advance(&self, to: Stage) -> Result<()> {
         self.control.change(|ledger| {
             ledger.stage(self.moving)?;
@@ -568,12 +579,12 @@ impl Arrival<'_> {
                     let locals = self.plan.locals.iter();
                     let locals = locals.map(|path| (self.root.join(path), old.join(path)));
                     for (from, to) in secrets.chain(locals) {
-                        // One that never came back, or that someone deleted,
-                        // does not stop the rest.
-                        let folder = to.parent().unwrap_or(&to);
-                        if present(&from)?.is_some()
+                        // One that never came back, that someone deleted, or
+                        // whose folder someone replaced does not stop the rest.
+                        if self.is_reached(&from)?
+                            && self.is_reached(&to)?
+                            && present(&from)?.is_some()
                             && present(&to)?.is_none()
-                            && present(folder)?.is_some()
                         {
                             self.control.disk.shift(&from, &to)?;
                         }

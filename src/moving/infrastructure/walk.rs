@@ -98,7 +98,7 @@ pub(crate) fn walk(git: &Git, root: &Path, secrets: Secrets) -> Result<Seen> {
             seen.repositories.insert(folder.clone());
             rules.repository = Some(Rc::new(Known {
                 at: folder.clone(),
-                ignored: git.staying(&at, secrets)?,
+                ignored: git.staying(&at, &folder, secrets)?,
                 committed: git.committed(&at)?,
             }));
             rules.git.clear();
