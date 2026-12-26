@@ -21,6 +21,16 @@ use std::{
 /// Folders git keeps while something is under way.
 const STATE_FOLDERS: [&str; 3] = ["rebase-merge", "rebase-apply", "sequencer"];
 
+/// Lists what git ignores.
+const IGNORED: [&str; 6] = [
+    "ls-files",
+    "-z",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "--directory",
+];
+
 type Result<T> = std::result::Result<T, MoveError>;
 /// The newest first: the commit and its message.
 pub(crate) type Stashes = Vec<(String, String)>;
@@ -242,19 +252,38 @@ impl Git {
     /// The paths git ignores in the repository at `at`, each with whether it is
     /// a folder: a whole one where everything in it is. What is in one is named
     /// too, unless a rule names the folder.
-    pub fn ignored(&self, at: &Path) -> Result<BTreeMap<Vec<u8>, bool>> {
-        let names = self.names(
-            at,
-            &[
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-            ],
-        )?;
-        Ok(names
+    fn ignored(&self, at: &Path) -> Result<BTreeMap<Vec<u8>, bool>> {
+        Ok(Self::with_kinds(self.names(at, &IGNORED)?))
+    }
+    /// The same for `folder`, anywhere in a repository, and only by the rules
+    /// that the repository has: not by those of this machine's own settings.
+    /// Answers the top of the repository too.
+    pub fn ignored_by_its_own_rules(
+        &self,
+        folder: &Path,
+    ) -> Result<(PathBuf, BTreeMap<Vec<u8>, bool>)> {
+        let ask = |args: &[&str]| {
+            let mut command = self.command(folder);
+            command.env_remove("GIT_CEILING_DIRECTORIES");
+            command.args(["-c", "core.excludesFile=/dev/null"]);
+            let output = Self::finish(command.args(args), b"")?;
+            match output.status.success() {
+                true => Ok(output.stdout),
+                false => Err(failed(&output)),
+            }
+        };
+        let up = text(ask(&["rev-parse", "--show-cdup"])?)?;
+        let mut top = folder.to_owned();
+        for _ in up.trim().split('/').filter(|part| !part.is_empty()) {
+            top.pop();
+        }
+        let listed = ask(&IGNORED)?;
+        let names = listed.split(|byte| *byte == 0);
+        let names = names.filter(|name| !name.is_empty()).map(<[u8]>::to_vec);
+        Ok((top, Self::with_kinds(names)))
+    }
+    fn with_kinds(names: impl IntoIterator<Item = Vec<u8>>) -> BTreeMap<Vec<u8>, bool> {
+        names
             .into_iter()
             .map(|mut name| {
                 let is_folder = name.ends_with(b"/");
@@ -263,7 +292,7 @@ impl Git {
                 }
                 (name, is_folder)
             })
-            .collect())
+            .collect()
     }
     /// What stays in the repository at `at`, which is `path` in the folder,
     /// because git ignores it.

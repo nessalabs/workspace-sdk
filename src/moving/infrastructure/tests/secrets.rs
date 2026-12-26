@@ -550,16 +550,48 @@ async fn the_ignored_secrets_are_the_ones_that_a_move_carries() {
 }
 
 #[test]
-fn only_the_top_folder_of_a_repository_is_asked_for_its_ignored_secrets() {
+fn a_folder_in_a_repository_is_asked_for_its_own_ignored_secrets() {
     let lab = Lab::new();
     project(&lab.a);
     write(&lab.a, "app/.env", "KEY=2");
-    std::os::unix::fs::symlink(lab.a.join("app"), lab.a.join("link")).unwrap();
-    std::os::unix::fs::symlink(&lab.a, lab.a.join("top")).unwrap();
-    for other in ["app", "app/../app", "link"] {
-        let answer = ignored_secrets(&lab.a.join(other));
-        assert!(matches!(answer, Err(MoveError::Git(_))), "{other}");
+    write(&lab.a, "app/deep/.env", "KEY=3");
+    write(&lab.a, "app/kept/.env", "KEY=4");
+    write(&lab.a, "shut/in/.env", "KEY=5");
+    write(&lab.a, ".workspaceignore", "app/kept\nshut\n");
+    write(&lab.a, "shut/in/.workspaceignore", "!.env\n");
+    link(&lab.a, "app", "link");
+    for folder in ["app", "app/../app", "link"] {
+        let named = ignored_secrets(&lab.a.join(folder)).unwrap();
+        assert_eq!(named, [".env", "deep/.env"], "{folder}");
     }
-    let named = ignored_secrets(&lab.a.join("top")).unwrap();
-    assert_eq!(named, [".env", "app/.env"]);
+    assert_eq!(
+        ignored_secrets(&lab.a.join("shut/in")).unwrap(),
+        [""; 0],
+        "a folder above says no"
+    );
+    fs::rename(lab.a.join(".git"), lab.a.join("elsewhere")).unwrap();
+    assert!(matches!(ignored_secrets(&lab.a), Err(MoveError::Git(_))));
+    link(&lab.a, "elsewhere", ".git");
+    let named = ignored_secrets(&lab.a).unwrap();
+    assert_eq!(named, [".env", "app/.env", "app/deep/.env"]);
+}
+
+#[test]
+fn a_secret_that_a_copy_would_not_ignore_is_not_named() {
+    let lab = Lab::new();
+    repository(&lab.a);
+    write(&lab.a, "main.js", "1");
+    commit(&lab.a, "first");
+    write(&lab.a, "mine", ".env\n");
+    let mine = lab.a.join("mine");
+    git(
+        &lab.a,
+        &["config", "core.excludesFile", mine.to_str().unwrap()],
+    );
+    write(&lab.a, ".git/info/exclude", "*.pem\n");
+    write(&lab.a, ".env", "only this machine ignores it");
+    write(&lab.a, "server.pem", "the repository ignores it");
+    write(&lab.a, "own/.gitignore", "*\n");
+    write(&lab.a, "own/deep/client.key", "a rule that stays");
+    assert_eq!(ignored_secrets(&lab.a).unwrap(), ["server.pem"]);
 }

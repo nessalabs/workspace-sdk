@@ -15,13 +15,16 @@ use std::{
     path::Path,
 };
 
-/// The files in the repository at `root` that hold a secret and that git
-/// ignores, by their paths there, in order.
+/// The files in `folder`, which is in a repository, that hold a secret and
+/// that git ignores, by their paths in the folder, in order.
 ///
 /// Of what git ignores, these are the files that
-/// [`Secrets::Travel`](super::super::Secrets::Travel) carries. Not among them:
+/// [`Secrets::Travel`](super::super::Secrets::Travel) carries and that are
+/// ignored in a copy of the repository too. Not among them:
 ///
 /// - a secret that git does not ignore, tracked or not
+/// - one that only this machine's own settings ignore (`core.excludesFile`), or
+///   a `.gitignore` that is ignored itself: in a copy, `git add` would take it
 /// - what is in a folder that a rule of git names, such as `node_modules`,
 ///   unless the folder is one for sign-ins, such as `.aws`
 /// - what `.workspaceignore` names
@@ -31,25 +34,37 @@ use std::{
 /// - a path that is not text, a folder that git may not read, and a file that
 ///   is gone before it is looked at
 ///
-/// Runs git once and blocks. O(n log n) in the paths that git lists and those
+/// Runs git twice and blocks. O(n log n) in the paths that git lists and those
 /// in folders for sign-ins. Each `.workspaceignore` is read once.
 ///
 /// # Errors
-/// [`MoveError::Git`] when `root` is not the top folder of a repository that
-/// git can read, [`Refusal::IgnoreRules`] for a `.workspaceignore` that makes
-/// no sense, [`Refusal::Layout`] for a worktree on the way to a secret whose
-/// repository is gone, and [`MoveError::Disk`] when `root` or a folder for
-/// sign-ins cannot be read.
-pub fn ignored_secrets(root: &Path) -> Result<Vec<String>, MoveError> {
-    let root = &fs::canonicalize(root)?;
-    if !Git::is_repository(root)? {
-        let why = format!("{} is not the top folder of a repository", root.display());
-        return Err(MoveError::Git(why));
-    }
+/// [`MoveError::Git`] when `folder` is not in a repository that git can read,
+/// [`Refusal::IgnoreRules`] for a `.workspaceignore` that makes no sense,
+/// [`Refusal::Layout`] for a worktree on the way to a secret whose repository
+/// is gone, and [`MoveError::Disk`] when `folder` or a folder for sign-ins
+/// cannot be read.
+pub fn ignored_secrets(folder: &Path) -> Result<Vec<String>, MoveError> {
+    let root = &fs::canonicalize(folder)?;
+    let (top, ignored_there) = Git::new("git").ignored_by_its_own_rules(root)?;
+    let Some(above) = rules_above(root, &top)? else {
+        return Ok(Vec::new());
+    };
+    let own_rules: BTreeSet<&[u8]> = ignored_there
+        .keys()
+        .filter_map(|path| path.strip_suffix(b".gitignore"))
+        .filter(|folder| folder.is_empty() || folder.ends_with(b"/"))
+        .collect();
+    let stays_ignored = |path: &[u8]| {
+        let mut folders = (0..=path.len()).filter(|end| *end == 0 || path[end - 1] == b'/');
+        !folders.any(|end| own_rules.contains(&path[..end]))
+    };
     let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut whole = BTreeSet::new();
-    for (path, is_folder) in Git::new("git").ignored(root)? {
-        let Ok(path) = String::from_utf8(path) else {
+    for (path, is_folder) in &ignored_there {
+        if !stays_ignored(path) {
+            continue;
+        }
+        let (Ok(path), is_folder) = (String::from_utf8(path.clone()), *is_folder) else {
             continue;
         };
         if !holds_secrets(&path, is_folder) {
@@ -69,10 +84,9 @@ pub fn ignored_secrets(root: &Path) -> Result<Vec<String>, MoveError> {
         }
     }
     let mut found = Vec::new();
-    let mut folders = vec![(String::new(), Vec::<Gitignore>::new(), false)];
+    let mut folders = vec![(String::new(), above, false)];
     while let Some((folder, mut rules, all)) = folders.pop() {
-        let own = load_ignore(&root.join(&folder), ".workspaceignore");
-        rules.extend(own.map_err(|error| Refusal::IgnoreRules(format!("{folder}: {error}")))?);
+        rules.extend(rules_in(&root.join(&folder))?);
         let names = match all {
             true => names_in(&root.join(&folder))?,
             false => named.remove(&folder).unwrap_or_default(),
@@ -100,6 +114,26 @@ pub fn ignored_secrets(root: &Path) -> Result<Vec<String>, MoveError> {
     }
     found.sort();
     Ok(found)
+}
+
+fn rules_in(folder: &Path) -> Result<Option<Gitignore>, MoveError> {
+    load_ignore(folder, ".workspaceignore")
+        .map_err(|error| Refusal::IgnoreRules(format!("{}: {error}", folder.display())).into())
+}
+
+/// The rules that the folders above `folder` have for it, up to `top`, or
+/// `None` when one of them names it or a folder it is in.
+fn rules_above(folder: &Path, top: &Path) -> Result<Option<Vec<Gitignore>>, MoveError> {
+    let mut rules = Vec::new();
+    let mut at = top.to_owned();
+    for part in folder.strip_prefix(top).unwrap_or(Path::new("")) {
+        rules.extend(rules_in(&at)?);
+        at.push(part);
+        if ignored(&rules, &at, true) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(rules))
 }
 
 /// What is at `path`, or `None` when it is gone.
