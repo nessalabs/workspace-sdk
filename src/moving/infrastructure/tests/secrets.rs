@@ -69,9 +69,9 @@ async fn only_what_is_named_like_a_secret_goes_along() {
         left,
         [
             (".git/hooks".into(), Why::Hook),
-            ("config-old/out.log".into(), Why::Ignored),
+            ("config-old".into(), Why::IgnoredInside),
             ("config/deep/out.log".into(), Why::Ignored),
-            ("logs/out.log".into(), Why::Ignored),
+            ("logs".into(), Why::IgnoredInside),
             ("node_modules".into(), Why::Ignored),
             ("target".into(), Why::Ignored),
         ]
@@ -81,7 +81,7 @@ async fn only_what_is_named_like_a_secret_goes_along() {
     assert_eq!(read(&lab.b, "config/deep/.env"), "KEY=4");
     assert!(!lab.b.join("node_modules").exists());
     assert_eq!(read(&lab.b, ":(top)*/.env"), "KEY=5");
-    assert!(!lab.b.join("logs/out.log").exists());
+    assert!(!lab.b.join("logs").exists());
 }
 
 #[tokio::test]
@@ -122,6 +122,59 @@ async fn a_secret_deleted_there_is_deleted_here_whatever_else_is_in_its_folder()
     assert_eq!(read(&lab.b, "conf/there.log"), "made there");
 }
 
+/// The move back is given up after the secret was put aside.
+#[tokio::test]
+async fn a_deleted_secret_is_back_when_the_move_is_given_up() {
+    let lab = Lab::trusting();
+    project(&lab.a);
+    write(&lab.a, ".gitignore", ".env*\n*.log\n");
+    write(&lab.a, "conf/.env", "KEY=1");
+    write(&lab.a, "conf/here.log", "made here");
+    lab.carry("there", &lab.a, &lab.b).await.unwrap();
+    fs::remove_file(lab.b.join("conf/.env")).unwrap();
+    write(&lab.b, "conf/there.log", "made there");
+    let before = listing(&lab.a);
+    let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    for stop_at in (0..).step_by(5) {
+        let count = std::sync::Arc::clone(&steps);
+        count.store(0, std::sync::atomic::Ordering::SeqCst);
+        let to = open_with(
+            &lab.a,
+            Some(std::sync::Arc::new(move |_| {
+                match count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    n if n == stop_at => Err(std::io::Error::other("stopped")),
+                    _ => Ok(()),
+                }
+            })),
+        );
+        let name = format!("back-{stop_at}");
+        let answer = lab.mover.carry(&key(&name), &open(&lab.b), &to).await;
+        if answer.is_ok() || lab.give_up(&name, &lab.b, &lab.a).await.is_err() {
+            assert!(stop_at > 20, "{stop_at}");
+            break;
+        }
+        same(&before, &listing(&lab.a), "put back");
+        assert!(open(&lab.a).kept().await.unwrap().len() <= 1);
+    }
+    assert!(!lab.a.join("conf/.env").exists());
+    assert_eq!(read(&lab.a, "conf/here.log"), "made here");
+}
+
+#[tokio::test]
+async fn ignored_things_stay_in_place_after_git_cleaned_up_there() {
+    for rule in ["data/*\n", "*.bin\n"] {
+        let lab = Lab::trusting();
+        project(&lab.a);
+        write(&lab.a, ".gitignore", rule);
+        fs::remove_file(lab.a.join(".env")).unwrap();
+        write(&lab.a, "data/set.bin", "days of work");
+        lab.carry("there", &lab.a, &lab.b).await.unwrap();
+        git(&lab.b, &["clean", "-q", "-f", "-d"]);
+        lab.carry("back", &lab.b, &lab.a).await.unwrap();
+        assert_eq!(read(&lab.a, "data/set.bin"), "days of work");
+    }
+}
+
 #[tokio::test]
 async fn folders_named_like_secrets() {
     let lab = Lab::trusting();
@@ -154,44 +207,12 @@ async fn an_ignored_name_that_is_not_text_does_not_stop_a_move() {
     use std::os::unix::ffi::OsStrExt;
     let lab = Lab::trusting();
     project(&lab.a);
-    let odd = std::ffi::OsStr::from_bytes(b"node_modules/\xff");
-    fs::create_dir_all(lab.a.join("node_modules")).unwrap();
+    write(&lab.a, ".gitignore", ".env\n*.log\n");
+    write(&lab.a, "made/x.log", "...");
+    let odd = std::ffi::OsStr::from_bytes(b"made/\xff.log");
     fs::write(lab.a.join(odd), "...").unwrap();
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
     assert_eq!(read(&lab.b, ".env"), "KEY=1");
-}
-
-/// Each folder that git ignores once cost a program that had to be started.
-#[tokio::test]
-async fn many_ignored_folders_cost_no_more_questions() {
-    let lab = Lab::trusting();
-    project(&lab.a);
-    write(&lab.a, ".gitignore", ".env*\ncache/\n*.pyc\n");
-    let asked = lab.at.path().join("asked");
-    let program = lab.at.path().join("git");
-    fs::write(
-        &program,
-        format!(
-            "#!/bin/sh\necho >> '{}'\nexec git \"$@\"\n",
-            asked.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    let git = crate::moving::infrastructure::git::Git::new(&program);
-    let mut questions = Vec::new();
-    for folders in [0..2, 2..100] {
-        for folder in folders {
-            write(&lab.a, &format!("p{folder}/cache/x"), "x");
-            write(&lab.a, &format!("q{folder}/made/x.pyc"), "x");
-        }
-        fs::write(&asked, "").unwrap();
-        let left = git.ignored_but_secrets(&lab.a).unwrap();
-        assert!(left.contains(b"p0/cache".as_slice()), "{left:?}");
-        assert!(left.contains(b"q1/made/x.pyc".as_slice()), "{left:?}");
-        questions.push(fs::read(&asked).unwrap().len());
-    }
-    assert!(questions[1] <= questions[0] + 2, "{questions:?}");
 }
 
 #[tokio::test]

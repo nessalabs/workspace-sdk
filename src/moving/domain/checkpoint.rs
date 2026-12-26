@@ -136,6 +136,9 @@ pub struct Repository {
 pub enum Why {
     /// git ignores it.
     Ignored,
+    /// A folder in which git ignores each thing there is, but not the folder.
+    /// Said where secrets travel: none is in it, so one that was is deleted.
+    IgnoredInside,
     /// `.workspaceignore` names it.
     WorkspaceIgnore,
     /// It usually holds a secret. A file that is committed exactly like this

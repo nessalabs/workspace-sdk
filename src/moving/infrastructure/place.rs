@@ -10,8 +10,8 @@ use super::{
 use crate::{
     domain::machines::MoveKey,
     moving::{
-        domain::{check_path, git_name, plan, Change, Phase, Stage},
-        Blob, Checkpoint, Entry, Head, MoveError, Packed, Refusal, Repository, Why,
+        domain::{check_path, git_name, holds_secrets, plan, Change, Phase, Stage},
+        Blob, Checkpoint, Entry, Head, MoveError, Packed, Refusal, Repository, Secrets, Why,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,8 @@ use std::{
 
 /// Says that a repository keeps commits for a move.
 const PROTECTED: &str = "protected.json";
+/// Folders of a move whose contents are kept until someone lets them go.
+const KEPT: [&str; 3] = ["old", "deleted", "given-up"];
 
 type Result<T> = std::result::Result<T, MoveError>;
 
@@ -43,6 +45,10 @@ pub(crate) struct Plan {
     git_stays: bool,
     /// What stays on this machine and goes back to where it was.
     pub locals: BTreeSet<String>,
+    /// Secrets that are deleted on the machine the work comes from, in folders
+    /// that are in `locals`.
+    #[serde(default)]
+    deleted: BTreeSet<String>,
 }
 
 impl Plan {
@@ -83,12 +89,14 @@ impl Plan {
             repositories.insert(wanted.path.clone(), changes);
         }
         let locals = locals(root, &before, &incoming)?;
+        let deleted = deleted_secrets(&before, &incoming, &locals);
         Ok(Self {
             incoming,
             before,
             repositories,
             git_stays,
             locals,
+            deleted,
         })
     }
     /// The repository that is changed where it is, if any.
@@ -199,6 +207,36 @@ fn locals(root: &Path, before: &Checkpoint, incoming: &Checkpoint) -> Result<BTr
     }
     Ok(locals)
 }
+/// Secrets that left from here and are deleted there, although the folder they
+/// are in is one that stays on each machine.
+fn deleted_secrets(
+    before: &Checkpoint,
+    incoming: &Checkpoint,
+    locals: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    if before.secrets == Secrets::Stay {
+        return BTreeSet::new();
+    }
+    let without: BTreeSet<&str> = incoming
+        .left_behind
+        .iter()
+        .filter(|left| left.why == Why::IgnoredInside && locals.contains(&left.path))
+        .map(|left| left.path.as_str())
+        .collect();
+    let in_one = |path: &str| {
+        path.match_indices('/')
+            .any(|(end, _)| without.contains(&path[..end]))
+    };
+    let files = before
+        .entries
+        .iter()
+        .filter(|entry| !matches!(entry, Entry::Folder { .. }));
+    files
+        .map(Entry::path)
+        .filter(|path| holds_secrets(path, false) && in_one(path))
+        .map(str::to_owned)
+        .collect()
+}
 /// Whether `folder` and all it is in are folders and not links to some.
 fn is_real_folder(root: &Path, folder: &str) -> Result<bool> {
     let ends = folder.match_indices('/').map(|(end, _)| end);
@@ -221,6 +259,16 @@ pub(crate) struct Arrival<'a> {
 impl Arrival<'_> {
     fn at(&self, name: &str) -> PathBuf {
         self.control.of(self.moving).join(name)
+    }
+    /// Where each secret is that was deleted on the other machine, and where it
+    /// is kept.
+    fn deleted(&self) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
+        let kept = self.at("deleted");
+        let paths = self.plan.deleted.iter().enumerate();
+        paths.map(move |(n, path)| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            (self.root.join(path), kept.join(format!("{n}-{name}")))
+        })
     }
     fn advance(&self, to: Stage) -> Result<()> {
         self.control.change(|ledger| {
@@ -457,6 +505,12 @@ impl Arrival<'_> {
                     for path in &self.plan.locals {
                         self.shift(&old.join(path), &self.root.join(path))?;
                     }
+                    if !self.plan.deleted.is_empty() {
+                        fs::create_dir_all(self.at("deleted"))?;
+                    }
+                    for (here, kept) in self.deleted() {
+                        self.shift(&here, &kept)?;
+                    }
                 }
                 Phase::Git => {
                     if self.own_work()?.is_some() {
@@ -500,11 +554,17 @@ impl Arrival<'_> {
                 }
                 Phase::Locals => {
                     let old = self.at("old");
-                    for path in &self.plan.locals {
-                        let (from, to) = (self.root.join(path), old.join(path));
+                    let secrets = self.deleted().map(|(here, kept)| (kept, here));
+                    let locals = self.plan.locals.iter();
+                    let locals = locals.map(|path| (self.root.join(path), old.join(path)));
+                    for (from, to) in secrets.chain(locals) {
                         // One that never came back, or that someone deleted,
                         // does not stop the rest.
-                        if present(&from)?.is_some() && present(&to)?.is_none() {
+                        let folder = to.parent().unwrap_or(&to);
+                        if present(&from)?.is_some()
+                            && present(&to)?.is_none()
+                            && present(folder)?.is_some()
+                        {
                             self.control.disk.shift(&from, &to)?;
                         }
                     }
@@ -689,7 +749,7 @@ pub(crate) fn tidy(control: &Control, moving: &MoveKey) -> Result<()> {
         return Ok(());
     }
     for name in names(&own)? {
-        if name == "old" || name == "given-up" {
+        if KEPT.iter().any(|kept| name == *kept) {
             if fs::read_dir(own.join(&name))?.next().is_none() {
                 fs::remove_dir(own.join(&name))?;
             }
@@ -705,7 +765,7 @@ pub(crate) fn tidy(control: &Control, moving: &MoveKey) -> Result<()> {
 /// Whether something is still kept of `moving`.
 pub(crate) fn keeps(control: &Control, moving: &MoveKey) -> Result<bool> {
     let own = control.of(moving);
-    for name in ["old", "given-up", PROTECTED] {
+    for name in KEPT.into_iter().chain([PROTECTED]) {
         if present(&own.join(name))?.is_some() {
             return Ok(true);
         }

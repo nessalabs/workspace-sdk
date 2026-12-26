@@ -4,7 +4,7 @@ use super::disk::{open_file, present, read_small, Disk};
 use crate::moving::domain::{
     every_repository_has, holds_secrets, may_be_tracked, sha256, travelling_state, travels,
     without_address, without_credentials, Blob, Change, Head, Index, LeftBehind, MoveError,
-    Refusal, Repository, StateFile, Why, KEPT_REFS,
+    Refusal, Repository, Secrets, StateFile, Why, KEPT_REFS,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,8 +18,6 @@ use std::{
 };
 
 /// Folders git keeps while something is under way.
-/// How many folders one command is asked about, so that their names fit.
-const FOLDERS_AT_ONCE: usize = 128;
 const STATE_FOLDERS: [&str; 3] = ["rebase-merge", "rebase-apply", "sequencer"];
 
 type Result<T> = std::result::Result<T, MoveError>;
@@ -97,11 +95,10 @@ fn names_of(listing: &[u8]) -> impl Iterator<Item = String> + '_ {
         String::from_utf8_lossy(name.unwrap_or_default()).into_owned()
     })
 }
-/// Whether one of `names` is in `folder`.
-fn any_in(names: &BTreeSet<Vec<u8>>, folder: &str) -> bool {
-    let start = format!("{folder}/").into_bytes();
-    let next = names.range(start.clone()..).next();
-    next.is_some_and(|name| name.starts_with(&start))
+/// The folders that `path` is in.
+fn folders_of(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let ends = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+    ends.map(|(end, _)| &path[..end])
 }
 fn is_oid(word: &str) -> bool {
     matches!(word.len(), 40 | 64) && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -131,8 +128,7 @@ impl Git {
             .env("GIT_COMMITTER_NAME", "Workspace SDK")
             .env("GIT_COMMITTER_EMAIL", "move@workspace.invalid")
             .stderr(Stdio::piped())
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .arg("--no-pager");
+            .args(["--no-pager", "--literal-pathspecs"]);
         for setting in [
             "core.hooksPath=/dev/null",
             "core.fsmonitor=false",
@@ -229,22 +225,17 @@ impl Git {
     /// The paths git ignores in the repository at `at`: a whole folder where
     /// everything in it is.
     pub fn ignored(&self, at: &Path) -> Result<BTreeSet<Vec<u8>>> {
-        self.ignored_in(at, &[])
-    }
-    /// The same in some `folders` of it, or in all of it when none is named.
-    /// Names begin at the repository. git can list the folders themselves too.
-    fn ignored_in(&self, at: &Path, folders: &[String]) -> Result<BTreeSet<Vec<u8>>> {
-        let mut args = vec![
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "--",
-        ];
-        args.extend(folders.iter().map(String::as_str));
-        let names = self.names(at, &args)?;
+        let names = self.names(
+            at,
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ],
+        )?;
         Ok(names
             .into_iter()
             .map(|mut name| {
@@ -255,80 +246,49 @@ impl Git {
             })
             .collect())
     }
-    /// What stays when secrets travel. Secrets are not among it. A folder is
-    /// only when a rule names it or one it is in. Where each thing in it is
-    /// ignored for itself, those things are named instead, so that the other
-    /// machine can tell a secret that was deleted from one that stayed.
+    /// What stays in the repository at `at` because git ignores it, and how
+    /// each thing is ignored.
     ///
-    /// Asks git at most twice for each level of such folders in each other, and
-    /// once more for every [`FOLDERS_AT_ONCE`] of them.
-    pub fn ignored_but_secrets(&self, at: &Path) -> Result<BTreeSet<Vec<u8>>> {
-        let mut left = BTreeSet::new();
-        let mut listed = self.ignored(at)?;
-        let mut new = listed.clone();
-        while !new.is_empty() {
-            let mut folders = BTreeSet::new();
-            for name in std::mem::take(&mut new) {
-                // The walk refuses such a name where it matters.
-                let Ok(path) = String::from_utf8(name.clone()) else {
-                    left.insert(name);
-                    continue;
-                };
-                let is_folder = present(&at.join(&path))?.is_some_and(|found| found.is_dir());
-                if holds_secrets(&path, is_folder) {
-                    continue;
-                }
-                if is_folder {
-                    folders.insert(path);
-                } else {
-                    left.insert(name);
-                }
-            }
-            let named = self.named_by_a_rule(at, &folders)?;
-            let mut untold = Vec::new();
-            for folder in folders {
-                if named.contains(&folder) {
-                    left.insert(folder.into_bytes());
-                } else if !any_in(&listed, &folder) {
-                    // Other versions of git have told what is in it already.
-                    untold.push(folder);
-                }
-            }
-            for some in untold.chunks(FOLDERS_AT_ONCE) {
-                let asked: Vec<String> = some.iter().map(|folder| format!("{folder}/")).collect();
-                new.extend(self.ignored_in(at, &asked)?);
-            }
-            new.retain(|name| !listed.contains(name));
-            for folder in untold.into_iter().filter(|folder| !any_in(&new, folder)) {
-                left.insert(folder.into_bytes());
-            }
-            listed.extend(new.iter().cloned());
+    /// Where secrets travel they are not among it, and neither is a folder that
+    /// is only ignored because everything in it is, when a secret is in it: the
+    /// other things in it are, one by one. Asks git once.
+    pub fn staying(&self, at: &Path, secrets: Secrets) -> Result<BTreeMap<Vec<u8>, Why>> {
+        let mut left: BTreeMap<_, _> = self
+            .ignored(at)?
+            .into_iter()
+            .map(|name| (name, Why::Ignored))
+            .collect();
+        if secrets == Secrets::Stay {
+            return Ok(left);
         }
+        let mut secret = Vec::new();
+        for name in left.keys() {
+            let Ok(path) = str::from_utf8(name) else {
+                continue;
+            };
+            // Only a file can be one by its own name.
+            let is_secret = holds_secrets(path, true)
+                || (holds_secrets(path, false)
+                    && !present(&at.join(path))?.is_some_and(|found| found.is_dir()));
+            if is_secret {
+                secret.push(name.clone());
+            }
+        }
+        for name in secret {
+            for folder in folders_of(&name) {
+                left.remove(folder);
+            }
+            left.remove(&name);
+        }
+        // git names what is in such a folder beside the folder itself.
+        let inside: BTreeSet<Vec<u8>> = left
+            .keys()
+            .flat_map(|name| folders_of(name))
+            .filter(|folder| left.contains_key(*folder))
+            .map(<[u8]>::to_vec)
+            .collect();
+        left.extend(inside.into_iter().map(|name| (name, Why::IgnoredInside)));
         Ok(left)
-    }
-    /// Those of `folders` that a rule names, or that are in one it names.
-    fn named_by_a_rule(&self, at: &Path, folders: &BTreeSet<String>) -> Result<BTreeSet<String>> {
-        if folders.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        // This command takes no literal names. After "./" none is special.
-        let asked: String = folders.iter().map(|path| format!("./{path}\0")).collect();
-        let mut command = self.command(at);
-        command.env("GIT_LITERAL_PATHSPECS", "0").args([
-            "check-ignore",
-            "-z",
-            "--no-index",
-            "--stdin",
-        ]);
-        let answer = Self::finish(&mut command, asked.as_bytes())?;
-        match answer.status.code() {
-            Some(0 | 1) => Ok(text(answer.stdout)?
-                .split_terminator('\0')
-                .filter_map(|path| path.strip_prefix("./"))
-                .map(str::to_owned)
-                .collect()),
-            _ => Err(failed(&answer)),
-        }
     }
     /// The files of the commit that is checked out, each with the object it is
     /// there. The index is not asked: it can be told to say nothing.

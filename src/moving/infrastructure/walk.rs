@@ -34,7 +34,7 @@ pub(crate) struct Seen {
 /// What one repository says about the files in it.
 struct Known {
     at: String,
-    ignored: BTreeSet<Vec<u8>>,
+    ignored: BTreeMap<Vec<u8>, Why>,
     committed: BTreeMap<Vec<u8>, String>,
 }
 impl Known {
@@ -87,10 +87,7 @@ pub(crate) fn walk(git: &Git, root: &Path, secrets: Secrets) -> Result<Seen> {
             seen.repositories.insert(folder.clone());
             rules.repository = Some(Rc::new(Known {
                 at: folder.clone(),
-                ignored: match secrets {
-                    Secrets::Stay => git.ignored(&at)?,
-                    Secrets::Travel => git.ignored_but_secrets(&at)?,
-                },
+                ignored: git.staying(&at, secrets)?,
                 committed: git.committed(&at)?,
             }));
             rules.git.clear();
@@ -159,9 +156,11 @@ fn stays(
     let full = root.join(path);
     let repository = rules.repository.as_deref();
     let travels = secrets == Secrets::Travel && holds_secrets(path, kind.is_dir());
-    if repository.is_some_and(|known| known.ignored.contains(known.inside(path)))
-        || (!travels && ignored(&rules.git, &full, kind.is_dir()))
-    {
+    let why = repository.and_then(|known| known.ignored.get(known.inside(path)));
+    if why.is_some() {
+        return Ok(why.copied());
+    }
+    if !travels && ignored(&rules.git, &full, kind.is_dir()) {
         return Ok(Some(Why::Ignored));
     }
     if ignored(&rules.workspace, &full, kind.is_dir()) {

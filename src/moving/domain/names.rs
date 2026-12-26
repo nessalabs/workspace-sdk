@@ -46,12 +46,11 @@ pub(crate) fn secret_path(path: &str) -> bool {
 /// only the name of such a file, like a Python environment called `.env`, is
 /// none.
 pub(crate) fn holds_secrets(path: &str, is_folder: bool) -> bool {
-    let in_one = |path: &str| {
-        path.to_lowercase()
-            .split('/')
-            .any(|folder| SECRET_DIRECTORIES.contains(&folder))
-    };
-    in_one(path) || (!is_folder && secret_path(path))
+    let for_sign_ins = path
+        .to_lowercase()
+        .split('/')
+        .any(|folder| SECRET_DIRECTORIES.contains(&folder));
+    for_sign_ins || (!is_folder && secret_path(path))
 }
 
 /// Whether a folder called `name` is made again from the project's own files.
