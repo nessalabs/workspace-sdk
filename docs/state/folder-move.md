@@ -76,7 +76,7 @@ stateDiagram-v2
 | FOLDER-008 | A move that is given up puts back what the destination had. Doing so only moves files back and reads what that machine wrote down itself, so nothing that arrived can prevent it. Whatever a move replaced, and whatever someone changed meanwhile, is kept until someone calls `let_go`. A repository is prepared as a copy and swapped by renaming, see below. | `PutBackWhole` (control `give-up-without-putting-back`); `a_full_disk_at_any_step_leaves_what_was_there`, `what_someone_wrote_while_the_destination_was_held_is_kept`, `files_and_rules_that_cannot_be_read_do_not_wedge_the_folder`, `a_repository_that_cannot_be_used_does_not_touch_the_one_that_is_there`, `no_stash_is_lost_wherever_it_stops`, `edits_that_rules_would_leave_out_are_kept_too`, `a_commit_made_in_what_arrived_is_kept_when_it_is_given_up` |
 | FOLDER-009 | Bytes are named by their SHA-256 and checked before they are used. A file the destination has, and has not changed, is not sent. | `an_unchanged_file_is_never_sent_twice`, `a_transfer_goes_on_where_it_stopped`, `received_bytes_are_read_again_before_they_are_used`; damaged bytes in the random folders |
 | FOLDER-010 | Hooks, and unless the application says otherwise (FOLDER-011) files with the usual names of secrets, and every setting but a short list of harmless ones stay on their machine, and the caller is told which. A checkpoint from another machine cannot bring a hook or such a setting, write outside the folder, or make this machine send a file with such a name on the way back. | `secrets_hooks_and_sign_ins_stay_and_are_named`, `a_repository_from_elsewhere_cannot_bring_a_program`, `nothing_is_written_through_a_link_or_a_file`; the tests in `untrusted.rs` |
-| FOLDER-011 | An application can let secrets travel (`Secrets::Travel`), for machines that are all the same person's. Then such files go there and come back like the rest, also where git ignores them. That is chosen where the `Mover` is made: a machine that began the same move with another choice is refused before anything is sent. A secret that did not leave with the work is never replaced or removed by it. | `an_ignored_secret_goes_there_and_comes_back_changed`, `only_what_is_named_like_a_secret_goes_along`, `a_folder_can_still_say_that_a_secret_stays`, `secrets_that_never_left_are_not_replaced_or_removed`, `a_move_is_not_taken_up_with_another_choice`, `a_box_that_says_secrets_travel_is_not_believed`; every second of the random folders below |
+| FOLDER-011 | An application can let secrets travel (`Secrets::Travel`), for machines that are all the same person's. Then such files go there and come back like the rest, also where git ignores them. That is chosen where the `Mover` is made: a machine that began the same move with another choice is refused before anything is sent. A secret that did not leave with the work is never replaced or removed by it. | `an_ignored_secret_goes_there_and_comes_back_changed`, `only_what_is_named_like_a_secret_goes_along`, `a_rule_about_what_is_in_a_folder_lets_its_secret_travel`, `a_secret_deleted_there_is_deleted_here_whatever_else_is_in_its_folder`, `folders_named_like_secrets`, `an_ignored_secret_travels_without_a_repository`, `many_ignored_folders_cost_no_more_questions`, `a_folder_can_still_say_that_a_secret_stays`, `secrets_that_never_left_are_not_replaced_or_removed`, `a_move_is_not_taken_up_with_another_choice`, `a_box_that_says_secrets_travel_is_not_believed`; every second of the random folders below |
 
 FOLDER-001 holds for programs that ask. Whatever starts an agent in a project has to take a `WorkPermit` first and keep it until the agent and what it started have ended.
 
@@ -110,11 +110,14 @@ A project often needs its `.env` to build or run. An application that moves work
 | | `Stay` | `Travel` |
 | --- | --- | --- |
 | `.env`, `config/server.pem` | Stays | Travels, with its permissions |
-| `node_modules/pkg/.env`, where git ignores `node_modules` itself | Stays | Stays with the folder |
+| `conf/.env`, where a rule names what is in `conf`, such as `conf/*` | Stays | Travels |
+| `node_modules/pkg/.env`, where a rule names the folder `node_modules` | Stays | Stays with the folder |
+| `.ssh`, `.aws` and other folders for sign-ins | Stay | Travel, also where git ignores them |
+| A folder that has only the name of a secret file, such as a Python environment called `.env` | Stays | Like every other folder |
 | One that `.workspaceignore` names | Stays | Stays |
 | Hooks, sign-ins in `.git/config`, build output | Stay | Stay |
 
-With `Travel`, a secret that was changed or deleted there is changed or deleted here when the work comes back. That is only so when it left with `Travel` too. Otherwise the secret here is this machine's own: it stays as it is, and one that arrives with the same name and other contents is refused.
+With `Travel`, a secret that was changed or deleted there is changed or deleted here when the work comes back, unless the folder it was in did not come back or is ignored as a whole there. That is only so when it left with `Travel` too. Otherwise the secret here is this machine's own: it stays as it is, and one that arrives with the same name and other contents is refused.
 
 The bytes of a secret are then also in what a move keeps in `.workspace-sdk/move` on both machines, until `let_go`.
 
@@ -171,6 +174,7 @@ Before any file changes:
 
 ## Limits an application has to know
 
+- With `Secrets::Stay`, a folder in which the other machine left only ignored files is not named by what is in it. A file that was deleted from it there is then still here after the way back.
 - The hold is in `.workspace-sdk/move` in the project. Deleting that folder, for example with `git clean -fdx`, or putting a disk back to an earlier moment, forgets it. An application that opens a chat should also check its own record of where the chat is.
 - Everything is built beside the old files first, so the destination needs room for the project twice. Too little room for the files is said before any is sent; too little for the history, once its size is known and before it is sent.
 - When a disk has no room left even for the hold's own small file, the destination stays held until there is some. The work goes on at the source meanwhile.

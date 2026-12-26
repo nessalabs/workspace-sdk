@@ -158,7 +158,7 @@ fn stays(
     }
     let full = root.join(path);
     let repository = rules.repository.as_deref();
-    let travels = secrets == Secrets::Travel && holds_secrets(path);
+    let travels = secrets == Secrets::Travel && holds_secrets(path, kind.is_dir());
     if repository.is_some_and(|known| known.ignored.contains(known.inside(path)))
         || (!travels && ignored(&rules.git, &full, kind.is_dir()))
     {
@@ -167,7 +167,7 @@ fn stays(
     if ignored(&rules.workspace, &full, kind.is_dir()) {
         return Ok(Some(Why::WorkspaceIgnore));
     }
-    if !travels && secret_path(path) {
+    if secrets == Secrets::Stay && secret_path(path) {
         // Its bytes have to be the committed ones. What git says about it can
         // be told to leave changes out, and filters can hide them.
         let committed = match repository {

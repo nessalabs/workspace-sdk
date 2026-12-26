@@ -183,8 +183,9 @@ pub enum Secrets {
     Stay,
     /// They travel like every other file, also where git ignores them: both
     /// machines are the same person's, and the project needs them to run. What
-    /// `.workspaceignore` names still stays, and so does a folder that git
-    /// ignores as a whole, unless its own name says that it holds secrets.
+    /// `.workspaceignore` names still stays, and so does a folder that a rule
+    /// of git names, with everything in it, unless it is one for sign-ins such
+    /// as `.ssh`.
     Travel,
 }
 

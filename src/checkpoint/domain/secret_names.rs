@@ -1,4 +1,5 @@
-//! Names that hold secrets by convention. No checkpoint carries them.
+//! Names that hold secrets by convention. No checkpoint of a workspace
+//! carries them. For a folder that moves, the application chooses.
 
 /// Folders that hold sign-ins and keys, in lowercase.
 pub(crate) const SECRET_DIRECTORIES: [&str; 5] = [".ssh", ".aws", ".azure", ".kube", ".gnupg"];

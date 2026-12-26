@@ -41,12 +41,17 @@ pub(crate) fn secret_path(path: &str) -> bool {
         || (name.starts_with("service-account") && name.ends_with(".json"))
 }
 
-/// Whether `path` is such a file, or in a folder that is named like one.
-pub(crate) fn holds_secrets(path: &str) -> bool {
-    path.match_indices('/')
-        .map(|(end, _)| &path[..end])
-        .chain([path])
-        .any(secret_path)
+/// Whether what is at `path` travels as a secret although git ignores it: such
+/// a file, or a folder that holds sign-ins and what is in it. A folder that has
+/// only the name of such a file, like a Python environment called `.env`, is
+/// none.
+pub(crate) fn holds_secrets(path: &str, is_folder: bool) -> bool {
+    let in_one = |path: &str| {
+        path.to_lowercase()
+            .split('/')
+            .any(|folder| SECRET_DIRECTORIES.contains(&folder))
+    };
+    in_one(path) || (!is_folder && secret_path(path))
 }
 
 /// Whether a folder called `name` is made again from the project's own files.

@@ -7,7 +7,7 @@
 //! and leaves other work on the same machine alone. A [`Mover`] carries a
 //! [`Checkpoint`] between two ends and saves which of them goes on working.
 //!
-//! The rules (FOLDER-001 to FOLDER-010) and the order they are kept in are in
+//! The rules (FOLDER-001 to FOLDER-011) and the order they are kept in are in
 //! `docs/state/folder-move.md`.
 mod application;
 mod domain;

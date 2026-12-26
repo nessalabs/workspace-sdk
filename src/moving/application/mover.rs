@@ -63,6 +63,9 @@ impl Mover {
     /// reached stay held: [`Self::give_up`] opens them again, and nothing is
     /// lost. [`MoveError`] says after which errors asking again helps.
     ///
+    /// [`MoveError::InvalidInput`] when the move began with another choice about
+    /// secrets. Ask again with that one, or give the move up.
+    ///
     /// [`MoveError::Decided`] when the move was given up; both folders were
     /// told. After the decision only the telling is left, and asking again
     /// finishes it.
