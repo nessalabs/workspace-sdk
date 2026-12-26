@@ -2,7 +2,7 @@
 //! with them.
 use super::lab::*;
 use crate::moving::{
-    Checkpoint, Decision, End, IFolder, MoveError, Refusal, Secrets, Standing, Why,
+    ignored_secrets, Checkpoint, Decision, End, IFolder, MoveError, Refusal, Secrets, Standing, Why,
 };
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
@@ -502,4 +502,34 @@ async fn a_move_given_up_leaves_secrets_where_they_were() {
         matches!(answer, Err(MoveError::Decided(Decision::Returned))),
         "{answer:?}"
     );
+}
+
+#[test]
+fn the_secrets_that_a_new_worktree_lacks_are_named() {
+    let lab = Lab::new();
+    project(&lab.a);
+    write(&lab.a, ".gitignore", ".env*\nnode_modules/\n.aws\nconf/*\n");
+    write(&lab.a, "app/.env.local", "KEY=2");
+    write(&lab.a, "app/.env.example", "KEY=");
+    write(&lab.a, "app/.env.mine", "KEY=3");
+    write(&lab.a, "app/.workspaceignore", ".env.mine\n");
+    write(&lab.a, "node_modules/pkg/.env", "someone else's");
+    write(&lab.a, "conf/server.pem", "key");
+    write(&lab.a, "conf/notes.txt", "text");
+    write(&lab.a, ".aws/sso/cache", "token");
+    write(&lab.a, "open.key", "git carries it");
+    link(&lab.a, "/etc/passwd", ".env.linked");
+    assert_eq!(
+        ignored_secrets(&lab.a).unwrap(),
+        [
+            ".aws/sso/cache",
+            ".env",
+            "app/.env.local",
+            "conf/server.pem"
+        ]
+    );
+    assert!(matches!(
+        ignored_secrets(&lab.a.join("app")),
+        Err(MoveError::Git(_))
+    ));
 }

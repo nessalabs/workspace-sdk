@@ -242,7 +242,7 @@ impl Git {
     /// The paths git ignores in the repository at `at`, each with whether it is
     /// a folder: a whole one where everything in it is. What is in one is named
     /// too, unless a rule names the folder.
-    fn ignored(&self, at: &Path) -> Result<BTreeMap<Vec<u8>, bool>> {
+    pub fn ignored(&self, at: &Path) -> Result<BTreeMap<Vec<u8>, bool>> {
         let names = self.names(
             at,
             &[
