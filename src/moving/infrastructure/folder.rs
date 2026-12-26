@@ -10,8 +10,8 @@ use crate::{
     domain::machines::MoveKey,
     moving::{
         domain::{check_blob, sha256, Phase, Stage},
-        Blob, Checkpoint, End, Entry, IFolder, MoveError, Need, Packed, Piece, Refusal, Standing,
-        MAX_BATCH,
+        Blob, Checkpoint, End, Entry, IFolder, MoveError, Need, Packed, Piece, Refusal, Secrets,
+        Standing, MAX_BATCH,
     },
 };
 use async_trait::async_trait;
@@ -172,7 +172,7 @@ impl Inner {
         Ok(())
     }
 
-    fn leave(&self, moving: &MoveKey) -> Result<Checkpoint> {
+    fn leave(&self, moving: &MoveKey, secrets: Secrets) -> Result<Checkpoint> {
         self.control.change(|ledger| ledger.leave(moving))?;
         self.sweep()?;
         let saved = self.of(moving, "checkpoint.json");
@@ -181,7 +181,7 @@ impl Inner {
         }
         self.control.wait_for_work(self.stop_within)?;
         let keep = self.fresh(moving, "git")?;
-        let (captured, _) = capture(&self.git, &self.root, &keep, &self.control.disk)?;
+        let (captured, _) = capture(&self.git, &self.root, secrets, &keep, &self.control.disk)?;
         // What another machine would refuse is refused here.
         captured.check()?;
         super::wire::text(&captured)?;
@@ -358,14 +358,21 @@ impl Inner {
         self.control.wait_for_work(self.stop_within)?;
         let keep = self.fresh(moving, "git")?;
         let disk = &self.control.disk;
-        let (before, git_stays) = capture(&self.git, &self.root, &keep, disk)?;
         let last: Option<Checkpoint> = self.control.load(&self.control.path("last.json"))?;
         let nothing = Checkpoint {
             entries: vec![],
             repositories: vec![],
             left_behind: vec![],
+            secrets: Secrets::Stay,
         };
         let base = last.unwrap_or(nothing);
+        // Only secrets that left with the work, and could come back with it, are
+        // replaced or removed by it. Any other is this machine's own.
+        let secrets = match (base.secrets, incoming.secrets) {
+            (Secrets::Travel, Secrets::Travel) => Secrets::Travel,
+            _ => Secrets::Stay,
+        };
+        let (before, git_stays) = capture(&self.git, &self.root, secrets, &keep, disk)?;
         if !before.is_empty() {
             if !self.control.ledger()?.was_away() {
                 // Its work never left, or came back since.
@@ -657,9 +664,9 @@ impl IFolder for Folder {
     async fn standing(&self) -> Result<Standing> {
         self.blocking(|inner| inner.control.standing()).await
     }
-    async fn leave(&self, moving: &MoveKey) -> Result<Checkpoint> {
+    async fn leave(&self, moving: &MoveKey, secrets: Secrets) -> Result<Checkpoint> {
         let moving = moving.clone();
-        self.step(move |inner| inner.leave(&moving)).await
+        self.step(move |inner| inner.leave(&moving, secrets)).await
     }
     async fn read(&self, moving: &MoveKey, pieces: &[Piece]) -> Result<Vec<u8>> {
         let (moving, pieces) = (moving.clone(), pieces.to_vec());

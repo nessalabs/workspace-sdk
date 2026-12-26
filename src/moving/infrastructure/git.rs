@@ -2,9 +2,9 @@
 //! worktrees, submodules and every way of storing refs look the same.
 use super::disk::{open_file, present, read_small, Disk};
 use crate::moving::domain::{
-    every_repository_has, may_be_tracked, sha256, travelling_state, travels, without_address,
-    without_credentials, Blob, Change, Head, Index, LeftBehind, MoveError, Refusal, Repository,
-    StateFile, Why, KEPT_REFS,
+    every_repository_has, holds_secrets, may_be_tracked, sha256, travelling_state, travels,
+    without_address, without_credentials, Blob, Change, Head, Index, LeftBehind, MoveError,
+    Refusal, Repository, StateFile, Why, KEPT_REFS,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -123,7 +123,8 @@ impl Git {
             .env("GIT_COMMITTER_NAME", "Workspace SDK")
             .env("GIT_COMMITTER_EMAIL", "move@workspace.invalid")
             .stderr(Stdio::piped())
-            .args(["--no-pager", "--literal-pathspecs"]);
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .arg("--no-pager");
         for setting in [
             "core.hooksPath=/dev/null",
             "core.fsmonitor=false",
@@ -220,17 +221,24 @@ impl Git {
     /// The paths git ignores in the repository at `at`: a whole folder where
     /// everything in it is.
     pub fn ignored(&self, at: &Path) -> Result<BTreeSet<Vec<u8>>> {
-        let names = self.names(
-            at,
-            &[
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-            ],
-        )?;
+        self.ignored_in(at, None)
+    }
+    /// The same for one `folder` of it. Names begin at the repository. Some
+    /// versions of git list the folder itself among them.
+    fn ignored_in(&self, at: &Path, folder: Option<&str>) -> Result<BTreeSet<Vec<u8>>> {
+        let mut args = vec![
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ];
+        let inside = folder.map(|folder| format!("{folder}/"));
+        if let Some(inside) = &inside {
+            args.extend(["--", inside]);
+        }
+        let names = self.names(at, &args)?;
         Ok(names
             .into_iter()
             .map(|mut name| {
@@ -240,6 +248,75 @@ impl Git {
                 name
             })
             .collect())
+    }
+    /// What git ignores without the secrets among it. A folder that is only
+    /// listed because git ignores each thing in it gives way to those things
+    /// when a secret is one of them. One that git ignores itself stays whole.
+    ///
+    /// Asks git twice more for each folder that is listed for its contents.
+    pub fn ignored_but_secrets(&self, at: &Path) -> Result<BTreeSet<Vec<u8>>> {
+        let mut left = BTreeSet::new();
+        self.leave_out_secrets(at, self.ignored(at)?, &mut left)?;
+        Ok(left)
+    }
+    /// Adds what stays of `found` in the repository at `at`. Answers whether a
+    /// secret was among it.
+    fn leave_out_secrets(
+        &self,
+        at: &Path,
+        found: BTreeSet<Vec<u8>>,
+        left: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<bool> {
+        let mut secret = false;
+        let mut looked_into = BTreeSet::new();
+        for name in found {
+            let path = String::from_utf8(name).map_err(|name| {
+                Refusal::Name(String::from_utf8_lossy(name.as_bytes()).into_owned())
+            })?;
+            let mut above = path.match_indices('/').map(|(end, _)| &path[..end]);
+            if above.any(|folder| looked_into.contains(folder)) {
+                continue;
+            }
+            if holds_secrets(&path) {
+                secret = true;
+                continue;
+            }
+            let is_folder = present(&at.join(&path))?.is_some_and(|found| found.is_dir());
+            if is_folder && !self.ignores_itself(at, &path)? {
+                let mut inside = self.ignored_in(at, Some(&path))?;
+                inside.remove(path.as_bytes());
+                let mut stay = BTreeSet::new();
+                if self.leave_out_secrets(at, inside, &mut stay)? {
+                    secret = true;
+                    left.append(&mut stay);
+                } else {
+                    left.insert(path.clone().into_bytes());
+                }
+                looked_into.insert(path);
+                continue;
+            }
+            left.insert(path.into_bytes());
+        }
+        Ok(secret)
+    }
+    /// Whether a rule names the folder `path` itself, or one it is in.
+    fn ignores_itself(&self, at: &Path, path: &str) -> Result<bool> {
+        // This command takes no literal names. After "./" none is special.
+        let asked = format!("./{path}/\0");
+        let mut command = self.command(at);
+        command.env("GIT_LITERAL_PATHSPECS", "0").args([
+            "check-ignore",
+            "-q",
+            "-z",
+            "--no-index",
+            "--stdin",
+        ]);
+        let answer = Self::finish(&mut command, asked.as_bytes())?;
+        match answer.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(failed(&answer)),
+        }
     }
     /// The files of the commit that is checked out, each with the object it is
     /// there. The index is not asked: it can be told to say nothing.

@@ -1,7 +1,7 @@
 //! A folder at the other end of a line that is slow, or whose other end is.
 //! Time here is not real: it jumps on whenever everyone waits.
 use super::lab::*;
-use crate::moving::{serve, IFolder, MoveError, RemoteFolder};
+use crate::moving::{serve, IFolder, MoveError, RemoteFolder, Secrets};
 use std::time::Duration;
 use tokio::{
     io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -41,7 +41,7 @@ async fn a_slow_line_is_not_taken_for_a_dead_one() {
     }
     let from = asked_over(Hooked::new(&lab.a), 1_000).await;
     let began = Instant::now();
-    let checkpoint = from.leave(&key("one")).await.unwrap();
+    let checkpoint = from.leave(&key("one"), Secrets::Stay).await.unwrap();
     assert!(checkpoint.entries.len() > 1_000);
     // One answer took longer than either side may be silent.
     assert!(began.elapsed() > Duration::from_secs(60));
@@ -60,11 +60,11 @@ async fn a_step_may_take_long_but_not_be_silent() {
     let mut slow = Hooked::new(&lab.a);
     slow.takes = Duration::from_secs(600);
     let from = asked_over(slow, 1_000_000).await;
-    from.leave(&key("one")).await.unwrap();
+    from.leave(&key("one"), Secrets::Stay).await.unwrap();
     // The other end is there and says nothing.
     let (here, _there) = duplex(1 << 16);
     let (mut answers, output) = duplex(1 << 16);
-    let hello = br#"{"Hello":{"version":1}}"#;
+    let hello = br#"{"Hello":{"version":2}}"#;
     answers.write_u32(hello.len() as u32).await.unwrap();
     answers.write_u32(0).await.unwrap();
     answers.write_all(hello).await.unwrap();

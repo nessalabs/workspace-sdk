@@ -172,6 +172,22 @@ pub struct LeftBehind {
     pub why: Why,
 }
 
+/// What a move does with files that usually hold a secret, such as `.env`.
+///
+/// The application decides it for each move, by whose machine the other one is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Secrets {
+    /// They stay on their machine and are named in what was left behind.
+    #[default]
+    Stay,
+    /// They travel like every other file, also where git ignores them: both
+    /// machines are the same person's, and the project needs them to run. What
+    /// `.workspaceignore` names still stays, and so does a folder that git
+    /// ignores as a whole, unless its own name says that it holds secrets.
+    Travel,
+}
+
 /// Everything of a folder that travels, taken once nothing worked in it.
 ///
 /// Two checkpoints with the same [`Self::digest`] hold the same files,
@@ -186,6 +202,9 @@ pub struct Checkpoint {
     /// What stayed on the source, for the person to know. Not part of the
     /// digest.
     pub left_behind: Vec<LeftBehind>,
+    /// What was asked about secrets when it was taken. Not part of the digest.
+    #[serde(default)]
+    pub secrets: Secrets,
 }
 
 /// A part of a blob.
@@ -504,6 +523,7 @@ mod tests {
             entries,
             repositories: vec![],
             left_behind: vec![],
+            secrets: Secrets::Stay,
         }
     }
     fn repository() -> Repository {

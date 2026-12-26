@@ -19,8 +19,8 @@ use tokio::process::{Child, Command};
 use workspace_sdk::{
     domain::machines::MoveKey,
     moving::{
-        Carried, FileMoveRecords, Folder, IFolder, MoveError, Mover, RemoteFolder, Standing,
-        SERVE_ARGUMENT,
+        Carried, FileMoveRecords, Folder, IFolder, MoveError, Mover, RemoteFolder, Secrets,
+        Standing, SERVE_ARGUMENT,
     },
 };
 
@@ -151,7 +151,7 @@ echo staged > staged.txt; git add staged.txt
 echo "not committed" >> src/part-1/file-1.txt
 echo new > untracked.txt
 mkdir build; echo output > build/out
-echo SECRET=stays-here > .env
+echo SECRET=needed-to-build > .env
 printf '#!/bin/sh\nexit 0\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit"#,
     )?;
     Ok(())
@@ -210,7 +210,8 @@ async fn main() -> Done<()> {
             quoted(folder)
         ))
         .map(|line| print!("there {line}"))?;
-    let mover = Mover::new(Arc::new(FileMoveRecords::new(lab.join("records"))?));
+    let mover =
+        Mover::new(Arc::new(FileMoveRecords::new(lab.join("records"))?)).secrets(Secrets::Travel);
     let mine = Folder::open(&here)?;
     let first = sh(&here, LOOK)?;
 
@@ -233,9 +234,13 @@ async fn main() -> Done<()> {
         theirs.standing().await? == Standing::Free,
     )?;
     yes(
-        "no secret, hook or build output went",
+        "the secret it needs went along",
+        there.sh("cat .env")? == "SECRET=needed-to-build\n",
+    )?;
+    yes(
+        "no hook or build output went",
         there
-            .sh("ls -d .env build .git/hooks/pre-commit 2>/dev/null; true")?
+            .sh("ls -d build .git/hooks/pre-commit 2>/dev/null; true")?
             .trim()
             .is_empty(),
     )?;
@@ -245,7 +250,7 @@ async fn main() -> Done<()> {
 git config user.name There; git config user.email there@example.invalid
 git commit -qm "made there"; echo "changed there" >> src/part-2/file-2.txt; rm src/part-3/file-3.txt
 git switch -qc from-there 2>/dev/null; git add src/part-2; git commit -qm "on a branch made there"
-echo "left open" > open-there.txt"#)?;
+echo "left open" > open-there.txt; echo SECRET=changed-there > .env"#)?;
     let worked = there.sh(LOOK)?;
     carry(&mover, &key("back")?, &theirs, &mine, "back").await?;
     same("the work done there is here", &worked, &sh(&here, LOOK)?)?;
@@ -255,8 +260,8 @@ echo "left open" > open-there.txt"#)?;
         theirs.standing().await? == Standing::Away,
     )?;
     same(
-        "secret, build output and hook are still here",
-        "SECRET=stays-here\noutput\nhook\n",
+        "the changed secret came back, build output and hook are still here",
+        "SECRET=changed-there\noutput\nhook\n",
         &sh(
             &here,
             "cat .env build/out; test -x .git/hooks/pre-commit && echo hook",

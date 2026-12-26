@@ -75,7 +75,8 @@ stateDiagram-v2
 | FOLDER-007 | An ended move stays ended in both folders. A request that comes late answers `MoveEnded` and changes nothing. A key is for one direction: asked the other way round, both folders refuse. | `NeverStuck` (controls `forget-an-ended-departure`, `forget-an-ended-arrival`); `a_request_that_comes_after_the_end_changes_nothing`, `a_key_is_not_used_for_the_way_back` |
 | FOLDER-008 | A move that is given up puts back what the destination had. Doing so only moves files back and reads what that machine wrote down itself, so nothing that arrived can prevent it. Whatever a move replaced, and whatever someone changed meanwhile, is kept until someone calls `let_go`. A repository is prepared as a copy and swapped by renaming, see below. | `PutBackWhole` (control `give-up-without-putting-back`); `a_full_disk_at_any_step_leaves_what_was_there`, `what_someone_wrote_while_the_destination_was_held_is_kept`, `files_and_rules_that_cannot_be_read_do_not_wedge_the_folder`, `a_repository_that_cannot_be_used_does_not_touch_the_one_that_is_there`, `no_stash_is_lost_wherever_it_stops`, `edits_that_rules_would_leave_out_are_kept_too`, `a_commit_made_in_what_arrived_is_kept_when_it_is_given_up` |
 | FOLDER-009 | Bytes are named by their SHA-256 and checked before they are used. A file the destination has, and has not changed, is not sent. | `an_unchanged_file_is_never_sent_twice`, `a_transfer_goes_on_where_it_stopped`, `received_bytes_are_read_again_before_they_are_used`; damaged bytes in the random folders |
-| FOLDER-010 | Files with the usual names of secrets, hooks, and every setting but a short list of harmless ones stay on their machine, and the caller is told which. A checkpoint from another machine cannot bring a hook or such a setting, write outside the folder, or make this machine send a file with such a name on the way back. | `secrets_hooks_and_sign_ins_stay_and_are_named`, `a_repository_from_elsewhere_cannot_bring_a_program`, `nothing_is_written_through_a_link_or_a_file`; the tests in `untrusted.rs` |
+| FOLDER-010 | Hooks, and unless the application says otherwise (FOLDER-011) files with the usual names of secrets, and every setting but a short list of harmless ones stay on their machine, and the caller is told which. A checkpoint from another machine cannot bring a hook or such a setting, write outside the folder, or make this machine send a file with such a name on the way back. | `secrets_hooks_and_sign_ins_stay_and_are_named`, `a_repository_from_elsewhere_cannot_bring_a_program`, `nothing_is_written_through_a_link_or_a_file`; the tests in `untrusted.rs` |
+| FOLDER-011 | An application can let secrets travel (`Secrets::Travel`), for machines that are all the same person's. Then such files go there and come back like the rest, also where git ignores them. That is chosen where the `Mover` is made: a machine that began the same move with another choice is refused before anything is sent. A secret that did not leave with the work is never replaced or removed by it. | `an_ignored_secret_goes_there_and_comes_back_changed`, `only_what_is_named_like_a_secret_goes_along`, `a_folder_can_still_say_that_a_secret_stays`, `secrets_that_never_left_are_not_replaced_or_removed`, `a_move_is_not_taken_up_with_another_choice`, `a_box_that_says_secrets_travel_is_not_believed`; every second of the random folders below |
 
 FOLDER-001 holds for programs that ask. Whatever starts an agent in a project has to take a `WorkPermit` first and keep it until the agent and what it started have ended.
 
@@ -96,13 +97,28 @@ Both were read from the clouds' own documentation on 2026-12-23. `limits().moves
 - Repositories the way git sees them: branches, tags, stashes, what is staged, and a merge, rebase, pick or bisect that is under way. Only commits the other side lacks are sent, as one pack.
 - A few settings by name, such as remotes without their sign-in, and who commits.
 
-What stays is listed in `Carried::left_behind`. On the way back, this machine's own `.env`, build output and sign-ins are where they were, also when the folder they are in changed meanwhile. When that folder did not come back at all, they are in what is kept until `let_go`. The SDK never follows a link to find them.
+What stays is listed in `Carried::left_behind`. On the way back, this machine's own build output, secrets that did not leave and sign-ins are where they were, also when the folder they are in changed meanwhile. When that folder did not come back at all, they are in what is kept until `let_go`. The SDK never follows a link to find them.
 
 What the other machine writes in `.gitignore` counts on the way back, as after a `git pull`: a file that was only ignored here, and has no usual name of a secret, can travel then.
 
 A remote whose address changed on the other machine loses its sign-in here. The old one is in what the move kept, until `let_go`.
 
-Secrets are known by name, such as `.env`, `*.pem`, `id_rsa` or `.ssh`: the list is `src/checkpoint/domain/secret_names.rs`. A token in a file with another name travels. A secret that is committed exactly as it is travels too, because the history holds it already. Its bytes are compared for that, so it stays when git was told to overlook its changes, or when it is committed encrypted. The staged content of a secret travels: git has stored it.
+### Secrets
+
+A project often needs its `.env` to build or run. An application that moves work between a person's own machines makes its `Mover` with `Mover::new(records).secrets(Secrets::Travel)`. The default is `Secrets::Stay`.
+
+| | `Stay` | `Travel` |
+| --- | --- | --- |
+| `.env`, `config/server.pem` | Stays | Travels, with its permissions |
+| `node_modules/pkg/.env`, where git ignores `node_modules` itself | Stays | Stays with the folder |
+| One that `.workspaceignore` names | Stays | Stays |
+| Hooks, sign-ins in `.git/config`, build output | Stay | Stay |
+
+With `Travel`, a secret that was changed or deleted there is changed or deleted here when the work comes back. That is only so when it left with `Travel` too. Otherwise the secret here is this machine's own: it stays as it is, and one that arrives with the same name and other contents is refused.
+
+The bytes of a secret are then also in what a move keeps in `.workspace-sdk/move` on both machines, until `let_go`.
+
+Secrets are known by name, such as `.env`, `*.pem`, `id_rsa` or `.ssh`: the list is `src/checkpoint/domain/secret_names.rs`. A token in a file with another name travels. A secret that is committed exactly as it is travels too, because the history holds it already. With `Stay` its bytes are compared for that, so it stays when git was told to overlook its changes, or when it is committed encrypted. The staged content of a secret travels: git has stored it.
 
 Not carried: times, owners, access lists, extended attributes, and logs of where branches pointed. A file with several names becomes several files. Large files kept by Git LFS travel as files where they are checked out, not from its store.
 
@@ -139,7 +155,7 @@ Before any file changes:
 - a branch that only stands for another one (`git symbolic-ref refs/heads/old refs/heads/new`), in a repository that is shared with other worktrees or kept outside the folder, or on its way to one. Check out the other branch wherever the name is checked out, and then remove it with `git symbolic-ref -d`. A name for a branch that does not exist is not seen, and a destination that is not shared itself is not asked, so its own names are found only on the way back;
 - a repository that other worktrees need here, or that holds a submodule that arrives, when it does not come back;
 - a branch, stash or setting that changed on both machines in different ways, or a branch that another worktree has checked out there. One whose folder is gone counts until `git worktree prune`, since it may only have been renamed;
-- a file that arrives where the destination has another one of its own that never travels, or where a worktree or a repository of this machine's own would lose the folder it is in. Move that one away first.
+- a file that arrives where the destination has another one of its own that did not leave with the work, or where a worktree or a repository of this machine's own would lose the folder it is in. Move that one away first.
 
 ## Which routes are real today
 
@@ -147,8 +163,8 @@ Before any file changes:
 | --- | --- | --- |
 | Folder to folder on one machine | Works | |
 | Between two machines, over any connection that runs `workspace-supervisor --serve-folder` there | Works. Tested with that program in processes of its own, killed at random | |
-| A person's computer to their own Cloud Box and back | Every part is here. It never ran on a real box | Saurav's yes to run on a real cloud, and a supervisor built from this version in the box |
-| Between a Boat box and an Agent37 box | The same, through the application in the middle | The same |
+| A person's computer to their own Cloud Box and back | Works. Ran from a Mac to a Boat box and back on 2026-12-25, also with the line cut and with a move given up (`examples/move_there_and_back.rs`). Secrets that travel were tried on one machine only | A supervisor built from this version in the box |
+| Between a Boat box and an Agent37 box | The same, through the application in the middle. It never ran on real boxes | The same |
 | Moving a whole machine with everything on it | Not offered | A cloud that can refuse a wake |
 | Windows | Not offered | Locks and permissions there |
 | A chat with its files | Not offered | The piece that moves chats, which also has to make Nessa ask for a `WorkPermit` |
@@ -160,7 +176,7 @@ Before any file changes:
 - When a disk has no room left even for the hold's own small file, the destination stays held until there is some. The work goes on at the source meanwhile.
 - A folder that is a part of a larger repository moves as plain files.
 - When a computer loses power while git changes a shared repository, git can leave a lock file behind (`index.lock`). The move answers `Git` or `Busy` until someone removes it, as every git command does.
-- A file of a kind that never travels, such as a `.env` or build output, that someone makes in a destination during a transfer is kept with what was there before when it is in the way.
+- A file of a kind that never travels, such as build output, that someone makes in a destination during a transfer is kept with what was there before when it is in the way.
 - A linked worktree shares its branches and stashes with the others. What others changed is left alone when the moved work did not change it too. When it did, the move stops.
 - Both machines need git 2.31 or later.
 - The person's own settings stay in force. If one includes a file of the project (`include.path = ../.gitconfig`), what the other machine wrote in that file is in force too, as it would be after a `git pull`. The move itself runs no program such a file names, as long as git knows `GIT_NO_LAZY_FETCH`. Older versions, probably those before 2.45, can be made to fetch missing objects with a program of the file's choice.

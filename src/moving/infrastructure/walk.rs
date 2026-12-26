@@ -7,8 +7,9 @@ use super::{
 use crate::{
     checkpoint::{ignored, load_ignore},
     moving::{
-        domain::{control_name, git_name, rebuilt_name, secret_path, MAX_PATH},
-        Checkpoint, Entry, Head, LeftBehind, MoveError, Refusal, Repository, Why, MAX_ENTRIES,
+        domain::{control_name, git_name, holds_secrets, rebuilt_name, secret_path, MAX_PATH},
+        Checkpoint, Entry, Head, LeftBehind, MoveError, Refusal, Repository, Secrets, Why,
+        MAX_ENTRIES,
     },
 };
 use ::ignore::gitignore::Gitignore;
@@ -73,7 +74,7 @@ pub(crate) fn joined(folder: &str, name: &str) -> String {
 /// Read every file under `root`, but the SDK's own folder there.
 ///
 /// O(n log n) in the number of names, and reads every byte that travels.
-pub(crate) fn walk(git: &Git, root: &Path) -> Result<Seen> {
+pub(crate) fn walk(git: &Git, root: &Path, secrets: Secrets) -> Result<Seen> {
     let mut seen = Seen {
         entries: BTreeMap::new(),
         left_behind: Vec::new(),
@@ -86,7 +87,10 @@ pub(crate) fn walk(git: &Git, root: &Path) -> Result<Seen> {
             seen.repositories.insert(folder.clone());
             rules.repository = Some(Rc::new(Known {
                 at: folder.clone(),
-                ignored: git.ignored(&at)?,
+                ignored: match secrets {
+                    Secrets::Stay => git.ignored(&at)?,
+                    Secrets::Travel => git.ignored_but_secrets(&at)?,
+                },
                 committed: git.committed(&at)?,
             }));
             rules.git.clear();
@@ -114,7 +118,7 @@ pub(crate) fn walk(git: &Git, root: &Path) -> Result<Seen> {
                 return Err(Refusal::Name(path).into());
             }
             let is_folder = child.file_type()?.is_dir();
-            if let Some(why) = stays(git, &rules, root, &path, &child)? {
+            if let Some(why) = stays(git, &rules, root, secrets, &path, &child)? {
                 seen.left_behind.push(LeftBehind { path, why });
             } else {
                 match entry(&child, &path)? {
@@ -143,6 +147,7 @@ fn stays(
     git: &Git,
     rules: &Rules,
     root: &Path,
+    secrets: Secrets,
     path: &str,
     child: &DirEntry,
 ) -> Result<Option<Why>> {
@@ -153,15 +158,16 @@ fn stays(
     }
     let full = root.join(path);
     let repository = rules.repository.as_deref();
+    let travels = secrets == Secrets::Travel && holds_secrets(path);
     if repository.is_some_and(|known| known.ignored.contains(known.inside(path)))
-        || ignored(&rules.git, &full, kind.is_dir())
+        || (!travels && ignored(&rules.git, &full, kind.is_dir()))
     {
         return Ok(Some(Why::Ignored));
     }
     if ignored(&rules.workspace, &full, kind.is_dir()) {
         return Ok(Some(Why::WorkspaceIgnore));
     }
-    if secret_path(path) {
+    if !travels && secret_path(path) {
         // Its bytes have to be the committed ones. What git says about it can
         // be told to leave changes out, and filters can hide them.
         let committed = match repository {
@@ -217,10 +223,11 @@ fn entry(child: &DirEntry, path: &str) -> Result<Option<Entry>> {
 pub(crate) fn capture(
     git: &Git,
     root: &Path,
+    secrets: Secrets,
     keep: &Path,
     disk: &Disk,
 ) -> Result<(Checkpoint, bool)> {
-    let seen = walk(git, root)?;
+    let seen = walk(git, root, secrets)?;
     let git_stays = own_git_stays(git, root, &seen.repositories)?;
     let mut left_behind = seen.left_behind;
     let mut repositories = Vec::new();
@@ -234,6 +241,7 @@ pub(crate) fn capture(
         entries: seen.entries.into_values().collect(),
         repositories,
         left_behind,
+        secrets,
     };
     Ok((checkpoint, git_stays))
 }
@@ -264,7 +272,7 @@ pub(crate) fn difference(
     look: &Path,
     disk: &Disk,
 ) -> Result<Option<String>> {
-    let seen = walk(git, root)?;
+    let seen = walk(git, root, expected.secrets)?;
     if let Some(found) = differing_entry(root, &seen, expected, locals)? {
         return Ok(Some(found));
     }

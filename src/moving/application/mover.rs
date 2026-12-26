@@ -3,7 +3,7 @@ use crate::{
     domain::machines::MoveKey,
     moving::{
         Blob, Decision, End, IFolder, IMoveRecords, LeftBehind, MoveError, Need, Packed, Piece,
-        MAX_BATCH,
+        Secrets, MAX_BATCH,
     },
 };
 use std::sync::Arc;
@@ -34,11 +34,22 @@ pub struct Carried {
 #[derive(Clone)]
 pub struct Mover {
     records: Arc<dyn IMoveRecords>,
+    secrets: Secrets,
 }
 impl Mover {
-    /// Save decisions in `records`.
+    /// Save decisions in `records`. Secrets stay on their machine.
     pub fn new(records: Arc<dyn IMoveRecords>) -> Self {
-        Self { records }
+        Self {
+            records,
+            secrets: Secrets::Stay,
+        }
+    }
+    /// Choose what the moves this one carries do with secrets. A move that is
+    /// asked for again has to be asked with the same choice.
+    #[must_use]
+    pub fn secrets(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     /// Bring everything from `from` to `to`, and let the work go on there. The
@@ -66,7 +77,7 @@ impl Mover {
                 // The work goes on also when the source cannot be reached.
                 let source = async {
                     // The checkpoint is gone from the source once it was told.
-                    let left_behind = match from.leave(moving).await {
+                    let left_behind = match from.leave(moving, self.secrets).await {
                         Ok(checkpoint) => Some(checkpoint.left_behind),
                         Err(MoveError::MoveEnded) => None,
                         Err(error) => return Err(error),
@@ -87,7 +98,13 @@ impl Mover {
             }
             None => {}
         }
-        let checkpoint = from.leave(moving).await?;
+        let checkpoint = from.leave(moving, self.secrets).await?;
+        // The other machine says what it did, which may not be what was asked.
+        if checkpoint.secrets != self.secrets {
+            return Err(MoveError::InvalidInput(
+                "the move began with another choice about secrets".into(),
+            ));
+        }
         let need = to.need(moving, &checkpoint).await?;
         if let Err(error) = self.bring(moving, from, to, &need).await {
             // Bytes that do not fit their name were damaged on the way, or the

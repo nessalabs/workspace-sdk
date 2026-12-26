@@ -5,7 +5,7 @@ use crate::{
     moving::{
         infrastructure::disk::{Disk, Fault},
         Blob, Checkpoint, End, FileMoveRecords, Folder, IFolder, MoveError, Mover, Need, Packed,
-        Piece, Standing,
+        Piece, Secrets, Standing,
     },
 };
 use async_trait::async_trait;
@@ -64,6 +64,12 @@ impl Lab {
             FileMoveRecords::new(at.path().join("records")).unwrap(),
         ));
         Self { at, a, b, mover }
+    }
+    /// The same, where secrets travel.
+    pub fn trusting() -> Self {
+        let mut lab = Self::new();
+        lab.mover = lab.mover.secrets(Secrets::Travel);
+        lab
     }
     pub async fn carry(&self, name: &str, from: &Path, to: &Path) -> Result<(), MoveError> {
         self.mover
@@ -326,8 +332,8 @@ impl IFolder for Shaky {
     async fn standing(&self) -> Result<Standing, MoveError> {
         self.folder.standing().await
     }
-    async fn leave(&self, moving: &MoveKey) -> Result<Checkpoint, MoveError> {
-        self.send(self.folder.leave(moving)).await
+    async fn leave(&self, moving: &MoveKey, secrets: Secrets) -> Result<Checkpoint, MoveError> {
+        self.send(self.folder.leave(moving, secrets)).await
     }
     async fn read(&self, moving: &MoveKey, pieces: &[Piece]) -> Result<Vec<u8>, MoveError> {
         let mut bytes = self.send(self.folder.read(moving, pieces)).await?;
@@ -440,9 +446,9 @@ impl IFolder for Hooked {
     async fn standing(&self) -> Result<Standing, MoveError> {
         self.step("standing")?.standing().await
     }
-    async fn leave(&self, m: &MoveKey) -> Result<Checkpoint, MoveError> {
+    async fn leave(&self, m: &MoveKey, secrets: Secrets) -> Result<Checkpoint, MoveError> {
         tokio::time::sleep(self.takes).await;
-        let mut checkpoint = self.step("leave")?.leave(m).await?;
+        let mut checkpoint = self.step("leave")?.leave(m, secrets).await?;
         (self.pretend)(&mut checkpoint);
         Ok(checkpoint)
     }

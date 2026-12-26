@@ -78,7 +78,9 @@ async fn answer(
 ) -> Result<(Answer, Vec<u8>), MoveError> {
     let answer = match request {
         Request::Standing => Answer::Standing(folder.standing().await?),
-        Request::Leave(moving) => Answer::Checkpoint(folder.leave(&moving).await?),
+        Request::Leave(moving, secrets) => {
+            Answer::Checkpoint(folder.leave(&moving, secrets).await?)
+        }
         Request::Read(moving, pieces) => {
             return Ok((Answer::Bytes, folder.read(&moving, &pieces).await?))
         }

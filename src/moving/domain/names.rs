@@ -41,6 +41,14 @@ pub(crate) fn secret_path(path: &str) -> bool {
         || (name.starts_with("service-account") && name.ends_with(".json"))
 }
 
+/// Whether `path` is such a file, or in a folder that is named like one.
+pub(crate) fn holds_secrets(path: &str) -> bool {
+    path.match_indices('/')
+        .map(|(end, _)| &path[..end])
+        .chain([path])
+        .any(secret_path)
+}
+
 /// Whether a folder called `name` is made again from the project's own files.
 /// Only asked where no repository says what to ignore.
 pub(crate) fn rebuilt_name(name: &str) -> bool {

@@ -1,6 +1,6 @@
 //! What git keeps, and how it can look on the way there and back.
 use super::lab::*;
-use crate::moving::{IFolder, MoveError, Refusal};
+use crate::moving::{IFolder, MoveError, Refusal, Secrets};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -427,7 +427,10 @@ async fn a_fetch_at_the_destination_survives_a_move_that_is_given_up() {
     write(&lab.a, "x", "1");
     commit(&lab.a, "first");
     lab.carry("one", &lab.a, &lab.b).await.unwrap();
-    let checkpoint = open(&lab.b).leave(&key("two")).await.unwrap();
+    let checkpoint = open(&lab.b)
+        .leave(&key("two"), Secrets::Stay)
+        .await
+        .unwrap();
     let laptop = open(&lab.a);
     laptop.need(&key("two"), &checkpoint).await.unwrap();
     let url = format!("file://{}", whole.display());

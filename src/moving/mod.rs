@@ -17,7 +17,7 @@ mod ports;
 pub use application::{Carried, Mover};
 pub use domain::{
     Blob, Checkpoint, Decision, End, Entry, Head, Index, LeftBehind, MoveError, Need, Piece,
-    Refusal, Repository, Standing, StateFile, Why, MAX_BATCH, MAX_ENTRIES,
+    Refusal, Repository, Secrets, Standing, StateFile, Why, MAX_BATCH, MAX_ENTRIES,
 };
 pub use infrastructure::{
     serve, FileMoveRecords, Folder, FolderBuilder, RemoteFolder, WorkPermit, SERVE_ARGUMENT,
