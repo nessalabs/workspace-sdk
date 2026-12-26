@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as Run, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::process::{Child, Command};
 use workspace_sdk::{
@@ -217,7 +217,10 @@ async fn main() -> Done<()> {
 
     println!("\n1. There");
     let (_line, theirs) = there.folder().await?;
+    let began = Instant::now();
     let carried = carry(&mover, &key("there")?, &mine, &theirs, "there").await?;
+    // How long a line lasts below depends on how fast these machines are.
+    let whole = began.elapsed();
     println!("stayed here: {}", left(&carried));
     same(
         "the project there is the one that left",
@@ -283,7 +286,7 @@ echo "left open" > open-there.txt; echo SECRET=changed-there > .env"#)?;
     let mut cuts = 0_u32;
     loop {
         let (mut line, theirs) = there.folder().await?;
-        let alive = Duration::from_millis(300 * u64::from(cuts + 1));
+        let alive = whole / 8 * (cuts + 1);
         let answer = tokio::select! {
             answer = mover.carry(&cut, &mine, &theirs) => Some(answer),
             () = tokio::time::sleep(alive), if cuts < 5 => None,
@@ -320,11 +323,7 @@ echo "left open" > open-there.txt; echo SECRET=changed-there > .env"#)?;
     )?;
     let before = sh(&here, LOOK)?;
     let old_there = there.sh(LOOK)?;
-    let halfway = tokio::time::timeout(
-        Duration::from_millis(1200),
-        mover.carry(&quit, &mine, &theirs),
-    )
-    .await;
+    let halfway = tokio::time::timeout(whole / 4, mover.carry(&quit, &mine, &theirs)).await;
     yes("it was not done yet", halfway.is_err())?;
     drop(theirs);
     let (_line, theirs) = there.folder().await?;

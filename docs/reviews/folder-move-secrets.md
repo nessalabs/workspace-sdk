@@ -31,3 +31,11 @@
 ## Checks
 
 On Linux with git 2.43, debug builds, without network. The secret tests also with git 2.32.7 and 2.51.0, built from source.
+
+| Command | Result |
+| --- | --- |
+| The library's tests under `moving::` | 137 passed, 1 left out (it needs a small disk) |
+| Random folders, 100 seeds, every second one with `Travel` | Passed |
+| `examples/move_there_and_back` on one machine, the supervisor in a process of its own | Passed three times. It was not run on a real cloud with `Travel` |
+
+In the container these fail with and without the change: seven tests that need `ssh-keygen` or a sign-in helper that is not installed, and `terminal_path_search_skips_a_non_executable_shadow_before_a_valid_program`.

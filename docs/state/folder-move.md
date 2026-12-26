@@ -2,7 +2,7 @@
 id: "folder-move"
 title: "Move the files of a piece of work"
 kind: "statechart"
-sourceRevision: "5c78e739a12010b4a369b20cda0bff5a75c91f48"
+sourceRevision: "52c6effe93e8af261d94f6c847e938026f90803f"
 status: "implemented"
 summary: "A project's folder is held on both machines, copied, compared, and
   then opened on one of them. Nothing is lost or mixed when a step fails."
