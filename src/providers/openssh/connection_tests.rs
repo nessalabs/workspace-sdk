@@ -64,7 +64,7 @@ fn a_command_may_save_its_work_when_asked_to_end() {
     drop(child.stdin.take());
     child.wait().unwrap();
     for _ in 0..50 {
-        if saved.exists() {
+        if std::fs::read_to_string(&saved).is_ok_and(|said| !said.is_empty()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));

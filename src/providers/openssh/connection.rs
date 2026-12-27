@@ -557,7 +557,7 @@ impl SshConnection {
 /// A command that shares the master. Dropped, it gives up its lease, and
 /// keeps its permit until the machine has ended the command: only then is
 /// sshd's session free for another. One that has not started is ended here
-/// too, so that it most likely never does.
+/// too, so that it most likely never does, and its permit goes with it.
 struct SharedSession {
     process: Option<SshProcess>,
     lease: Option<ChildStdin>,

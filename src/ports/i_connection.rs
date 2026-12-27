@@ -160,8 +160,9 @@ pub trait IConnection: Send + Sync {
     /// when they ignore being asked.
     ///
     /// # Errors
-    /// [`Error::Timeout`] when `timeout` passed, and the command is ended as
-    /// if dropped, but may have run, or, asked for just before, still start; [`Error::Provider`] when the command could not be started.
+    /// [`Error::Timeout`] when `timeout` passed: the command is then ended as
+    /// if dropped. It may have run, and one asked for just before may still
+    /// start. [`Error::Provider`] when the command could not be started.
     /// A command that started and was then lost is answered, as
     /// [`ProcessEnd::Lost`].
     async fn run(
