@@ -33,6 +33,48 @@ fn bound(command: &str, shell: &str) -> std::process::Output {
         .unwrap()
 }
 
+/// A command asked to end has the grace to itself: what it starts to save
+/// its work is left alone.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_command_may_save_its_work_when_asked_to_end() {
+    let place = tempfile::tempdir().unwrap();
+    let sshd = place.path().join("sshd-fixture");
+    std::os::unix::fs::symlink("/bin/bash", &sshd).unwrap();
+    let saved = place.path().join("saved");
+    let command = format!(
+        "trap 'sh -c \"sleep 1; echo saved > {}\"; exit 0' TERM; echo on; while :; do sleep 0.1; done",
+        saved.display()
+    );
+    let mut child = std::process::Command::new(&sshd)
+        .args([
+            "-c",
+            r#"setsid sh -c "$1" workspace-sdk "$2" "$3" lease; exit $?"#,
+            "sshd-fixture",
+            SESSION_BOUND,
+            &command,
+            WATCH_LEASE,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = vec![0; STARTED.len() + 3];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    for _ in 0..50 {
+        if saved.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        std::fs::read_to_string(saved).unwrap_or_default(),
+        "saved\n"
+    );
+}
+
 /// Under a lease the command is announced, reads nothing, and ends with it,
 /// in every shell the machine may have.
 #[test]
@@ -781,6 +823,30 @@ async fn a_command_the_machine_has_no_session_for_runs_once_on_its_own() {
     assert_eq!(machine.sign_ins(), before + SHARED_SESSIONS - 2);
     let marks = std::fs::read_to_string(marks.path()).unwrap();
     assert_eq!(marks.lines().count(), SHARED_SESSIONS, "{marks}");
+}
+
+/// With the master gone before the command said that it started, nobody
+/// knows: it is answered as lost, and never run a second time.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn a_command_lost_before_it_started_is_not_run_again() {
+    let slow = "ForceCommand sleep 1; eval \"$SSH_ORIGINAL_COMMAND\"\n";
+    let machine = Machine::with(true, slow).await;
+    let connection = machine.connect(None).await.unwrap();
+    let before = machine.sign_ins();
+    let master = connection.master.lock().unwrap().as_ref().unwrap().id();
+    let run = connection.run("echo ran", None, Duration::from_secs(20));
+    let cut = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::process::Command::new("kill")
+            .args(["-9", &master.unwrap().to_string()])
+            .status()
+            .unwrap();
+    };
+    let (ran, ()) = tokio::join!(run, cut);
+    let ran = ran.unwrap();
+    assert_eq!((ran.end, ran.output.as_str()), (ProcessEnd::Lost, ""));
+    assert_eq!(machine.sign_ins(), before);
 }
 
 /// A session is free again only once its command has ended on the machine,

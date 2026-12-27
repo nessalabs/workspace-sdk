@@ -138,10 +138,9 @@ pub const MAX_RUN_OUTPUT: usize = 64 * 1024;
 /// Every `command` is a POSIX `sh` script, run in the machine account's home
 /// directory; the caller changes directory itself. Each stream, and each
 /// run with an input, may be a connection of its own, with a sign-in's cost;
-/// a run without one usually is not. Commands that share
-/// the connection are lost with it. Nothing an application
-/// passes in a command line is secret: a secret goes in a stream's first
-/// line.
+/// a run without one usually is not. Commands that share the connection are
+/// lost with it. Nothing an application passes in a command line is secret: a
+/// secret goes in a stream's first line.
 #[async_trait]
 pub trait IConnection: Send + Sync {
     /// Start `command`, writing `first_line` and a newline to its standard
@@ -162,7 +161,7 @@ pub trait IConnection: Send + Sync {
     ///
     /// # Errors
     /// [`Error::Timeout`] when `timeout` passed, and the command is ended as
-    /// if dropped; [`Error::Provider`] when the command could not be started.
+    /// if dropped, but may have run, or, asked for just before, still start; [`Error::Provider`] when the command could not be started.
     /// A command that started and was then lost is answered, as
     /// [`ProcessEnd::Lost`].
     async fn run(

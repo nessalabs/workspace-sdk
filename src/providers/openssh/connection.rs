@@ -82,8 +82,8 @@ const ENDING_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most of what ssh reports that a diagnostic keeps.
 const MAX_DIAGNOSTIC: usize = 512;
 
-/// Ends every process of the session `$me` but `$skip`: asks each of them
-/// once, also one that appears meanwhile, waits up to five seconds, then kills what is left. A process that started a
+/// Ends every process of the session `$me` but `$skip`: asks them, waits up
+/// to five seconds, then kills what is left. A process that started a
 /// session of its own is not reached. The grace needs a `sleep` that takes
 /// fractions, as GNU's and busybox's do; and a process that ends and whose
 /// number is reused within microseconds could be signalled in its place,
@@ -99,15 +99,13 @@ macro_rules! end_session {
     set -- ${l##*) }
     [ "$4" = "$me" ] && [ "$1" != Z ] || continue
     f=1
-    case $asked in *" $n "*) continue;; esac
-    asked="$asked $n "
     kill -"$sig" "$n" 2>/dev/null
   done
 }
 finish() {
-  sig=TERM; asked=; k; i=0
-  while [ "$f" = 1 ] && [ "$i" -lt 50 ]; do sleep 0.1; k; i=$((i + 1)); done
-  sig=KILL; asked=; k
+  sig=TERM; k; i=0
+  while [ "$f" = 1 ] && [ "$i" -lt 50 ]; do sleep 0.1; sig=0; k; i=$((i + 1)); done
+  sig=KILL; k
 }
 "#
     };
@@ -163,7 +161,7 @@ if [ "$input" = lease ]; then exec 3<&0 < /dev/null; else exec 3< /dev/null; fi
 sh -c "$watch" workspace-sdk-watch "$me" "$p" <&3 3<&- > /dev/null 2>&1 &
 w=$!
 exec 3<&-
-[ "$input" != lease ] || echo "workspace-sdk: started"
+[ "$input" != lease ] || echo "workspace-sdk: started" || exit 255
 sh -c -- "$c"; s=$?
 kill -KILL "$w" 2>/dev/null
 trap '' TERM; skip=$me; finish
@@ -219,7 +217,7 @@ struct Dialer {
     user: String,
     dial: Dial,
     /// Through a tunnel, the host key algorithms of the key the master
-    /// learnt: from then on, every session must present that key.
+    /// learnt: from then on, every connection must present that key.
     learnt: std::sync::OnceLock<String>,
 }
 
@@ -517,8 +515,10 @@ impl SshConnection {
             process: Some(SshProcess::new(child, None)),
             lease,
             permit: Some(permit),
+            started: false,
         };
-        let started = says(&mut stdout, STARTED).await?;
+        session.started = says(&mut stdout, STARTED).await?;
+        let started = session.started;
         let output = read_tail(stdout, MAX_RUN_OUTPUT).await?;
         let refused = !started && session.status().await?.code() == Some(255);
         // A session also ends so when the master does, and then its command
@@ -556,11 +556,13 @@ impl SshConnection {
 
 /// A command that shares the master. Dropped, it gives up its lease, and
 /// keeps its permit until the machine has ended the command: only then is
-/// sshd's session free for another.
+/// sshd's session free for another. One that has not started is ended here
+/// too, so that it most likely never does.
 struct SharedSession {
     process: Option<SshProcess>,
     lease: Option<ChildStdin>,
     permit: Option<OwnedSemaphorePermit>,
+    started: bool,
 }
 impl SharedSession {
     fn process(&mut self) -> Result<&mut SshProcess> {
@@ -572,7 +574,10 @@ impl SharedSession {
         Ok(self.process()?.child.wait().await?)
     }
     async fn wait(&mut self) -> Result<ProcessExit> {
-        self.process()?.wait().await
+        let exit = self.process()?.wait().await?;
+        self.process = None;
+        self.permit = None;
+        Ok(exit)
     }
 }
 impl Drop for SharedSession {
@@ -580,6 +585,9 @@ impl Drop for SharedSession {
         drop(self.lease.take());
         let (process, permit) = (self.process.take(), self.permit.take());
         if let (Some(mut process), Ok(runtime)) = (process, tokio::runtime::Handle::try_current()) {
+            if !self.started {
+                let _ = process.child.start_kill();
+            }
             runtime.spawn(async move {
                 let _ = tokio::time::timeout(ENDING_TIMEOUT, process.child.wait()).await;
                 drop(permit);
@@ -624,7 +632,7 @@ fn kill_and_reap(mut child: Child) {
 }
 
 impl Dialer {
-    /// Hold every later session to the one host key the master learnt.
+    /// Hold every later connection to the one host key the master learnt.
     async fn pin(&self) -> Result<()> {
         let hosts = tokio::fs::read_to_string(self.directory.path().join("hosts")).await?;
         let mut lines = hosts.lines().filter(|line| !line.trim().is_empty());
