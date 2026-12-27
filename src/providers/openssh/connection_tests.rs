@@ -23,7 +23,7 @@ fn bound(command: &str, shell: &str) -> std::process::Output {
     std::process::Command::new(&sshd)
         .args([
             "-c",
-            r#"setsid sh -c "$1" workspace-sdk "$2" "$3"; exit $?"#,
+            r#"setsid sh -c "$1" workspace-sdk "$2" "$3" input; exit $?"#,
             "sshd-fixture",
             SESSION_BOUND,
             command,
@@ -31,6 +31,87 @@ fn bound(command: &str, shell: &str) -> std::process::Output {
         ])
         .output()
         .unwrap()
+}
+
+/// A command asked to end has the grace to itself: what it starts to save
+/// its work is left alone.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_command_may_save_its_work_when_asked_to_end() {
+    let place = tempfile::tempdir().unwrap();
+    let sshd = place.path().join("sshd-fixture");
+    std::os::unix::fs::symlink("/bin/bash", &sshd).unwrap();
+    let saved = place.path().join("saved");
+    let command = format!(
+        "trap 'sh -c \"sleep 1; echo saved > {}\"; exit 0' TERM; echo on; while :; do sleep 0.1; done",
+        saved.display()
+    );
+    let mut child = std::process::Command::new(&sshd)
+        .args([
+            "-c",
+            r#"setsid sh -c "$1" workspace-sdk "$2" "$3" lease; exit $?"#,
+            "sshd-fixture",
+            SESSION_BOUND,
+            &command,
+            WATCH_LEASE,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = vec![0; STARTED.len() + 3];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    for _ in 0..50 {
+        if std::fs::read_to_string(&saved).is_ok_and(|said| !said.is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        std::fs::read_to_string(saved).unwrap_or_default(),
+        "saved\n"
+    );
+}
+
+/// Under a lease the command is announced, reads nothing, and ends with it,
+/// in every shell the machine may have.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_leased_command_is_announced_and_ends_with_its_lease() {
+    for shell in ["bash", "dash", "sh"] {
+        if std::process::Command::new(shell)
+            .args(["-c", "true"])
+            .status()
+            .is_err()
+        {
+            continue;
+        }
+        let place = tempfile::tempdir().unwrap();
+        let sshd = place.path().join("sshd-fixture");
+        std::os::unix::fs::symlink(format!("/bin/{shell}"), &sshd).unwrap();
+        let mut child = std::process::Command::new(&sshd)
+            .args([
+                "-c",
+                r#"setsid "$0" -c "$1" workspace-sdk "$2" "$3" lease; exit $?"#,
+                shell,
+                SESSION_BOUND,
+                "cat; echo ran; sleep 60",
+                WATCH_LEASE,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = vec![0; STARTED.len() + 4];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+        assert_eq!(said, [STARTED, b"ran\n"].concat(), "{shell}");
+        let ending = std::time::Instant::now();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(ending.elapsed() < Duration::from_secs(4), "{shell}");
+    }
 }
 
 #[test]
@@ -146,6 +227,10 @@ struct Machine {
 }
 impl Machine {
     async fn start(allow_forwarding: bool) -> Self {
+        Self::with(allow_forwarding, "").await
+    }
+    /// With `more` lines in sshd's configuration.
+    async fn with(allow_forwarding: bool, more: &str) -> Self {
         let place = tempfile::tempdir().unwrap();
         // sshd reads the authorized keys as `user`.
         std::fs::set_permissions(place.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -169,7 +254,8 @@ impl Machine {
                 "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
                  StrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
                  UsePAM no\nPidFile none\nAllowStreamLocalForwarding {}\n\
-                 Subsystem sftp /usr/lib/openssh/sftp-server\n",
+                 Subsystem sftp /usr/lib/openssh/sftp-server\n\
+                 LogLevel VERBOSE\n{more}",
                 path("host").display(),
                 path("authorized").display(),
                 if allow_forwarding { "yes" } else { "no" },
@@ -179,7 +265,7 @@ impl Machine {
         let mut sshd = tokio::process::Command::new("/usr/sbin/sshd")
             .args(["-D", "-e", "-f"])
             .arg(path("sshd_config"))
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(path("log")).unwrap())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -197,6 +283,13 @@ impl Machine {
             host_key: host_key.trim().to_owned(),
             tunnel: false,
         }
+    }
+    /// How often somebody signed in.
+    fn sign_ins(&self) -> usize {
+        std::fs::read_to_string(self.place.path().join("log"))
+            .unwrap()
+            .matches("Accepted publickey")
+            .count()
     }
     /// The same machine, reached through a local tunnel instead.
     fn tunnelled(mut self) -> Self {
@@ -337,8 +430,9 @@ fn running(marker: &str) -> bool {
         .any(|line| line.starts_with("sleep") && line.contains(marker))
 }
 
+/// Waits longer than the wrapper's five seconds before it kills.
 async fn gone(marker: &str) -> bool {
-    for _ in 0..50 {
+    for _ in 0..80 {
         if !running(marker) {
             return true;
         }
@@ -348,7 +442,7 @@ async fn gone(marker: &str) -> bool {
 }
 
 /// Through a tunnel the host key is learnt by the master and held to by
-/// every later session, each of which dials the tunnel again.
+/// every later connection, each of which dials the tunnel again.
 #[tokio::test]
 #[ignore = "needs a local sshd, python3 and an account named user"]
 async fn a_tunnelled_connection_runs_forwards_and_pins_what_it_learnt() {
@@ -386,11 +480,8 @@ async fn a_tunnelled_connection_runs_forwards_and_pins_what_it_learnt() {
         .collect::<Vec<_>>()
         .join(" ");
     std::fs::write(&hosts, format!("{HOST_ALIAS} {forged}\n")).unwrap();
-    let refused = connection
-        .run("echo through", None, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(refused.end, ProcessEnd::Lost);
+    let mut refused = connection.stream("echo through", None).await.unwrap();
+    assert_eq!(refused.process.wait().await.unwrap().end, ProcessEnd::Lost);
 }
 
 #[test]
@@ -618,6 +709,203 @@ async fn a_dropped_or_timed_out_command_ends_on_the_machine() {
     );
 }
 
+async fn started(marker: &str) -> bool {
+    for _ in 0..50 {
+        if running(marker) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A command without input shares the master's sign-in; it reads nothing,
+/// and what it started ends with it.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn commands_without_input_share_one_sign_in() {
+    let machine = Machine::start(true).await;
+    let connection = machine.connect(None).await.unwrap();
+    let before = machine.sign_ins();
+    for _ in 0..3 {
+        let ran = connection
+            .run(
+                "cat; echo done; sleep 4311 >/dev/null 2>&1 &",
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (ran.end, ran.output.as_str()),
+            (ProcessEnd::Exited(0), "done\n")
+        );
+        assert!(!running("4311"), "a run left a process behind");
+    }
+    assert_eq!(machine.sign_ins(), before);
+
+    // Past the shared sessions a command signs in on its own, and runs.
+    let long = |n: usize| {
+        let connection = connection.clone();
+        async move {
+            connection
+                .run(&format!("sleep 1; echo {n}"), None, Duration::from_secs(20))
+                .await
+        }
+    };
+    let ran: Vec<_> = (0..SHARED_SESSIONS + 2)
+        .map(long)
+        .map(tokio::spawn)
+        .collect();
+    for (n, ran) in ran.into_iter().enumerate() {
+        assert_eq!(ran.await.unwrap().unwrap().output, format!("{n}\n"));
+    }
+    assert_eq!(machine.sign_ins(), before + 2);
+}
+
+/// sshd tells a command nothing when a shared session ends, so the lease
+/// does: with the caller gone, and with the whole connection gone.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn a_shared_command_ends_with_its_caller_and_with_the_connection() {
+    let machine = Machine::start(true).await;
+    let connection = machine.connect(None).await.unwrap();
+    let before = machine.sign_ins();
+    let run = |command: &'static str| {
+        let connection = connection.clone();
+        tokio::spawn(async move { connection.run(command, None, Duration::from_secs(60)).await })
+    };
+    let kept = run("sleep 4312; echo never");
+    let dropped = run("trap '' TERM; timeout 4313 sleep 4313 & sleep 4314");
+    assert!(started("4312").await && started("4313").await && started("4314").await);
+    dropped.abort();
+    for marker in ["4313", "4314"] {
+        assert!(gone(marker).await, "a dropped run kept {marker} running");
+    }
+    assert!(running("4312"), "another command ended with it");
+
+    let master = connection.master.lock().unwrap().as_ref().unwrap().id();
+    std::process::Command::new("kill")
+        .args(["-9", &master.unwrap().to_string()])
+        .status()
+        .unwrap();
+    assert_eq!(kept.await.unwrap().unwrap().end, ProcessEnd::Lost);
+    assert!(gone("4312").await, "it outlived its connection");
+    assert_eq!(machine.sign_ins(), before);
+}
+
+/// A machine whose sshd takes few sessions, or none more, refuses some: those
+/// commands run once, on a connection of their own, and none is lost.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn a_command_the_machine_has_no_session_for_runs_once_on_its_own() {
+    let machine = Machine::with(true, "MaxSessions 3\n").await;
+    let connection = machine.connect(None).await.unwrap();
+    let _files = connection.clone().files().await.unwrap();
+    let marks = tempfile::NamedTempFile::new().unwrap();
+    std::fs::set_permissions(marks.path(), std::fs::Permissions::from_mode(0o666)).unwrap();
+    let before = machine.sign_ins();
+    let ran: Vec<_> = (0..SHARED_SESSIONS)
+        .map(|n| {
+            let connection = connection.clone();
+            let marks = marks.path().display().to_string();
+            tokio::spawn(async move {
+                let command = format!("echo {n} >> {marks}; sleep 1; echo {n}");
+                connection
+                    .run(&command, None, Duration::from_secs(20))
+                    .await
+            })
+        })
+        .collect();
+    for (n, ran) in ran.into_iter().enumerate() {
+        assert_eq!(ran.await.unwrap().unwrap().output, format!("{n}\n"));
+    }
+    assert_eq!(machine.sign_ins(), before + SHARED_SESSIONS - 2);
+    let marks = std::fs::read_to_string(marks.path()).unwrap();
+    assert_eq!(marks.lines().count(), SHARED_SESSIONS, "{marks}");
+}
+
+/// With the master gone before the command said that it started, nobody
+/// knows: it is answered as lost, and never run a second time.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn a_command_lost_before_it_started_is_not_run_again() {
+    let slow = "ForceCommand sleep 1; eval \"$SSH_ORIGINAL_COMMAND\"\n";
+    let machine = Machine::with(true, slow).await;
+    let connection = machine.connect(None).await.unwrap();
+    let before = machine.sign_ins();
+    let master = connection.master.lock().unwrap().as_ref().unwrap().id();
+    let run = connection.run("echo ran", None, Duration::from_secs(20));
+    let cut = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::process::Command::new("kill")
+            .args(["-9", &master.unwrap().to_string()])
+            .status()
+            .unwrap();
+    };
+    let (ran, ()) = tokio::join!(run, cut);
+    let ran = ran.unwrap();
+    assert_eq!((ran.end, ran.output.as_str()), (ProcessEnd::Lost, ""));
+    assert_eq!(machine.sign_ins(), before);
+}
+
+/// Where a login hides standard output, nobody could tell whether a shared
+/// command started: none is shared, and each runs once.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn a_command_whose_start_cannot_be_seen_runs_once() {
+    let hides = "ForceCommand exec > /dev/null; eval \"$SSH_ORIGINAL_COMMAND\"\n";
+    let machine = Machine::with(true, hides).await;
+    let connection = machine.connect(None).await.unwrap();
+    let marks = tempfile::NamedTempFile::new().unwrap();
+    std::fs::set_permissions(marks.path(), std::fs::Permissions::from_mode(0o666)).unwrap();
+    let command = format!("echo effect >> {}; exit 255", marks.path().display());
+    let ran = connection.run(&command, None, Duration::from_secs(10));
+    assert_eq!(ran.await.unwrap().end, ProcessEnd::Lost);
+    let marks = std::fs::read_to_string(marks.path()).unwrap();
+    assert_eq!(marks, "effect\n");
+}
+
+/// A session is free again only once its command has ended on the machine,
+/// so commands that timed out never crowd out the next ones.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn commands_after_timed_out_ones_run() {
+    for more in ["MaxSessions 1\n", "MaxSessions 4\n", ""] {
+        let machine = Machine::with(true, more).await;
+        let connection = machine.connect(None).await.unwrap();
+        for _ in 0..3 {
+            let late: Vec<_> = (0..SHARED_SESSIONS)
+                .map(|_| {
+                    let connection = connection.clone();
+                    tokio::spawn(async move {
+                        let command = "(trap '' TERM; exec sleep 4315) & sleep 30";
+                        connection
+                            .run(command, None, Duration::from_millis(500))
+                            .await
+                    })
+                })
+                .collect();
+            for late in late {
+                assert!(matches!(late.await.unwrap(), Err(Error::Timeout(_))));
+            }
+            assert!(
+                connection.shared.available_permits() < SHARED_SESSIONS,
+                "a session still ending was counted as free"
+            );
+            let next = connection.run("echo next", None, Duration::from_secs(10));
+            assert_eq!(next.await.unwrap().output, "next\n", "{more}");
+        }
+        for _ in 0..100 {
+            if connection.shared.available_permits() == SHARED_SESSIONS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(connection.shared.available_permits(), SHARED_SESSIONS);
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs a local sshd and an account named user"]
 async fn with_its_master_gone_a_connection_refuses_new_commands_and_files() {
@@ -677,6 +965,7 @@ async fn only_a_run_with_input_is_compressed() {
             learnt: std::sync::OnceLock::new(),
         },
         forwarded: None,
+        shared: Arc::new(Semaphore::new(0)),
         _agent: agent,
         _guard: None,
     };

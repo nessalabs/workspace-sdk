@@ -6,8 +6,11 @@
 //! ```text
 //! connect:  authorize (key, route) ─► master ─► -O check
 //!           [forward: keeper makes a private directory ─► -O forward -R]
-//! stream / run:  a connection each, while the master lives, under a
-//!                 wrapper that ends the command's session with it
+//! run:            a session through the master, under a wrapper that ends
+//!                 the command's session with it
+//! stream, a run with input, and a run the master has no session for:
+//!                 a connection each, while the master lives, under the
+//!                 same wrapper
 //! files:          a session through the master
 //! drop:     keeper ends (its directory is removed) ─► master ends
 //!           ─► directory removed ─► agent and tunnel end
@@ -21,7 +24,7 @@
 //! connect sweeps it ([`super::directories`]).
 //!
 //! Through a tunnel the machine's host key cannot be known beforehand: the
-//! master learns it, and every later session of the connection must match
+//! master learns it, and every later connection must match
 //! it. The tunnel's own authentication (TLS and the provider's credential)
 //! is what identifies the machine. A process that is killed outright (not
 //! dropped) also leaves its master running until the machine or the
@@ -54,7 +57,8 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The name the machine's host key is kept under.
 pub(in crate::providers) const HOST_ALIAS: &str = "workspace-sdk-machine";
@@ -63,6 +67,18 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
 const FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the first command through a new connection may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// What the wrapper says on standard output before a command that shares
+/// the master starts. A session that ends without it, while the master lives,
+/// never ran its command: sshd had no session left for it.
+const STARTED: &[u8] = b"workspace-sdk: started\n";
+/// How many commands run through the master at once, those still ending
+/// included. sshd takes ten sessions on a connection unless told otherwise,
+/// and the forward's keeper and the file channels need theirs. A machine that
+/// takes fewer may refuse a file channel while commands run.
+const SHARED_SESSIONS: usize = 4;
+/// How long a dropped command may take to end before its session is given up:
+/// more than the wrapper's five seconds.
+const ENDING_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most of what ssh reports that a diagnostic keeps.
 const MAX_DIAGNOSTIC: usize = 512;
 
@@ -112,21 +128,40 @@ finish
 "#
 );
 
-/// Runs the command `$1` (with the watcher `$2`) so that it ends when its
+/// Watches a session that shares its connection: sshd closes the session's
+/// standard input (the lease, which nothing is ever written to) once the
+/// client that holds it is gone, whether the client ended or the connection
+/// did. sshd's process outlives the session then, so [`WATCH`] would not see
+/// it.
+const WATCH_LEASE: &str = concat!(
+    end_session!(),
+    r#"trap '' TERM
+me=$1; skip=$$
+while read -r l; do :; done
+finish
+"#
+);
+
+/// Runs the command `$1` (with the watcher `$2`, given the standard input
+/// instead of the command when `$3` is `lease`, which also says [`STARTED`]
+/// just before the command starts) so that it ends when its
 /// connection does, and leaves nothing of its session behind when it exits.
 /// It refuses to run unless it leads its session and its parent is sshd, as
 /// sshd makes it, so it never reaches past what this connection started and
 /// never runs once that connection has already gone.
 const SESSION_BOUND: &str = concat!(
     end_session!(),
-    r#"c=$1; watch=$2; me=$$
+    r#"c=$1; watch=$2; input=$3; me=$$
 read -r l 2>/dev/null < "/proc/$me/stat" || { echo "workspace-sdk: the machine has no /proc" >&2; exit 255; }
 set -- ${l##*) }; p=$2
 [ "$4" = "$me" ] || { echo "workspace-sdk: the command does not lead its session" >&2; exit 255; }
 read -r n 2>/dev/null < "/proc/$p/comm"
 case $n in sshd*) ;; *) echo "workspace-sdk: the command's session already ended" >&2; exit 255;; esac
-sh -c "$watch" workspace-sdk-watch "$me" "$p" < /dev/null > /dev/null 2>&1 &
+if [ "$input" = lease ]; then exec 3<&0 < /dev/null; else exec 3< /dev/null; fi
+sh -c "$watch" workspace-sdk-watch "$me" "$p" <&3 3<&- > /dev/null 2>&1 &
 w=$!
+exec 3<&-
+[ "$input" != lease ] || echo "workspace-sdk: started" || exit 255
 sh -c -- "$c"; s=$?
 kill -KILL "$w" 2>/dev/null
 trap '' TERM; skip=$me; finish
@@ -182,7 +217,7 @@ struct Dialer {
     user: String,
     dial: Dial,
     /// Through a tunnel, the host key algorithms of the key the master
-    /// learnt: from then on, every session must present that key.
+    /// learnt: from then on, every connection must present that key.
     learnt: std::sync::OnceLock<String>,
 }
 
@@ -192,6 +227,9 @@ pub(in crate::providers) struct SshConnection {
     keeper: Mutex<Option<Child>>,
     dialer: Dialer,
     forwarded: Option<String>,
+    /// A permit for each command that may share the master now; none where
+    /// [`STARTED`] does not come through.
+    shared: Arc<Semaphore>,
     /// Signs in for every ssh of this connection; it outlives the master.
     _agent: Agent,
     /// The route's own state, such as a tunnel; it outlives the master.
@@ -325,6 +363,7 @@ impl SshConnection {
             keeper: Mutex::new(None),
             dialer,
             forwarded: None,
+            shared: Arc::new(Semaphore::new(0)),
             _agent: agent,
             _guard: route.guard,
         };
@@ -335,17 +374,40 @@ impl SshConnection {
         // reported lost later may really have run.
         // A login that never reaches the wrapper fails within the deadline,
         // and dropping the connection releases the master, key and forward.
-        let mut probe = connection.session_bound_command("true", false)?;
-        probe.stdout(Stdio::null()).kill_on_drop(true);
-        let probe = tokio::time::timeout(PROBE_TIMEOUT, probe.status())
+        let probe = tokio::time::timeout(PROBE_TIMEOUT, connection.probe())
             .await
             .map_err(|_| connection_error("the machine did not run a first command in time"))??;
-        if !probe.success() {
+        let Some(says_started) = probe else {
             return Err(connection_error(
                 "the machine cannot end a command with its connection",
             ));
+        };
+        // Where a login hides what the wrapper says, a command that started
+        // could not be told from one that never did: each has a connection
+        // of its own.
+        if says_started {
+            connection.shared.add_permits(SHARED_SESSIONS);
         }
         Ok(Arc::new(connection))
+    }
+
+    /// Runs a first command on a connection of its own, under a lease.
+    /// `None` when the machine cannot bind a command, else whether
+    /// [`STARTED`] came through.
+    async fn probe(&self) -> Result<Option<bool>> {
+        let mut ssh = self.dialer.ssh(false, true);
+        ssh.arg(self.target())
+            .arg(bound_command("true", WATCH_LEASE, "lease"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = ssh.spawn()?;
+        let _lease = child.stdin.take();
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| connection_error("no standard output"))?;
+        let says_started = says(&mut stdout, STARTED).await?;
+        Ok(child.wait().await?.success().then_some(says_started))
     }
 
     /// Bind `forward` in a private directory on the machine, and answer once
@@ -409,9 +471,9 @@ impl SshConnection {
         self.dialer.target()
     }
     /// A session running `command` until it, or its session, ends. It has
-    /// a connection of its own, so its end is seen on the machine: a session
-    /// shared through the master ends without the machine's command being
-    /// told. It is refused once the master has ended, as every session is.
+    /// a connection of its own, so its end is seen on the machine while its
+    /// standard input stays the command's. It is refused once the master has
+    /// ended, as every session is.
     fn session_bound_command(&self, command: &str, compressed: bool) -> Result<Command> {
         self.require_master()?;
         let mut ssh = self.dialer.ssh(false, true);
@@ -419,12 +481,20 @@ impl SshConnection {
             ssh.args(["-o", "Compression=yes"]);
         }
         ssh.arg(self.target())
-            .arg(format!(
-                "exec sh -c {} workspace-sdk {} {}",
-                quote(SESSION_BOUND),
-                quote(command),
-                quote(WATCH)
-            ))
+            .arg(bound_command(command, WATCH, "input"))
+            .stderr(Stdio::piped());
+        Ok(ssh)
+    }
+    /// A session through the master running `command`, with nothing on its
+    /// standard input. The session's own input is its lease: the command ends
+    /// once the caller drops it, or the connection does. It spares the sign-in
+    /// of [`Self::session_bound_command`].
+    fn shared_command(&self, command: &str) -> Result<Command> {
+        self.require_master()?;
+        let mut ssh = self.session();
+        ssh.arg(self.target())
+            .arg(bound_command(command, WATCH_LEASE, "lease"))
+            .stdin(Stdio::piped())
             .stderr(Stdio::piped());
         Ok(ssh)
     }
@@ -433,8 +503,9 @@ impl SshConnection {
     pub(in crate::providers) fn alive(&self) -> bool {
         self.require_master().is_ok()
     }
-    /// Fails once the master has ended: its forward is gone with it. A
-    /// command already running is not told.
+    /// Fails once the master has ended: its forward is gone with it, and so
+    /// are the commands that share it. A command with a connection of its own
+    /// is not told.
     fn require_master(&self) -> Result<()> {
         let mut master = self
             .master
@@ -447,6 +518,116 @@ impl SshConnection {
             )),
         }
     }
+}
+
+impl SshConnection {
+    /// Run `command` through the master. `None` when it certainly never
+    /// started, so that running it another way runs it once.
+    async fn run_shared(&self, command: &str) -> Result<Option<RunOutput>> {
+        let Ok(permit) = self.shared.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+        let mut ssh = self.shared_command(command)?;
+        ssh.stdout(Stdio::piped());
+        let mut child = ssh.spawn()?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| connection_error("no standard output"))?;
+        let lease = child.stdin.take();
+        let mut session = SharedSession {
+            process: Some(SshProcess::new(child, None)),
+            lease,
+            permit: Some(permit),
+            started: false,
+        };
+        session.started = says(&mut stdout, STARTED).await?;
+        let started = session.started;
+        let output = read_tail(stdout, MAX_RUN_OUTPUT).await?;
+        let refused = !started && session.status().await?.code() == Some(255);
+        // A session also ends so when the master does, and then its command
+        // may have started: only a master that still answers refused it.
+        if refused && self.dialer.master_answers().await {
+            return Ok(None);
+        }
+        let exit = session.wait().await?;
+        Ok(Some(RunOutput {
+            end: if started { exit.end } else { ProcessEnd::Lost },
+            output: String::from_utf8_lossy(&output).into_owned(),
+            stderr: exit.stderr,
+        }))
+    }
+    async fn run_alone(&self, command: &str, input: Option<std::fs::File>) -> Result<RunOutput> {
+        // A file sent, such as a build, is compressed on the way.
+        let mut ssh = self.session_bound_command(command, input.is_some())?;
+        ssh.stdin(input.map_or_else(Stdio::null, Stdio::from))
+            .stdout(Stdio::piped());
+        let mut child = ssh.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| connection_error("no standard output"))?;
+        let mut process = SshProcess::new(child, None);
+        let output = read_tail(stdout, MAX_RUN_OUTPUT).await?;
+        let exit = process.wait().await?;
+        Ok(RunOutput {
+            end: exit.end,
+            output: String::from_utf8_lossy(&output).into_owned(),
+            stderr: exit.stderr,
+        })
+    }
+}
+
+/// A command that shares the master. Dropped, it gives up its lease, and
+/// keeps its permit until the machine has ended the command: only then is
+/// sshd's session free for another. One that has not started is ended here
+/// too, so that it most likely never does, and its permit goes with it.
+struct SharedSession {
+    process: Option<SshProcess>,
+    lease: Option<ChildStdin>,
+    permit: Option<OwnedSemaphorePermit>,
+    started: bool,
+}
+impl SharedSession {
+    fn process(&mut self) -> Result<&mut SshProcess> {
+        self.process
+            .as_mut()
+            .ok_or_else(|| connection_error("the session already ended"))
+    }
+    async fn status(&mut self) -> Result<std::process::ExitStatus> {
+        Ok(self.process()?.child.wait().await?)
+    }
+    async fn wait(&mut self) -> Result<ProcessExit> {
+        let exit = self.process()?.wait().await?;
+        self.process = None;
+        self.permit = None;
+        Ok(exit)
+    }
+}
+impl Drop for SharedSession {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        let (process, permit) = (self.process.take(), self.permit.take());
+        if let (Some(mut process), Ok(runtime)) = (process, tokio::runtime::Handle::try_current()) {
+            if !self.started {
+                let _ = process.child.start_kill();
+            }
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(ENDING_TIMEOUT, process.child.wait()).await;
+                drop(permit);
+            });
+        }
+    }
+}
+
+/// The command line that runs `command` under [`SESSION_BOUND`].
+fn bound_command(command: &str, watch: &str, input: &str) -> String {
+    format!(
+        "exec sh -c {} workspace-sdk {} {} {input}",
+        quote(SESSION_BOUND),
+        quote(command),
+        quote(watch)
+    )
 }
 
 impl Drop for SshConnection {
@@ -475,7 +656,7 @@ fn kill_and_reap(mut child: Child) {
 }
 
 impl Dialer {
-    /// Hold every later session to the one host key the master learnt.
+    /// Hold every later connection to the one host key the master learnt.
     async fn pin(&self) -> Result<()> {
         let hosts = tokio::fs::read_to_string(self.directory.path().join("hosts")).await?;
         let mut lines = hosts.lines().filter(|line| !line.trim().is_empty());
@@ -526,12 +707,7 @@ impl Dialer {
                 };
                 return Err(connection_error(&format!("{problem}: {said}")));
             }
-            let mut check = self.ssh(true, false);
-            check.args(["-O", "check"]).arg(&target);
-            if tokio::time::timeout(Duration::from_secs(1), check.status())
-                .await
-                .is_ok_and(|status| status.is_ok_and(|status| status.success()))
-            {
+            if self.master_answers().await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -543,6 +719,15 @@ impl Dialer {
             });
         }
         Ok(master)
+    }
+
+    /// Whether the master still answers on its control socket.
+    async fn master_answers(&self) -> bool {
+        let mut check = self.ssh(true, false);
+        check.args(["-O", "check"]).arg(self.target());
+        tokio::time::timeout(Duration::from_secs(1), check.status())
+            .await
+            .is_ok_and(|status| status.is_ok_and(|status| status.success()))
     }
 
     fn target(&self) -> String {
@@ -746,28 +931,17 @@ impl IConnection for SshConnection {
         input: Option<std::fs::File>,
         timeout: Duration,
     ) -> Result<RunOutput> {
-        // A file sent, such as a build, is compressed on the way.
-        let mut ssh = self.session_bound_command(command, input.is_some())?;
-        ssh.stdin(input.map_or_else(Stdio::null, Stdio::from))
-            .stdout(Stdio::piped());
-        let mut child = ssh.spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| connection_error("no standard output"))?;
-        let mut process = SshProcess::new(child, None);
         // On a timeout the session is dropped, which ends the command.
-        let (output, exit) = tokio::time::timeout(timeout, async {
-            let output = read_tail(stdout, MAX_RUN_OUTPUT).await?;
-            Ok::<_, Error>((output, process.wait().await?))
+        tokio::time::timeout(timeout, async {
+            if input.is_none() {
+                if let Some(ran) = self.run_shared(command).await? {
+                    return Ok(ran);
+                }
+            }
+            self.run_alone(command, input).await
         })
         .await
-        .map_err(|_| Error::Timeout("the command did not end in time".into()))??;
-        Ok(RunOutput {
-            end: exit.end,
-            output: String::from_utf8_lossy(&output).into_owned(),
-            stderr: exit.stderr,
-        })
+        .map_err(|_| Error::Timeout("the command did not end in time".into()))?
     }
 
     async fn files(self: Arc<Self>) -> Result<FileChannel> {
@@ -841,6 +1015,23 @@ async fn read_line(reader: &mut (impl AsyncRead + Unpin)) -> Result<String> {
         }
         line.push(byte[0]);
     }
+}
+
+/// Reads up to and including `words`, which a login shell may have said
+/// something before. `false` when `reader` ends without them.
+async fn says(reader: &mut (impl AsyncRead + Unpin), words: &[u8]) -> std::io::Result<bool> {
+    let mut last = std::collections::VecDeque::with_capacity(words.len() + 1);
+    let mut byte = [0u8; 1];
+    while reader.read(&mut byte).await? > 0 {
+        last.push_back(byte[0]);
+        if last.len() > words.len() {
+            last.pop_front();
+        }
+        if last.iter().eq(words) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The last `limit` bytes `reader` gives before it ends.
