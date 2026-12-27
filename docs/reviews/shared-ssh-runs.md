@@ -15,7 +15,7 @@ open.
 ## Commands and results
 
 - `cargo test --features boat --lib connection -- --include-ignored` with a
-  local `sshd` and an account named `user` (Ubuntu 24.04, OpenSSH 9.6): 31 pass.
+  local `sshd` and an account named `user` (Ubuntu 24.04, OpenSSH 9.6): 32 pass.
 - One `true` with 80 ms of round trip added, plain `ssh`, five times each:
   0.76 s with a connection of its own, 0.17 s through an open one. On
   localhost a shared `run` takes about 40 ms. A few samples, not a baseline.
@@ -33,6 +33,7 @@ open.
 | 4 | P3 | A command that timed out before it started ran later | Narrowed, and said in the port: the machine may already have been asked |
 | 5 | P3 | A finished command gave its place back late | Fixed |
 | 6 | P3 | The branch for a master that dies before the command started had no test | Fixed |
+| 7 | P2 | Found by Codex on the pull request, and named as contrived in round 2: where a login sends standard output elsewhere, a shared command that exits with 255 ran twice | Fixed. The first command of a connection shows whether the start is seen; where it is not, no command is shared |
 
 Three rounds; both reviewers passed the final scope.
 
@@ -42,6 +43,4 @@ Three rounds; both reviewers passed the final scope.
   file channel while commands run.
 - A master that lives but does not answer within a second makes a refused
   command read as `Lost`.
-- An account whose login script sends standard output elsewhere never shows
-  the start, so a command that exits with 255 there would run twice.
 - Not tried: a real network cut, macOS as the client, a live machine.

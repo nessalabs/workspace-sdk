@@ -849,6 +849,23 @@ async fn a_command_lost_before_it_started_is_not_run_again() {
     assert_eq!(machine.sign_ins(), before);
 }
 
+/// Where a login hides standard output, nobody could tell whether a shared
+/// command started: none is shared, and each runs once.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn a_command_whose_start_cannot_be_seen_runs_once() {
+    let hides = "ForceCommand exec > /dev/null; eval \"$SSH_ORIGINAL_COMMAND\"\n";
+    let machine = Machine::with(true, hides).await;
+    let connection = machine.connect(None).await.unwrap();
+    let marks = tempfile::NamedTempFile::new().unwrap();
+    std::fs::set_permissions(marks.path(), std::fs::Permissions::from_mode(0o666)).unwrap();
+    let command = format!("echo effect >> {}; exit 255", marks.path().display());
+    let ran = connection.run(&command, None, Duration::from_secs(10));
+    assert_eq!(ran.await.unwrap().end, ProcessEnd::Lost);
+    let marks = std::fs::read_to_string(marks.path()).unwrap();
+    assert_eq!(marks, "effect\n");
+}
+
 /// A session is free again only once its command has ended on the machine,
 /// so commands that timed out never crowd out the next ones.
 #[tokio::test]

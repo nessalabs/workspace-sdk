@@ -227,7 +227,8 @@ pub(in crate::providers) struct SshConnection {
     keeper: Mutex<Option<Child>>,
     dialer: Dialer,
     forwarded: Option<String>,
-    /// A permit for each command that may share the master now.
+    /// A permit for each command that may share the master now; none where
+    /// [`STARTED`] does not come through.
     shared: Arc<Semaphore>,
     /// Signs in for every ssh of this connection; it outlives the master.
     _agent: Agent,
@@ -362,7 +363,7 @@ impl SshConnection {
             keeper: Mutex::new(None),
             dialer,
             forwarded: None,
-            shared: Arc::new(Semaphore::new(SHARED_SESSIONS)),
+            shared: Arc::new(Semaphore::new(0)),
             _agent: agent,
             _guard: route.guard,
         };
@@ -373,17 +374,40 @@ impl SshConnection {
         // reported lost later may really have run.
         // A login that never reaches the wrapper fails within the deadline,
         // and dropping the connection releases the master, key and forward.
-        let mut probe = connection.session_bound_command("true", false)?;
-        probe.stdout(Stdio::null()).kill_on_drop(true);
-        let probe = tokio::time::timeout(PROBE_TIMEOUT, probe.status())
+        let probe = tokio::time::timeout(PROBE_TIMEOUT, connection.probe())
             .await
             .map_err(|_| connection_error("the machine did not run a first command in time"))??;
-        if !probe.success() {
+        let Some(says_started) = probe else {
             return Err(connection_error(
                 "the machine cannot end a command with its connection",
             ));
+        };
+        // Where a login hides what the wrapper says, a command that started
+        // could not be told from one that never did: each has a connection
+        // of its own.
+        if says_started {
+            connection.shared.add_permits(SHARED_SESSIONS);
         }
         Ok(Arc::new(connection))
+    }
+
+    /// Runs a first command on a connection of its own, under a lease.
+    /// `None` when the machine cannot bind a command, else whether
+    /// [`STARTED`] came through.
+    async fn probe(&self) -> Result<Option<bool>> {
+        let mut ssh = self.dialer.ssh(false, true);
+        ssh.arg(self.target())
+            .arg(bound_command("true", WATCH_LEASE, "lease"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = ssh.spawn()?;
+        let _lease = child.stdin.take();
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| connection_error("no standard output"))?;
+        let says_started = says(&mut stdout, STARTED).await?;
+        Ok(child.wait().await?.success().then_some(says_started))
     }
 
     /// Bind `forward` in a private directory on the machine, and answer once
