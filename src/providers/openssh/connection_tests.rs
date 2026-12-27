@@ -33,6 +33,45 @@ fn bound(command: &str, shell: &str) -> std::process::Output {
         .unwrap()
 }
 
+/// Under a lease the command is announced, reads nothing, and ends with it,
+/// in every shell the machine may have.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_leased_command_is_announced_and_ends_with_its_lease() {
+    for shell in ["bash", "dash", "sh"] {
+        if std::process::Command::new(shell)
+            .args(["-c", "true"])
+            .status()
+            .is_err()
+        {
+            continue;
+        }
+        let place = tempfile::tempdir().unwrap();
+        let sshd = place.path().join("sshd-fixture");
+        std::os::unix::fs::symlink(format!("/bin/{shell}"), &sshd).unwrap();
+        let mut child = std::process::Command::new(&sshd)
+            .args([
+                "-c",
+                r#"setsid "$0" -c "$1" workspace-sdk "$2" "$3" lease; exit $?"#,
+                shell,
+                SESSION_BOUND,
+                "cat; echo ran; sleep 60",
+                WATCH_LEASE,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = vec![0; STARTED.len() + 4];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+        assert_eq!(said, [STARTED, b"ran\n"].concat(), "{shell}");
+        let ending = std::time::Instant::now();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(ending.elapsed() < Duration::from_secs(4), "{shell}");
+    }
+}
+
 #[test]
 // The wrapper reads Linux's `/proc`.
 #[cfg(target_os = "linux")]
@@ -349,8 +388,9 @@ fn running(marker: &str) -> bool {
         .any(|line| line.starts_with("sleep") && line.contains(marker))
 }
 
+/// Waits longer than the wrapper's five seconds before it kills.
 async fn gone(marker: &str) -> bool {
-    for _ in 0..50 {
+    for _ in 0..80 {
         if !running(marker) {
             return true;
         }
@@ -698,10 +738,7 @@ async fn a_shared_command_ends_with_its_caller_and_with_the_connection() {
     assert!(started("4312").await && started("4313").await && started("4314").await);
     dropped.abort();
     for marker in ["4313", "4314"] {
-        assert!(
-            gone(marker).await || gone(marker).await,
-            "a dropped run kept {marker} running"
-        );
+        assert!(gone(marker).await, "a dropped run kept {marker} running");
     }
     assert!(running("4312"), "another command ended with it");
 
@@ -715,20 +752,23 @@ async fn a_shared_command_ends_with_its_caller_and_with_the_connection() {
     assert_eq!(machine.sign_ins(), before);
 }
 
-/// Where sshd takes fewer sessions on a connection, the rest of the
-/// commands have a connection each, and none is lost.
+/// A machine whose sshd takes few sessions, or none more, refuses some: those
+/// commands run once, on a connection of their own, and none is lost.
 #[tokio::test]
 #[ignore = "needs a local sshd and an account named user"]
-async fn commands_past_what_the_machine_shares_sign_in_on_their_own() {
-    let machine = Machine::with(true, "MaxSessions 2\n").await;
+async fn a_command_the_machine_has_no_session_for_runs_once_on_its_own() {
+    let machine = Machine::with(true, "MaxSessions 3\n").await;
     let connection = machine.connect(None).await.unwrap();
-    assert_eq!(connection.shared.available_permits(), 2);
+    let _files = connection.clone().files().await.unwrap();
+    let marks = tempfile::NamedTempFile::new().unwrap();
+    std::fs::set_permissions(marks.path(), std::fs::Permissions::from_mode(0o666)).unwrap();
     let before = machine.sign_ins();
     let ran: Vec<_> = (0..SHARED_SESSIONS)
         .map(|n| {
             let connection = connection.clone();
+            let marks = marks.path().display().to_string();
             tokio::spawn(async move {
-                let command = format!("sleep 1; echo {n}");
+                let command = format!("echo {n} >> {marks}; sleep 1; echo {n}");
                 connection
                     .run(&command, None, Duration::from_secs(20))
                     .await
@@ -739,6 +779,48 @@ async fn commands_past_what_the_machine_shares_sign_in_on_their_own() {
         assert_eq!(ran.await.unwrap().unwrap().output, format!("{n}\n"));
     }
     assert_eq!(machine.sign_ins(), before + SHARED_SESSIONS - 2);
+    let marks = std::fs::read_to_string(marks.path()).unwrap();
+    assert_eq!(marks.lines().count(), SHARED_SESSIONS, "{marks}");
+}
+
+/// A session is free again only once its command has ended on the machine,
+/// so commands that timed out never crowd out the next ones.
+#[tokio::test]
+#[ignore = "needs a local sshd and an account named user"]
+async fn commands_after_timed_out_ones_run() {
+    for more in ["MaxSessions 1\n", "MaxSessions 4\n", ""] {
+        let machine = Machine::with(true, more).await;
+        let connection = machine.connect(None).await.unwrap();
+        for _ in 0..3 {
+            let late: Vec<_> = (0..SHARED_SESSIONS)
+                .map(|_| {
+                    let connection = connection.clone();
+                    tokio::spawn(async move {
+                        let command = "(trap '' TERM; exec sleep 4315) & sleep 30";
+                        connection
+                            .run(command, None, Duration::from_millis(500))
+                            .await
+                    })
+                })
+                .collect();
+            for late in late {
+                assert!(matches!(late.await.unwrap(), Err(Error::Timeout(_))));
+            }
+            assert!(
+                connection.shared.available_permits() < SHARED_SESSIONS,
+                "a session still ending was counted as free"
+            );
+            let next = connection.run("echo next", None, Duration::from_secs(10));
+            assert_eq!(next.await.unwrap().output, "next\n", "{more}");
+        }
+        for _ in 0..100 {
+            if connection.shared.available_permits() == SHARED_SESSIONS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(connection.shared.available_permits(), SHARED_SESSIONS);
+    }
 }
 
 #[tokio::test]
@@ -800,7 +882,7 @@ async fn only_a_run_with_input_is_compressed() {
             learnt: std::sync::OnceLock::new(),
         },
         forwarded: None,
-        shared: Semaphore::new(0),
+        shared: Arc::new(Semaphore::new(0)),
         _agent: agent,
         _guard: None,
     };
