@@ -6,8 +6,11 @@
 //! ```text
 //! connect:  authorize (key, route) ─► master ─► -O check
 //!           [forward: keeper makes a private directory ─► -O forward -R]
-//! stream / run:  a connection each, while the master lives, under a
-//!                 wrapper that ends the command's session with it
+//! run:            a session through the master, under a wrapper that ends
+//!                 the command's session with it
+//! stream, a run with input, and a run past the shared sessions:
+//!                 a connection each, while the master lives, under the
+//!                 same wrapper
 //! files:          a session through the master
 //! drop:     keeper ends (its directory is removed) ─► master ends
 //!           ─► directory removed ─► agent and tunnel end
@@ -55,6 +58,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, Command};
+use tokio::sync::Semaphore;
 
 /// The name the machine's host key is kept under.
 pub(in crate::providers) const HOST_ALIAS: &str = "workspace-sdk-machine";
@@ -63,6 +67,10 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
 const FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the first command through a new connection may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many commands run through the master at once. sshd takes ten sessions
+/// on a connection unless told otherwise, and the forward's keeper and the
+/// file channels need theirs.
+const SHARED_SESSIONS: usize = 4;
 /// The most of what ssh reports that a diagnostic keeps.
 const MAX_DIAGNOSTIC: usize = 512;
 
@@ -112,21 +120,38 @@ finish
 "#
 );
 
-/// Runs the command `$1` (with the watcher `$2`) so that it ends when its
+/// Watches a session that shares its connection: sshd closes the session's
+/// standard input (the lease, which nothing is ever written to) once the
+/// client that holds it is gone, whether the client ended or the connection
+/// did. sshd's process outlives the session then, so [`WATCH`] would not see
+/// it.
+const WATCH_LEASE: &str = concat!(
+    end_session!(),
+    r#"trap '' TERM
+me=$1; skip=$$
+while read -r l; do :; done
+finish
+"#
+);
+
+/// Runs the command `$1` (with the watcher `$2`, given the standard input
+/// instead of the command when `$3` is `lease`) so that it ends when its
 /// connection does, and leaves nothing of its session behind when it exits.
 /// It refuses to run unless it leads its session and its parent is sshd, as
 /// sshd makes it, so it never reaches past what this connection started and
 /// never runs once that connection has already gone.
 const SESSION_BOUND: &str = concat!(
     end_session!(),
-    r#"c=$1; watch=$2; me=$$
+    r#"c=$1; watch=$2; input=$3; me=$$
 read -r l 2>/dev/null < "/proc/$me/stat" || { echo "workspace-sdk: the machine has no /proc" >&2; exit 255; }
 set -- ${l##*) }; p=$2
 [ "$4" = "$me" ] || { echo "workspace-sdk: the command does not lead its session" >&2; exit 255; }
 read -r n 2>/dev/null < "/proc/$p/comm"
 case $n in sshd*) ;; *) echo "workspace-sdk: the command's session already ended" >&2; exit 255;; esac
-sh -c "$watch" workspace-sdk-watch "$me" "$p" < /dev/null > /dev/null 2>&1 &
+if [ "$input" = lease ]; then exec 3<&0 < /dev/null; else exec 3< /dev/null; fi
+sh -c "$watch" workspace-sdk-watch "$me" "$p" <&3 3<&- > /dev/null 2>&1 &
 w=$!
+exec 3<&-
 sh -c -- "$c"; s=$?
 kill -KILL "$w" 2>/dev/null
 trap '' TERM; skip=$me; finish
@@ -192,6 +217,9 @@ pub(in crate::providers) struct SshConnection {
     keeper: Mutex<Option<Child>>,
     dialer: Dialer,
     forwarded: Option<String>,
+    /// A permit for each command that may share the master now, as many as
+    /// the machine took when connecting.
+    shared: Semaphore,
     /// Signs in for every ssh of this connection; it outlives the master.
     _agent: Agent,
     /// The route's own state, such as a tunnel; it outlives the master.
@@ -325,6 +353,7 @@ impl SshConnection {
             keeper: Mutex::new(None),
             dialer,
             forwarded: None,
+            shared: Semaphore::new(0),
             _agent: agent,
             _guard: route.guard,
         };
@@ -336,16 +365,50 @@ impl SshConnection {
         // A login that never reaches the wrapper fails within the deadline,
         // and dropping the connection releases the master, key and forward.
         let mut probe = connection.session_bound_command("true", false)?;
-        probe.stdout(Stdio::null()).kill_on_drop(true);
-        let probe = tokio::time::timeout(PROBE_TIMEOUT, probe.status())
-            .await
+        probe.stdout(Stdio::null());
+        let (probe, shared) = tokio::join!(
+            tokio::time::timeout(PROBE_TIMEOUT, probe.status()),
+            connection.shared_sessions(),
+        );
+        let probe = probe
             .map_err(|_| connection_error("the machine did not run a first command in time"))??;
         if !probe.success() {
             return Err(connection_error(
                 "the machine cannot end a command with its connection",
             ));
         }
+        connection.shared.add_permits(shared);
         Ok(Arc::new(connection))
+    }
+
+    /// How many commands, at most [`SHARED_SESSIONS`], the machine runs
+    /// through the master at once: that many are started and held together,
+    /// then ended. sshd refuses what is past its own limit, and a command
+    /// refused later would read as one that was lost.
+    async fn shared_sessions(&self) -> usize {
+        let held: Vec<Child> = (0..SHARED_SESSIONS)
+            .filter_map(|_| {
+                let mut ssh = self.shared_command("echo held; sleep 60").ok()?;
+                ssh.stdout(Stdio::piped()).spawn().ok()
+            })
+            .collect();
+        let mut taken = 0;
+        let _ = tokio::time::timeout(PROBE_TIMEOUT, async {
+            let mut held = held;
+            for child in &mut held {
+                if let Some(output) = child.stdout.as_mut() {
+                    taken += usize::from(read_line(output).await.is_ok_and(|said| said == "held"));
+                }
+            }
+            for child in &mut held {
+                drop(child.stdin.take());
+            }
+            for child in &mut held {
+                let _ = child.wait().await;
+            }
+        })
+        .await;
+        taken
     }
 
     /// Bind `forward` in a private directory on the machine, and answer once
@@ -409,9 +472,9 @@ impl SshConnection {
         self.dialer.target()
     }
     /// A session running `command` until it, or its session, ends. It has
-    /// a connection of its own, so its end is seen on the machine: a session
-    /// shared through the master ends without the machine's command being
-    /// told. It is refused once the master has ended, as every session is.
+    /// a connection of its own, so its end is seen on the machine while its
+    /// standard input stays the command's. It is refused once the master has
+    /// ended, as every session is.
     fn session_bound_command(&self, command: &str, compressed: bool) -> Result<Command> {
         self.require_master()?;
         let mut ssh = self.dialer.ssh(false, true);
@@ -419,12 +482,20 @@ impl SshConnection {
             ssh.args(["-o", "Compression=yes"]);
         }
         ssh.arg(self.target())
-            .arg(format!(
-                "exec sh -c {} workspace-sdk {} {}",
-                quote(SESSION_BOUND),
-                quote(command),
-                quote(WATCH)
-            ))
+            .arg(bound_command(command, WATCH, "input"))
+            .stderr(Stdio::piped());
+        Ok(ssh)
+    }
+    /// A session through the master running `command`, with nothing on its
+    /// standard input. The session's own input is its lease: the command ends
+    /// once the caller drops it, or the connection does. It spares the sign-in
+    /// of [`Self::session_bound_command`].
+    fn shared_command(&self, command: &str) -> Result<Command> {
+        self.require_master()?;
+        let mut ssh = self.session();
+        ssh.arg(self.target())
+            .arg(bound_command(command, WATCH_LEASE, "lease"))
+            .stdin(Stdio::piped())
             .stderr(Stdio::piped());
         Ok(ssh)
     }
@@ -447,6 +518,16 @@ impl SshConnection {
             )),
         }
     }
+}
+
+/// The command line that runs `command` under [`SESSION_BOUND`].
+fn bound_command(command: &str, watch: &str, input: &str) -> String {
+    format!(
+        "exec sh -c {} workspace-sdk {} {} {input}",
+        quote(SESSION_BOUND),
+        quote(command),
+        quote(watch)
+    )
 }
 
 impl Drop for SshConnection {
@@ -746,11 +827,22 @@ impl IConnection for SshConnection {
         input: Option<std::fs::File>,
         timeout: Duration,
     ) -> Result<RunOutput> {
-        // A file sent, such as a build, is compressed on the way.
-        let mut ssh = self.session_bound_command(command, input.is_some())?;
-        ssh.stdin(input.map_or_else(Stdio::null, Stdio::from))
-            .stdout(Stdio::piped());
+        let permit = match &input {
+            None => self.shared.try_acquire().ok(),
+            Some(_) => None,
+        };
+        let mut ssh = if permit.is_some() {
+            self.shared_command(command)?
+        } else {
+            // A file sent, such as a build, is compressed on the way.
+            let mut ssh = self.session_bound_command(command, input.is_some())?;
+            ssh.stdin(input.map_or_else(Stdio::null, Stdio::from));
+            ssh
+        };
+        ssh.stdout(Stdio::piped());
         let mut child = ssh.spawn()?;
+        // Held until the command ended, or this is dropped.
+        let _lease = child.stdin.take();
         let stdout = child
             .stdout
             .take()

@@ -136,8 +136,9 @@ pub const MAX_RUN_OUTPUT: usize = 64 * 1024;
 /// handle to it, or any stream or file channel from it, is held.
 ///
 /// Every `command` is a POSIX `sh` script, run in the machine account's home
-/// directory; the caller changes directory itself. Each stream and run may
-/// be a connection of its own, with a sign-in's cost. Nothing an application
+/// directory; the caller changes directory itself. Each stream, and each
+/// run with an input, may be a connection of its own, with a sign-in's cost;
+/// a run without one usually is not. Nothing an application
 /// passes in a command line is secret: a secret goes in a stream's first
 /// line.
 #[async_trait]
