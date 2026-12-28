@@ -1,7 +1,7 @@
 # Native authentication integration
 
 Workspace SDK integrates the merged `pty-runtime` public API at revision
-`c68837e2b7bf1c9009e1a4587a1a58107ec0425c`, with rendering features disabled.
+`4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5`, with rendering features disabled.
 A dedicated target-side supervisor owns each raw PTY session independently of
 SDK handles and individual control requests. Synthetic local fixtures and capability-free SDK execution inside a Vercel Linux VM qualify
 terminal behavior, including reconnect between completed remote command calls.
