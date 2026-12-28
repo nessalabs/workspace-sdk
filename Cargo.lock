@@ -831,9 +831,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux-raw-sys"
@@ -973,7 +973,7 @@ dependencies = [
 [[package]]
 name = "pty-runtime"
 version = "0.1.0"
-source = "git+https://github.com/nessalabs/pty-runtime?rev=c68837e2b7bf1c9009e1a4587a1a58107ec0425c#c68837e2b7bf1c9009e1a4587a1a58107ec0425c"
+source = "git+https://github.com/nessalabs/pty-runtime?rev=4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5#4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5"
 dependencies = [
  "pty-runtime-application",
  "pty-runtime-domain",
@@ -983,7 +983,7 @@ dependencies = [
 [[package]]
 name = "pty-runtime-application"
 version = "0.1.0"
-source = "git+https://github.com/nessalabs/pty-runtime?rev=c68837e2b7bf1c9009e1a4587a1a58107ec0425c#c68837e2b7bf1c9009e1a4587a1a58107ec0425c"
+source = "git+https://github.com/nessalabs/pty-runtime?rev=4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5#4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5"
 dependencies = [
  "pty-runtime-domain",
 ]
@@ -991,12 +991,12 @@ dependencies = [
 [[package]]
 name = "pty-runtime-domain"
 version = "0.1.0"
-source = "git+https://github.com/nessalabs/pty-runtime?rev=c68837e2b7bf1c9009e1a4587a1a58107ec0425c#c68837e2b7bf1c9009e1a4587a1a58107ec0425c"
+source = "git+https://github.com/nessalabs/pty-runtime?rev=4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5#4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5"
 
 [[package]]
 name = "pty-runtime-infrastructure"
 version = "0.1.0"
-source = "git+https://github.com/nessalabs/pty-runtime?rev=c68837e2b7bf1c9009e1a4587a1a58107ec0425c#c68837e2b7bf1c9009e1a4587a1a58107ec0425c"
+source = "git+https://github.com/nessalabs/pty-runtime?rev=4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5#4ad1c58c5fa4c7e639550c07764a0b84eaeb95a5"
 dependencies = [
  "chacha20poly1305",
  "futures-channel",
